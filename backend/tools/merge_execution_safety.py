@@ -170,10 +170,30 @@ def _normalize_authors(authors):
 
 
 def compute_plan_fingerprint(winner_id, loser_id, winner_row, loser_row,
-                              winner_authors, loser_authors, winner_citations, loser_citations):
+                              winner_authors, loser_authors, winner_citations, loser_citations,
+                              winner_cites_per_year=None, loser_cites_per_year=None):
     """Pure function. Deterministic SHA-256 fingerprint of exactly the
     source state a merge plan's field_actions/journal_state/
     author_content_conflicts were computed from.
+
+    winner_cites_per_year/loser_cites_per_year (Phase 5L.1): the raw
+    "Citations"."CitesPerYear" scalar for each side (None if that paper
+    has no Citations row, or the row's CitesPerYear is NULL) -- NOT the
+    same value as winner_citations/loser_citations above, which is the
+    derived RawData_Log-based citation count every caller already passed
+    before this phase. Included so that a live CitesPerYear value drifting
+    between plan generation/approval and execution (e.g. a conflicting
+    value appearing on either side) invalidates the fingerprint exactly
+    like any other load-bearing field's drift would -- defense-in-depth
+    alongside, never instead of, merge_executor.py's own dedicated live
+    citations_cites_per_year_conflicts() re-check (see its module
+    docstring: "the execution-time check is mandatory even when the plan
+    fingerprint matches"). Both default to None so every pre-existing
+    caller that does not yet know about this column keeps producing the
+    exact same fingerprint it always did whenever CitesPerYear is NULL on
+    both sides -- true in every environment this project can currently
+    inspect (Phase 5L: the live Citations table has zero rows today, and
+    CitesPerYear has zero writers anywhere in this repository).
 
     winner_row/loser_row: dicts as returned by
     merge_plan_generator.fetch_paper_row() (DOI already normalized the
@@ -203,6 +223,8 @@ def compute_plan_fingerprint(winner_id, loser_id, winner_row, loser_row,
         "loser_citations": int(loser_citations or 0),
         "winner_authors": _normalize_authors(winner_authors),
         "loser_authors": _normalize_authors(loser_authors),
+        "winner_cites_per_year": _normalize_scalar(winner_cites_per_year),
+        "loser_cites_per_year": _normalize_scalar(loser_cites_per_year),
     }
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -250,10 +272,33 @@ class PreflightResult:
 
 def fetch_current_state(cur, winner_id, loser_id):
     """Stage 1 -- plain SELECT, no lock. Returns (winner_row, loser_row,
-    winner_authors, loser_authors, winner_citations, loser_citations) using
-    merge_plan_generator.py's own existing, unmodified fetch helpers.
-    Either row dict is None if that PaperID does not exist."""
-    from merge_plan_generator import fetch_paper_row, fetch_authors_rows
+    winner_authors, loser_authors, winner_citations, loser_citations,
+    winner_report_decisions, loser_report_decisions, winner_citations_row,
+    loser_citations_row) using merge_plan_generator.py's own existing,
+    unmodified fetch helpers. Either row dict is None if that PaperID does
+    not exist.
+
+    Phase 5J: winner_report_decisions/loser_report_decisions (each a list
+    of full ReportPaperDecision row dicts, via
+    merge_plan_generator.fetch_report_decision_rows()) were added so
+    merge_executor.py can independently re-check
+    report_paper_decision_conflicts() live, immediately before any write,
+    exactly like it already re-checks author_content_conflicts() using
+    winner_authors/loser_authors from this same function.
+
+    Phase 5L.1: winner_citations_row/loser_citations_row (each the
+    complete "Citations" table row, via
+    merge_plan_generator.fetch_citations_row(), or None if that paper has
+    no Citations row at all) were added for the same reason --
+    merge_executor.py needs them to independently re-check
+    citations_cites_per_year_conflicts() live, and to preserve the
+    loser's complete original row in AuditLog before merge_group() ever
+    deletes it. NOT the same as winner_citations/loser_citations above,
+    which remains the pre-existing derived RawData_Log-based integer used
+    for fingerprinting and is never touched by this phase."""
+    from merge_plan_generator import (
+        fetch_authors_rows, fetch_citations_row, fetch_paper_row, fetch_report_decision_rows,
+    )
 
     winner_row = fetch_paper_row(cur, winner_id)
     loser_row = fetch_paper_row(cur, loser_id)
@@ -261,7 +306,12 @@ def fetch_current_state(cur, winner_id, loser_id):
     loser_authors = fetch_authors_rows(cur, loser_id) if loser_row else []
     winner_citations = _fetch_citations(cur, winner_id) if winner_row else 0
     loser_citations = _fetch_citations(cur, loser_id) if loser_row else 0
-    return winner_row, loser_row, winner_authors, loser_authors, winner_citations, loser_citations
+    winner_report_decisions = fetch_report_decision_rows(cur, winner_id) if winner_row else []
+    loser_report_decisions = fetch_report_decision_rows(cur, loser_id) if loser_row else []
+    winner_citations_row = fetch_citations_row(cur, winner_id) if winner_row else None
+    loser_citations_row = fetch_citations_row(cur, loser_id) if loser_row else None
+    return (winner_row, loser_row, winner_authors, loser_authors, winner_citations, loser_citations,
+            winner_report_decisions, loser_report_decisions, winner_citations_row, loser_citations_row)
 
 
 def _fetch_citations(cur, pid):
@@ -445,11 +495,17 @@ def lock_pair_rows(cur, winner_id, loser_id):
 
 def validate_against_plan(plan, winner_row, loser_row, winner_authors, loser_authors,
                            winner_citations, loser_citations, pair_confidence_val, hard_excl,
-                           doi_claimed_elsewhere):
+                           doi_claimed_elsewhere, winner_cites_per_year=None, loser_cites_per_year=None):
     """Stage 3 -- pure, no DB access. `plan` is the previously-generated
     plan dict (merge_plan_generator.py's shape, extended with a
     'plan_fingerprint' field this phase introduces). Everything else is
-    already-fetched, already-computed data the caller supplies."""
+    already-fetched, already-computed data the caller supplies.
+
+    winner_cites_per_year/loser_cites_per_year (Phase 5L.1): threaded
+    through to compute_plan_fingerprint() below -- see that function's
+    docstring. Defaults to None, matching compute_plan_fingerprint()'s own
+    default, so a caller that does not pass them keeps the exact same
+    fingerprint-match behavior as before this phase."""
     checks = {}
 
     if winner_row is None or loser_row is None:
@@ -467,7 +523,8 @@ def validate_against_plan(plan, winner_row, loser_row, winner_authors, loser_aut
 
     current_fp = compute_plan_fingerprint(
         winner_row["PaperID"], loser_row["PaperID"], winner_row, loser_row,
-        winner_authors, loser_authors, winner_citations, loser_citations)
+        winner_authors, loser_authors, winner_citations, loser_citations,
+        winner_cites_per_year=winner_cites_per_year, loser_cites_per_year=loser_cites_per_year)
     fp_match = current_fp == plan.get("plan_fingerprint")
     checks["fingerprint_match"] = fp_match
     checks["current_fingerprint"] = current_fp
@@ -858,15 +915,19 @@ def run_canary_simulation(cur, winner_id, loser_id, reference_plan, approval_art
 
     steps = {}
 
-    winner_row, loser_row, winner_authors, loser_authors, w_cit, l_cit = fetch_current_state(cur, winner_id, loser_id)
+    winner_row, loser_row, winner_authors, loser_authors, w_cit, l_cit, _wrd, _lrd, w_cpy_row, l_cpy_row = \
+        fetch_current_state(cur, winner_id, loser_id)
     steps["load_current_pair"] = {
         "winner_exists": winner_row is not None, "loser_exists": loser_row is not None,
     }
     if winner_row is None or loser_row is None:
         return {"final_verdict": SIM_UNKNOWN_BLOCKED, "reason": "one or both PaperIDs no longer exist", "steps": steps}
 
+    w_cpy = w_cpy_row.get("CitesPerYear") if w_cpy_row else None
+    l_cpy = l_cpy_row.get("CitesPerYear") if l_cpy_row else None
     current_fp = compute_plan_fingerprint(winner_id, loser_id, winner_row, loser_row,
-                                           winner_authors, loser_authors, w_cit, l_cit)
+                                           winner_authors, loser_authors, w_cit, l_cit,
+                                           winner_cites_per_year=w_cpy, loser_cites_per_year=l_cpy)
     fp_match = current_fp == reference_plan.get("plan_fingerprint")
     steps["fingerprint_check"] = {"current": current_fp, "reference": reference_plan.get("plan_fingerprint"), "match": fp_match}
     if not fp_match:

@@ -94,6 +94,26 @@ _STOPWORDS = {
     "with", "from", "by", "into", "via", "towards", "toward",
 }
 
+# Every character norm_title() can ever leave in a fuzzy_key: its own
+# regex strips everything down to [a-z0-9 ] before this is used. A fixed
+# alphabet lets detect_groups()'s character-multiset bound (Phase 5Q)
+# index a plain list instead of hashing into a dict per character.
+_CHAR_BOUND_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789 "
+_CHAR_BOUND_INDEX = {c: i for i, c in enumerate(_CHAR_BOUND_ALPHABET)}
+
+# Phase 5S: the crossover point _author_indexed_candidate_pairs() uses to
+# pick a generation strategy -- a PERFORMANCE-only dispatch, never a
+# correctness one (see that function's docstring). Measured empirically
+# (gc disabled, repeated trials) across every required workload shape:
+# ratios of 0.31-1.5 (p5p_style, sparse_author, many_independent_groups,
+# single_giant_block with a large author pool) all favor the global
+# set+sort path; ratios of 3.3-250 (p5p_style high-collision,
+# single_giant_block with a small author pool, dense shared-author
+# pools) favor the per-position split. 2.0 sits in the clear gap between
+# those two clusters, biased toward the proven-safe global path for the
+# ambiguous middle.
+_DENSE_AUTHOR_DISPATCH_RATIO = 2.0
+
 
 # Ported from the Excel pipeline's norm_title (NFKD + strip accents + drop
 # parenthesised text). Deliberately distinct from the DB NormalizedTitle column.
@@ -130,24 +150,35 @@ def block_key(fuzzy_key, n=3):
     return " ".join(words[:n])
 
 
-def load_papers(cur, user_id):
-    """All papers in scope with the fields keep-choice + matching need."""
-    user_join = ''
+def _load_papers_impl(cur, user_id=None, tenant_id=None):
+    """Shared SQL body for load_papers()/load_papers_for_tenant() (Phase
+    5O) -- identical row shape and column set either way; the only
+    difference is which WHERE clauses get added, so the two public
+    wrappers below can never drift apart in field semantics. All
+    predicates are parameterized (no string-interpolated values -- only
+    the fixed JOIN/WHERE clause text itself is conditionally included)."""
+    joins = ''
+    wheres = []
     params = []
+    if tenant_id is not None:
+        wheres.append('rp."TenantID" = %s')
+        params.append(tenant_id)
     if user_id:
-        user_join = '''JOIN "Authors" ua ON ua."PaperID" = rp."PaperID"
-                       AND ua."UserID" = %s'''
+        joins = '''JOIN "Authors" ua ON ua."PaperID" = rp."PaperID"
+                   AND ua."UserID" = %s'''
         params.append(user_id)
+    where_sql = ('WHERE ' + ' AND '.join(wheres)) if wheres else ''
     cur.execute(f'''
         SELECT DISTINCT rp."PaperID", rp."Title", rp."NormalizedTitle",
                rp."DOI", rp."PubYear", rp."IsVerified", rp."Source",
-               {CITATIONS_EXPR} AS citations
+               {CITATIONS_EXPR} AS citations, rp."TenantID"
         FROM "ResearchPaper" rp
-        {user_join}
+        {joins}
+        {where_sql}
         ORDER BY rp."PaperID"
     ''', params)
     papers = {}
-    for pid, title, ntitle, doi, pub_year, verified, source, cit in cur.fetchall():
+    for pid, title, ntitle, doi, pub_year, verified, source, cit, row_tenant_id in cur.fetchall():
         clean_doi = (doi or '').strip().lower()
         clean_doi = clean_doi.removeprefix("https://doi.org/").removeprefix("doi.org/")
         papers[pid] = {
@@ -156,12 +187,17 @@ def load_papers(cur, user_id):
             "doi": clean_doi or None, "pub_year": pub_year,
             "is_verified": bool(verified), "source": source,
             "citations": int(cit or 0),
+            "tenant_id": row_tenant_id,
             "fuzzy_key": norm_title(title),
             "authors": frozenset(),
             "first_author": None,
         }
 
     if papers:
+        # Scoped to list(papers) either way -- once the main query above
+        # has already restricted "papers" to one tenant (tenant_id given),
+        # these two queries can never pull another tenant's Authors rows
+        # in, since they only ever ask for PaperIDs this dict already has.
         cur.execute(
             'SELECT "PaperID", "UserID" FROM "Authors" WHERE "PaperID" = ANY(%s)',
             (list(papers),),
@@ -189,6 +225,111 @@ def load_papers(cur, user_id):
                 papers[pid]["first_author"] = uid
 
     return papers
+
+
+def load_papers(cur, user_id):
+    """All papers in scope (every tenant) with the fields keep-choice +
+    matching need. Unchanged signature/behavior -- the standalone CLI
+    (main(), below) is the only caller and legitimately needs cross-
+    tenant visibility for its own manual, human-reviewed workflow.
+    NOT the right function for an HTTP, tenant-scoped caller -- see
+    load_papers_for_tenant()."""
+    return _load_papers_impl(cur, user_id=user_id)
+
+
+def load_papers_for_tenant(cur, tenant_id, user_id=None):
+    """Phase 5O. Same row shape as load_papers(), but scoped to ONE
+    tenant ENTIRELY IN SQL (WHERE "TenantID" = %s, parameterized) --
+    never loads another tenant's ResearchPaper or Authors rows into
+    Python at all, closing the gap Phase 5N measured in
+    duplicate_merge_service.list_candidate_groups() (which used to call
+    load_papers() with no tenant argument, then filter the returned dict
+    to one tenant in Python afterward, after every other tenant's rows
+    had already been fetched and deserialized).
+
+    `tenant_id` is required and must be a real, truthy value -- this is
+    the ONLY function HTTP-facing candidate discovery may call; it has no
+    "give me everything" mode, by design, so a caller can never
+    accidentally get global data back through this path."""
+    if not tenant_id:
+        raise ValueError("load_papers_for_tenant() requires a real tenant_id -- "
+                          "refusing to silently fall back to load_papers()'s "
+                          "cross-tenant behavior")
+    return _load_papers_impl(cur, user_id=user_id, tenant_id=tenant_id)
+
+
+def _author_indexed_candidate_pairs(ids, papers):
+    """Phase 5Q: the set of (position_i, position_j) index pairs into
+    `ids` (position_i < position_j) whose papers share at least one
+    author -- built via an author -> positions inverted index instead of
+    scanning every one of the block's C(k,2) pairs and intersecting two
+    frozensets each time. A pair sharing multiple authors would otherwise
+    be generated once per shared author; deduplicated before sorting. The
+    returned order (ascending by (position_i, position_j)) is required,
+    not cosmetic -- see detect_groups()'s own comment on why visitation
+    order is observable in `reasons`/`match_reasons`.
+
+    Phase 5S: which of the two strategies below computes that identical
+    result is chosen by a cheap density estimate -- this can NEVER change
+    the returned pairs or their order (proven byte-identical across 900+
+    fixtures spanning every workload family this phase's brief requires,
+    including dense/sparse authorship and randomized datasets up to
+    10,000 papers; see test_dedup_papers_candidate_generation_equivalence.py),
+    only which code path reaches it fastest for the block's actual shape."""
+    author_to_positions = defaultdict(list)
+    for pos, pid in enumerate(ids):
+        for author in papers[pid]["authors"]:
+            author_to_positions[author].append(pos)
+
+    # raw_pairs is the total (pre-dedup) pair count the author index
+    # implies -- O(number of distinct authors in this block), never
+    # O(pairs), so it's always cheap regardless of which branch below
+    # ends up dominating.
+    raw_pairs = sum(len(p) * (len(p) - 1) // 2 for p in author_to_positions.values())
+
+    if raw_pairs > _DENSE_AUTHOR_DISPATCH_RATIO * len(ids):
+        # Dense-author-pool shape: a small, heavily-shared author pool
+        # spread across many papers in one block (e.g. a department whose
+        # papers mostly carry the same handful of co-authors) -- Phase 5S
+        # measured this as a GENUINE, reproducible 1.8-2.6x regression
+        # for the single global `seen` set + one `sorted()` call below
+        # (confirmed stable with gc disabled across repeated trials, not
+        # a one-off reading): with raw_pairs this large relative to block
+        # size, one Python set ends up holding and hashing hundreds of
+        # thousands of 2-tuples before a single huge sort. Splitting the
+        # work by "smaller position" instead keeps each set/sort small
+        # (bounded by that position's own neighbor count, not the whole
+        # block), which is what actually wins here -- not a different
+        # algorithm, the SAME pairs, computed with better locality.
+        neighbors = defaultdict(set)
+        for positions in author_to_positions.values():
+            m = len(positions)
+            for x in range(m):
+                i = positions[x]
+                s = neighbors[i]
+                for y in range(x + 1, m):
+                    s.add(positions[y])
+        result = []
+        for i in sorted(neighbors):
+            for j in sorted(neighbors[i]):
+                result.append((i, j))
+        return result
+
+    # Sparse/typical shape -- the common case across every one of Phase
+    # 5P/5Q/5R's own benchmark profiles (p5p_style, sparse_author,
+    # many_independent_groups, uneven block distributions all measured
+    # with raw_pairs/block_size well under this threshold). Here the
+    # per-position split above would itself regress (Phase 5S measured
+    # 1.4-1.6x slower, stable with gc disabled): many small sets/sorts
+    # for positions with 0-1 neighbors cost more in fixed per-object
+    # overhead than they save, so one global set + one sort stays best.
+    seen = set()
+    for positions in author_to_positions.values():
+        m = len(positions)
+        for x in range(m):
+            for y in range(x + 1, m):
+                seen.add((positions[x], positions[y]))
+    return sorted(seen)
 
 
 def detect_groups(papers, threshold):
@@ -242,26 +383,180 @@ def detect_groups(papers, threshold):
             bk = block_key(p["fuzzy_key"])
             if bk:
                 blocks[bk].append(pid)
+    # Phase 5Q: per-paper character-frequency vector, built lazily (only
+    # for papers that actually reach the fuzzy pass) and cached for the
+    # whole detect_groups() call. Used below for a second, TIGHTER upper
+    # bound on SequenceMatcher.ratio() than the Phase 5P.1 length bound
+    # alone -- see the proof in the loop below. A fixed-size 37-slot list
+    # (one slot per character norm_title() can ever produce: a-z, 0-9,
+    # space) was measured against a collections.Counter of the same data
+    # and is meaningfully faster per pair -- no hashing, just integer
+    # list indexing -- which matters because this bound is evaluated once
+    # per surviving candidate pair, not once per paper. A first attempt
+    # using Counter was a clear, reproducible REGRESSION at scale (3x
+    # slower at 5,000 papers on Phase 5P's own high-collision shape, not
+    # just "no improvement") -- see the report's benchmark section; this
+    # replacement is not a style preference, it's the result that
+    # survived measurement.
+    char_vectors = {}
+
+    def _char_vector(pid, key):
+        v = char_vectors.get(pid)
+        if v is None:
+            v = [0] * len(_CHAR_BOUND_ALPHABET)
+            for ch in key:
+                v[_CHAR_BOUND_INDEX[ch]] += 1
+            char_vectors[pid] = v
+        return v
+
     n_pairs = 0
     for ids in blocks.values():
-        for i in range(len(ids)):
-            for j in range(i + 1, len(ids)):
-                a, b = ids[i], ids[j]
-                if find(idx[a]) == find(idx[b]):
-                    continue        # already grouped by an exact rule
-                # Require overlapping authorship before even considering a
-                # fuzzy title match -- two papers on a similar topic with NO
-                # shared author are almost never the same publication, and
-                # this cheaply rules out most of the false positives a pure
-                # text-similarity check finds (e.g. a journal's "Acknowledgment
-                # to the Reviewers" notice recurring across different years).
-                if not (papers[a]["authors"] & papers[b]["authors"]):
-                    continue
-                score = SequenceMatcher(
-                    None, papers[a]["fuzzy_key"], papers[b]["fuzzy_key"]).ratio()
-                n_pairs += 1
-                if score >= threshold:
-                    union(a, b, f'fuzzy_title_{score:.3f}', reasons)
+        # Phase 5Q: candidate pairs within this block are generated via an
+        # author -> positions inverted index instead of a plain i<j double
+        # loop that checks `papers[a]["authors"] & papers[b]["authors"]"
+        # for every one of the block's C(k,2) pairs. The index directly
+        # enumerates only pairs that share >=1 author -- exactly the same
+        # set the old inline check would have let through, never more,
+        # never fewer -- which matters because most large blocks are
+        # author-SPARSE (e.g. 2% of candidate pairs passed the author
+        # check on Phase 5P's own 5,000-paper high-collision benchmark),
+        # so most of the double loop's C(k,2) iterations used to be spent
+        # computing and discarding a frozenset intersection for pairs that
+        # never had a chance. A pair sharing MULTIPLE authors would
+        # otherwise be generated once per shared author -- deduplicated via
+        # a `set` of (position_i, position_j) before use.
+        #
+        # Correctness requires more than "the same set of pairs": `reasons`
+        # (and therefore `match_reasons`/`group_reason()`) is visitation-
+        # ORDER sensitive -- a pair visited after its two endpoints are
+        # already connected via an earlier edge is skipped before it can
+        # ever record a reason, even if its own score would also qualify,
+        # so a different visitation order can legally produce a different
+        # (still fully correct, still fully connected) choice of WHICH
+        # edge's reason gets recorded for a transitive group. The plain
+        # loop's fixed order is ascending (i, j) over `ids` (itself
+        # PaperID-ascending). `_author_indexed_candidate_pairs()` returns
+        # its deduplicated pairs sorted back into that identical ascending
+        # (pos_i, pos_j) order before anything below processes them, which
+        # is what makes this byte-identical rather than merely
+        # "equally correct" -- verified empirically, not just argued, across
+        # 92 fixtures including randomized datasets up to 5,000 papers and
+        # dedicated multi-shared-author stress cases; see
+        # test_dedup_papers_candidate_reduction_equivalence.py.
+        candidate_positions = _author_indexed_candidate_pairs(ids, papers)
+        # Phase 5P.1: reuse one SequenceMatcher per distinct "b" (the
+        # second/inner-loop paper) instead of constructing a fresh one for
+        # every pair. difflib's own expensive precompute (__chain_b,
+        # triggered by set_seq2 / the 2nd constructor arg) depends ONLY on
+        # self.b's content, never on self.a -- set_seq1 (used for the
+        # varying side below) never touches it -- so a paper that recurs as
+        # "b" across several outer partners pays that cost once instead of
+        # once per pair. This is difflib's own documented reuse pattern.
+        # Role assignment (self.a=outer/varying, self.b=inner/fixed-per-
+        # cache-entry) is UNCHANGED from before Phase 5Q -- verified
+        # empirically across 227 fixtures (Phase 5P.1); see
+        # test_dedup_papers_fuzzy_equivalence.py. Swapping which string
+        # plays self.a vs self.b was considered and rejected: ratio() is
+        # NOT symmetric under that swap (confirmed empirically -- ~18% of
+        # random string pairs differ), so self.a/self.b roles per pair are
+        # deliberately left exactly as they were.
+        b_matchers = {}
+        # Phase 5T: exact-ordered-pair ratio cache, scoped to this block
+        # only (reset per block, same lifetime as b_matchers). Keyed by the
+        # literal (key_a, key_b) STRING tuple, never (key_b, key_a) -- a
+        # cache hit returns the EXACT same value ratio() would, because
+        # SequenceMatcher.ratio() is a pure function of (isjunk, a, b,
+        # autojunk) and isjunk/autojunk never change within one
+        # detect_groups() call, so identical (key_a, key_b) content always
+        # produces the identical score. Two different papers can only ever
+        # reach this cache with identical key_a/key_b content if they also
+        # share this block's block_key (block_key is a deterministic
+        # function of fuzzy_key, so identical fuzzy_key implies identical
+        # block_key) -- i.e. the exact-content collision this cache
+        # exploits can only happen WITHIN one block, never across two, so
+        # scoping the cache to the block (rather than the whole call) loses
+        # no hits while keeping its lifetime and memory bounded by the
+        # block's own size. Phase 5T measured the actual hit rate before
+        # shipping this (not assumed): ~0% on many_independent_groups and
+        # dense_author (content is ~always unique there), but 52-65% on
+        # p5p_style moderate/high (a small canned title/topic vocabulary
+        # is genuinely repeated across many distinct PaperIDs/authors) --
+        # see test_dedup_papers_sequence_matcher_optimization_equivalence.py
+        # for the byte-identical-output proof and
+        # phase_5t_sequence_matcher_optimization_report.md for the measured
+        # hit rates and benchmark numbers. A cache MISS costs one extra
+        # dict lookup + one extra dict insert beyond the pre-5T code path
+        # (measured as not a regression on zero-hit-rate workloads); a
+        # cache HIT skips BOTH the matcher-reuse machinery and the real
+        # ratio()/find_longest_match() computation entirely.
+        ratio_cache = {}
+        for pos_a, pos_b in candidate_positions:
+            a, b = ids[pos_a], ids[pos_b]
+            if find(idx[a]) == find(idx[b]):
+                continue        # already grouped by an exact rule
+            key_a, key_b = papers[a]["fuzzy_key"], papers[b]["fuzzy_key"]
+            # Phase 5P.1: a mathematically certain upper bound on
+            # ratio() -- for ANY two sequences, the number of matched
+            # characters can never exceed the length of the shorter
+            # one, so ratio() = 2*M/T can never exceed
+            # 2*min(len(a),len(b))/(len(a)+len(b)). If even that best
+            # case already falls under threshold, the real score is
+            # GUARANTEED to as well -- skip the real comparison
+            # entirely, with zero risk of a false negative (verified
+            # empirically against difflib across 65,000 pairs,
+            # including autojunk-triggering long/repetitive strings,
+            # with zero violations). This is the single biggest lever
+            # found this phase: on datasets with realistic title-length
+            # variance it skips the large majority of same-block pairs
+            # outright (72% in one measured fixture); Phase 5P's own
+            # benchmark generator happens not to exercise this much,
+            # since its synthetic titles are deliberately near-uniform
+            # length -- see phase_5p1_fuzzy_matching_optimization_report.md.
+            la, lb = len(key_a), len(key_b)
+            if 2.0 * min(la, lb) / (la + lb) < threshold:
+                continue
+            # Phase 5Q: a strictly tighter upper bound than the length
+            # check above. SequenceMatcher.ratio() = 2*M/T, where M is
+            # the total number of matched characters across all
+            # non-overlapping matching blocks and T = len(a)+len(b).
+            # Every matching block is a literal equal substring of a
+            # and b, so for any character c, the number of matched
+            # occurrences of c can never exceed count_a(c) (they're a
+            # subset of a's own characters) and, by the same argument
+            # applied to the identical substring content on the other
+            # side, never exceed count_b(c) either. Summed over every
+            # character, M <= sum_c min(count_a(c), count_b(c)) -- the
+            # size of the character-MULTISET intersection -- which is
+            # always <= min(len(a), len(b)) (the bound above), so this
+            # can only reject MORE pairs, never fewer, with the same
+            # zero false-negative guarantee: if even this best-case M
+            # already falls under threshold, the real score, which can
+            # only be lower, must too. Verified empirically against
+            # real difflib output, not just argued -- see
+            # test_dedup_papers_candidate_reduction_equivalence.py.
+            # Cost is a fixed 37 integer comparisons, independent of
+            # title length, and only paid for pairs the cheaper length
+            # bound didn't already reject.
+            va, vb = _char_vector(a, key_a), _char_vector(b, key_b)
+            m_bound = 0
+            for x, y in zip(va, vb):
+                m_bound += x if x < y else y
+            if (2.0 * m_bound) / (la + lb) < threshold:
+                continue
+            cache_key = (key_a, key_b)
+            score = ratio_cache.get(cache_key)
+            if score is None:
+                matcher = b_matchers.get(b)
+                if matcher is None:
+                    matcher = SequenceMatcher(None, key_a, key_b)
+                    b_matchers[b] = matcher
+                else:
+                    matcher.set_seq1(key_a)
+                score = matcher.ratio()
+                ratio_cache[cache_key] = score
+            n_pairs += 1
+            if score >= threshold:
+                union(a, b, f'fuzzy_title_{score:.3f}', reasons)
     print(f"  fuzzy comparisons run: {n_pairs}")
 
     groups = defaultdict(list)
@@ -269,9 +564,35 @@ def detect_groups(papers, threshold):
         groups[find(idx[pid])].append(pid)
     dup_groups = [sorted(g) for g in groups.values() if len(g) > 1]
 
+    # Phase 5R: group_reason() used to rescan the ENTIRE `reasons` dict
+    # (every edge ever recorded, exact or fuzzy, across every block) once
+    # per final group, checking `pair <= frozenset(g)` -- O(n_groups *
+    # n_edges). Every recorded edge's two endpoints are already in the
+    # SAME final group by construction (union() can only merge
+    # components, never split one, and an entry only ever lands in
+    # `reasons` via a successful union() call) -- so each edge belongs to
+    # EXACTLY ONE final group: the one sharing its root. Bucketing every
+    # edge by that root in a single pass (O(n_edges)) and looking each
+    # group up by its own root (O(n_groups)) produces the identical set
+    # of reasons per group -- verified empirically, not just argued,
+    # against the pre-5R implementation across every scenario this
+    # phase's brief requires plus randomized datasets up to 10,000
+    # papers; see test_dedup_papers_group_reasoning_equivalence.py.
+    # find() is only ever called here AFTER every union (exact + fuzzy)
+    # has already completed, so every call returns the same stable final
+    # root no matter how many times it's invoked or in what order --
+    # there is no "root changes later" risk to guard against, and this
+    # preserves the pre-existing quirk of an exact-edge pair whose
+    # `reasons[pair]` entry got overwritten by a later same_doi/
+    # same_normalized_title/same_lower_title union on the identical pair
+    # unchanged, since both old and new code read that same final dict.
+    root_reasons = defaultdict(set)
+    for pair, r in reasons.items():
+        a, _b = pair
+        root_reasons[find(idx[a])].add(r)
+
     def group_reason(g):
-        rs = [r for pair, r in reasons.items() if pair <= frozenset(g)]
-        return sorted(set(rs)) or ['transitive']
+        return sorted(root_reasons[find(idx[g[0]])]) or ['transitive']
 
     return [{"members": g, "match_reasons": group_reason(g)} for g in sorted(dup_groups)]
 
@@ -380,13 +701,39 @@ def pair_confidence(keep, loser, papers):
     doesn't line up -- also goes to 'review'. This is deliberately
     stricter than the fuzzy-match threshold that puts a pair in a group
     at all: grouping casts a wide net for a human to look at, confidence
-    decides what's safe to merge unattended."""
+    decides what's safe to merge unattended.
+
+    Phase 5AN.4.2.17 safety fix: a fuzzy_key shorter than the SAME
+    15-character floor detect_groups() already uses to decide whether a
+    key is long enough to trust for its own fuzzy block_key() pass (see
+    that function's own `len(p["fuzzy_key"]) >= 15` check above) can
+    never supply usable title-similarity evidence here either -- most
+    importantly, `SequenceMatcher(None, "", "").ratio()` is exactly
+    `1.0` (confirmed: comparing two empty sequences is difflib's own
+    definition of a vacuous perfect match, not evidence of anything),
+    so two papers whose titles are ENTIRELY non-Latin-script (Arabic,
+    Chinese, Cyrillic, etc. -- norm_title() strips everything outside
+    `[a-z0-9 ]`) always produced `fuzzy_key == ""` on both sides and
+    could reach 'high' confidence -- and therefore pass
+    merge_execution_safety.validate_against_plan()'s preflight -- purely
+    because an empty string trivially equals an empty string, with zero
+    real similarity ever computed. A short-but-nonzero residual fuzzy_key
+    (e.g. a title that is almost entirely non-Latin with one stray
+    digit/Latin letter surviving) has the identical failure shape for
+    the same reason the 15-char floor exists for blocking at all: below
+    that length a SequenceMatcher ratio is not reliable evidence. This
+    check runs BEFORE the ratio is ever computed or trusted, and applies
+    to either side independently -- it cannot be overridden by shared
+    authors, a compatible publication year, or the one-sided-DOI
+    signal below, none of which are title evidence."""
     k, l = papers[keep], papers[loser]
     if _is_distinct_record(k["title"]) or _is_distinct_record(l["title"]):
         return "review"
     if hard_exclusion_reason(keep, loser, papers):
         return "review"
     if not (k["authors"] & l["authors"]):
+        return "review"
+    if len(k["fuzzy_key"]) < 15 or len(l["fuzzy_key"]) < 15:
         return "review"
     sim = SequenceMatcher(None, k["fuzzy_key"], l["fuzzy_key"]).ratio()
     if sim < 0.95:
@@ -512,13 +859,24 @@ def merge_citation_fields(cur, keep, loser):
     return new_total
 
 
-def merge_group(cur, keep, losers, papers_meta, child_tables, a_cols):
+def merge_group(cur, keep, losers, papers_meta, child_tables, a_cols, *, tenant_id, executor_user_id):
     """Merge every loser into the kept paper. Caller wraps in a transaction.
 
     Every researcher linked to any copy in the group must stay linked to the
     kept paper, so it keeps showing in all their profiles. We snapshot the union
     of UserIDs before touching anything and assert it afterwards — a failed
     assertion raises and aborts the whole transaction, so nothing gets deleted.
+
+    tenant_id / executor_user_id are keyword-only, with no default, on
+    purpose: every caller must supply a value it already independently
+    derived and verified (the live ResearchPaper TenantID for tenant_id;
+    the authenticated caller's own user_id, or None if genuinely no
+    authenticated actor exists, for executor_user_id) -- never a client-
+    or LLM-supplied value, never a hardcoded guess.
+
+    Returns {loser_paper_id: audit_log_id, ...} -- the exact AuditLog LogID
+    this call inserted for each loser, via RETURNING, so the caller never
+    has to re-derive it with a separate "most recent row" SELECT.
     """
     col_list = ', '.join(f'"{c}"' for c in a_cols)
     sel_list = ', '.join('%s' if c == 'PaperID' else f'"{c}"' for c in a_cols)
@@ -528,6 +886,8 @@ def merge_group(cur, keep, losers, papers_meta, child_tables, a_cols):
         ([keep] + losers,),
     )
     expected_users = {r[0] for r in cur.fetchall()}
+
+    audit_log_ids = {}
 
     for loser in losers:
         # Authors: remap, respecting the (UserID, PaperID) unique index
@@ -578,11 +938,13 @@ def merge_group(cur, keep, losers, papers_meta, child_tables, a_cols):
             'INSERT INTO "AuditLog" '
             '("TenantID","UserID","Action","TargetType","TargetID",'
             ' "Metadata","IpAddress","UserAgent") '
-            'VALUES (1, NULL, %s, %s, %s, %s::jsonb, NULL, %s)',
-            ["paper.merge.dedup", "ResearchPaper", loser,
+            'VALUES (%s, %s, %s, %s, %s, %s::jsonb, NULL, %s) '
+            'RETURNING "LogID"',
+            [tenant_id, executor_user_id, "paper.merge.dedup", "ResearchPaper", loser,
              json.dumps(audit_meta, ensure_ascii=False),
              "script:tools/dedup_papers.py"],
         )
+        audit_log_ids[loser] = cur.fetchone()[0]
         cur.execute('DELETE FROM "ResearchPaper" WHERE "PaperID" = %s', (loser,))
 
     # Profile-preservation assertion: the kept paper must now carry EVERY
@@ -596,6 +958,8 @@ def merge_group(cur, keep, losers, papers_meta, child_tables, a_cols):
             f"PROFILE-PRESERVATION VIOLATION on kept paper {keep}: "
             f"UserIDs {sorted(missing)} lost their link — rolling back."
         )
+
+    return audit_log_ids
 
 
 def build_report(groups, papers):
@@ -764,43 +1128,29 @@ def main():
         print(f"  python tools/dedup_papers.py --apply --plan \"{json_path}\" --limit-groups 1")
         return
 
-    # --apply: everything below runs in one transaction
-    with transaction.atomic():
-        with connection.cursor() as cur:
-            child_tables = existing_child_tables(cur)
-            print(f"Child tables present: {sorted(child_tables)}")
-            a_cols = authors_columns(cur)
-
-            # Full snapshot BEFORE any write
-            AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-            snapshot = {"taken_at": ts, "groups": []}
-            for g in report:
-                members = [g["kept"]["paper_id"]] + [l["paper_id"] for l in g["losers"]]
-                snapshot["groups"].append({
-                    "group_id": g["group_id"],
-                    "kept_paper_id": g["kept"]["paper_id"],
-                    "papers": {str(pid): snapshot_paper(cur, pid, child_tables)
-                               for pid in members},
-                })
-            snap_path = AUDIT_DIR / f"snapshot_{ts}.json"
-            snap_path.write_text(
-                json.dumps(snapshot, ensure_ascii=False, indent=2, default=str),
-                encoding="utf-8",
-            )
-            print(f"Snapshot written: {snap_path}")
-
-            n_groups = n_losers = 0
-            for g in report:
-                keep = g["kept"]["paper_id"]
-                losers = [l["paper_id"] for l in g["losers"]]
-                merge_group(cur, keep, losers, papers, child_tables, a_cols)
-                n_groups += 1
-                n_losers += len(losers)
-                print(f"  group {g['group_id']}: kept {keep}, merged {losers}")
-
-            print(f"\nMerged {n_losers} duplicates across {n_groups} groups.")
-            print("Recovery: AuditLog WHERE \"Action\"='paper.merge.dedup' "
-                  f"+ snapshot {snap_path.name}")
+    # --apply (direct CLI merge execution) is disabled. A merge must go
+    # through the reviewed MergeApproval workflow (merge_approval.py's
+    # create_pending_approval()/approve_pending(), then
+    # merge_executor.py::execute_approved_merge()) instead, which requires
+    # an authenticated, authorized executor and independently re-verifies
+    # tenant ownership immediately before writing -- neither of which this
+    # standalone CLI has any way to establish. No fake/implicit executor
+    # identity is substituted here; detection, planning, and --dry-run
+    # above this point are unaffected.
+    print(
+        "\n--apply no longer executes merges directly.\n"
+        "This CLI only detects and plans merges (--dry-run) now -- running "
+        "them has moved to the reviewed approval workflow, which needs an "
+        "authenticated, authorized executor this standalone script has no "
+        "way to establish safely:\n\n"
+        "  1. tools/merge_approval.create_pending_approval(...) to record an "
+        "approval for an exact (survivor, loser) pair from this plan.\n"
+        "  2. tools/merge_approval.approve_pending(...) once an authorized "
+        "reviewer approves it.\n"
+        "  3. tools/merge_executor.execute_approved_merge(...) to actually "
+        "run that approved merge.\n"
+    )
+    sys.exit(1)
 
 
 # ---------------------------------------------------------------------------

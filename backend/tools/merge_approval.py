@@ -290,11 +290,24 @@ def _transition(cur, user, approval_id, expected_plan_fingerprint, target_status
     verify legal transition, verify fingerprint match, UPDATE, audit()
     outside the cursor block (matching reconciliation_views.py's own
     comment: 'audit() opens its own cursor'). Caller supplies the exact
-    SET-clause SQL/params for the fields specific to that transition."""
+    SET-clause SQL/params for the fields specific to that transition.
+
+    tenant_id is read from the already-authenticated `user` the caller
+    passed in -- never a separate argument, never a value a caller could
+    supply on the approval's behalf -- and is bound into both the SELECT
+    and the UPDATE, so a user can never read or mutate a MergeApproval row
+    belonging to a different tenant (Phase 4U-adjacent fix; mirrors the
+    cross-tenant guard create_pending_approval already has at INSERT time,
+    closing the matching gap at the transition side)."""
+    tenant_id = getattr(user, "tenant_id", None)
+    if tenant_id is None:
+        return OperationResult(ok=False, error="tenant_unresolved")
+
     cols_sql = ', '.join(f'"{c}"' for c in APPROVAL_COLUMNS)
     cur.execute(
-        f'SELECT {cols_sql} FROM "MergeApproval" WHERE "ApprovalID" = %s FOR UPDATE',
-        (approval_id,),
+        f'SELECT {cols_sql} FROM "MergeApproval" '
+        f'WHERE "ApprovalID" = %s AND "TenantID" = %s FOR UPDATE',
+        (approval_id, tenant_id),
     )
     row = cur.fetchone()
     if row is None:
@@ -324,9 +337,10 @@ def _transition(cur, user, approval_id, expected_plan_fingerprint, target_status
         )
 
     cur.execute(
-        f'UPDATE "MergeApproval" SET {status_columns_sql} WHERE "ApprovalID" = %s '
+        f'UPDATE "MergeApproval" SET {status_columns_sql} '
+        f'WHERE "ApprovalID" = %s AND "TenantID" = %s '
         f'RETURNING {cols_sql}',
-        status_params + (approval_id,),
+        status_params + (approval_id, tenant_id),
     )
     updated = _row_to_approval(cur.fetchone())
 

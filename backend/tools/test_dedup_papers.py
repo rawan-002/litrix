@@ -11,11 +11,16 @@ title similarity. That case was found reviewing a real merge plan
 (2026-08-04): two papers with different DOIs, several years apart, whose
 titles matched at ~95%+.
 """
+import json
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dedup_papers as dp  # noqa: E402
 from dedup_papers import (  # noqa: E402
     author_content_conflicts, choose_keep, choose_keep_reason,
     group_confidence, hard_exclusion_reason, journal_id_decision,
@@ -230,6 +235,101 @@ class AuthorContentConflictDetection(unittest.TestCase):
         conflicts = author_content_conflicts(winner, loser)
         self.assertEqual(len(conflicts), 1, "ON CONFLICT DO NOTHING silence must not propagate into detection")
         self.assertEqual(conflicts[0]["loser_author_name_raw"], "S Ahmad, N Ben Aoun")
+
+
+class _FakeCursorCtx:
+    """Stands in for `with connection.cursor() as cur:` -- main() only
+    ever passes this object into our mocked load_papers() below, it never
+    issues real SQL through it."""
+
+    def __enter__(self):
+        return object()
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class CliApplyCannotBypassApprovalWorkflow(unittest.TestCase):
+    """Phase 5B requirement: `python dedup_papers.py --apply` must never
+    execute a merge directly. A merge may only run through the reviewed
+    MergeApproval workflow (merge_approval.create_pending_approval() /
+    approve_pending(), then merge_executor.execute_approved_merge()),
+    which requires an authenticated, authorized executor this standalone
+    CLI has no way to establish."""
+
+    def _write_plan(self, tmp_dir):
+        plan = {
+            "groups": [{
+                "group_id": 1,
+                "confidence": "high",
+                "keep_reason": "citations",
+                "match_reasons": ["fuzzy_title_1.000"],
+                "kept": {"paper_id": 100, "citations": 10,
+                         "doi": "10.1/keep", "title": "Keep Paper"},
+                "losers": [{"paper_id": 101, "citations": 1,
+                            "doi": None, "title": "Lose Paper"}],
+            }],
+        }
+        path = Path(tmp_dir) / "merge_plan_test.json"
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        return str(path)
+
+    def test_apply_exits_nonzero_and_never_calls_merge_group(self):
+        """Drives main() end-to-end with --apply --plan on a plan whose
+        only group is [HIGH]-confidence -- exactly the shape that would
+        have been merged by the old, now-removed execution block -- and
+        asserts it exits with an error instead of calling merge_group()."""
+        with tempfile.TemporaryDirectory() as td:
+            plan_path = self._write_plan(td)
+            fake_papers = {100: {"paper_id": 100}, 101: {"paper_id": 101}}
+
+            with mock.patch.object(dp, "connection") as mock_connection, \
+                 mock.patch.object(dp, "load_papers",
+                                    return_value=fake_papers) as mock_load_papers, \
+                 mock.patch.object(dp, "merge_group") as mock_merge_group, \
+                 mock.patch.object(sys, "argv",
+                                    ["dedup_papers.py", "--apply", "--plan", plan_path]):
+                mock_connection.cursor.return_value = _FakeCursorCtx()
+                with self.assertRaises(SystemExit) as ctx:
+                    dp.main()
+                self.assertEqual(ctx.exception.code, 1)
+
+            mock_load_papers.assert_called_once()
+            mock_merge_group.assert_not_called()
+
+    def test_apply_error_message_points_to_the_approval_workflow(self):
+        """The error must direct the operator to the real workflow, not
+        just fail silently or with a generic message."""
+        with tempfile.TemporaryDirectory() as td:
+            plan_path = self._write_plan(td)
+            fake_papers = {100: {"paper_id": 100}, 101: {"paper_id": 101}}
+
+            with mock.patch.object(dp, "connection") as mock_connection, \
+                 mock.patch.object(dp, "load_papers", return_value=fake_papers), \
+                 mock.patch.object(dp, "merge_group") as mock_merge_group, \
+                 mock.patch.object(sys, "argv",
+                                    ["dedup_papers.py", "--apply", "--plan", plan_path]), \
+                 mock.patch("builtins.print") as mock_print:
+                mock_connection.cursor.return_value = _FakeCursorCtx()
+                with self.assertRaises(SystemExit):
+                    dp.main()
+
+            mock_merge_group.assert_not_called()
+            printed = " ".join(str(c.args[0]) for c in mock_print.call_args_list if c.args)
+            self.assertIn("approval workflow", printed)
+            self.assertIn("execute_approved_merge", printed)
+
+    def test_source_has_no_apply_execution_path_left(self):
+        """Static guard against a future edit quietly re-wiring --apply
+        back to merge_group(): between the dry-run return and the final
+        sys.exit(1), main()'s source must not call merge_group() or open
+        its own transaction."""
+        src = Path(dp.__file__).read_text(encoding="utf-8")
+        main_start = src.index("def main():")
+        exit_offset = src.index("sys.exit(1)", main_start)
+        apply_block = src[main_start:exit_offset]
+        self.assertNotIn("merge_group(", apply_block)
+        self.assertNotIn("transaction.atomic(", apply_block)
 
 
 if __name__ == "__main__":

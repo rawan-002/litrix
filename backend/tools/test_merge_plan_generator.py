@@ -16,11 +16,13 @@ from merge_plan_generator import (  # noqa: E402
     build_doi_state,
     build_field_actions,
     build_journal_state,
+    build_report_decision_conflict_report,
     build_survivor_reason,
     classify_field,
     compute_classification,
     generate_pair_plan,
     plan_child_action,
+    report_paper_decision_conflicts,
     advance_case_only_review,
     CASE_ONLY_REVIEW_DISCLAIMER,
     REVIEW_STATE_PLAN_GENERATED,
@@ -37,6 +39,22 @@ from merge_plan_generator import (  # noqa: E402
     STATUS_MERGE,
     STATUS_UNKNOWN,
 )
+
+
+def rpd_row(**overrides):
+    """A minimal ReportPaperDecision row -- every column defaults to None
+    except the ones a test cares about."""
+    row = {
+        "DecisionID": overrides.pop("DecisionID", 1),
+        "SubmissionID": overrides.pop("SubmissionID", 500),
+        "PaperID": overrides.pop("PaperID", 1),
+        "Decision": overrides.pop("Decision", "confirmed"),
+        "Note": overrides.pop("Note", None),
+        "DecidedAt": None, "MissingTitle": None, "MissingDOI": None,
+        "MissingYear": None, "MissingResolvedAt": None, "MissingResolvedToPaperID": None,
+    }
+    row.update(overrides)
+    return row
 
 
 def rp_row(**overrides):
@@ -257,6 +275,110 @@ class CaseOnlyAuthorConflictPlanIntegration(unittest.TestCase):
         self.assertEqual(len(report["conflicts"]), 1)
         self.assertFalse(report["execution_permitted"])
         self.assertEqual(report["conflicts"][0]["author_conflict_type"], "GENUINE_CONFLICT")
+
+
+class ReportPaperDecisionConflictPlanIntegration(unittest.TestCase):
+    """Phase 5J, Policy C -- report_paper_decision_conflicts() and its plan
+    wrapper build_report_decision_conflict_report(). Covers user brief
+    Phase 5J Section 6, planning-time items 1-7 (item 8, "planning never
+    writes to the DB", is covered by test_no_execution_hook_exists_in_module_source
+    below, which this function's module shares)."""
+
+    def test_1_same_submission_same_decision_same_note_is_reconcilable_not_conflict(self):
+        winner = [rpd_row(DecisionID=10, SubmissionID=500, PaperID=1, Decision="confirmed", Note="my paper")]
+        loser = [rpd_row(DecisionID=20, SubmissionID=500, PaperID=2, Decision="confirmed", Note="my paper")]
+        result = report_paper_decision_conflicts(winner, loser)
+        self.assertEqual(result["conflicts"], [])
+        self.assertEqual(len(result["reconcilable"]), 1)
+        self.assertEqual(result["reconcilable"][0]["SubmissionID"], 500)
+        self.assertEqual(result["reconcilable"][0]["winner_decision_id"], 10)
+        self.assertEqual(result["reconcilable"][0]["loser_decision_id"], 20)
+        self.assertEqual(result["reconcilable"][0]["loser_row"]["Note"], "my paper")
+        report = build_report_decision_conflict_report(winner, loser)
+        self.assertTrue(report["execution_permitted"],
+                         "identical decisions never block -- nothing is being chosen between")
+        self.assertIsNone(report["blocking_reason"])
+
+    def test_2_same_submission_different_decision_is_genuine_conflict(self):
+        winner = [rpd_row(DecisionID=10, SubmissionID=500, PaperID=1, Decision="confirmed", Note=None)]
+        loser = [rpd_row(DecisionID=20, SubmissionID=500, PaperID=2, Decision="not_mine", Note=None)]
+        result = report_paper_decision_conflicts(winner, loser)
+        self.assertEqual(result["reconcilable"], [])
+        self.assertEqual(len(result["conflicts"]), 1)
+        self.assertEqual(result["conflicts"][0]["winner_decision"], "confirmed")
+        self.assertEqual(result["conflicts"][0]["loser_decision"], "not_mine")
+        report = build_report_decision_conflict_report(winner, loser)
+        self.assertFalse(report["execution_permitted"])
+        self.assertIsNotNone(report["blocking_reason"])
+
+    def test_3_same_submission_different_note_is_genuine_conflict(self):
+        winner = [rpd_row(DecisionID=10, SubmissionID=500, PaperID=1, Decision="confirmed", Note="A")]
+        loser = [rpd_row(DecisionID=20, SubmissionID=500, PaperID=2, Decision="confirmed", Note="B")]
+        result = report_paper_decision_conflicts(winner, loser)
+        self.assertEqual(result["reconcilable"], [])
+        self.assertEqual(len(result["conflicts"]), 1)
+
+    def test_4_null_vs_non_null_note_is_genuine_conflict_not_normalized_equal(self):
+        """NULL and non-NULL must compare as different -- no .strip()/
+        treating None like empty string."""
+        winner = [rpd_row(DecisionID=10, SubmissionID=500, PaperID=1, Decision="confirmed", Note=None)]
+        loser = [rpd_row(DecisionID=20, SubmissionID=500, PaperID=2, Decision="confirmed", Note="")]
+        result = report_paper_decision_conflicts(winner, loser)
+        self.assertEqual(len(result["conflicts"]), 1, "None and '' must be treated as different, not equal")
+        self.assertEqual(result["reconcilable"], [])
+
+    def test_5_different_submission_ids_is_not_a_false_conflict(self):
+        winner = [rpd_row(DecisionID=10, SubmissionID=500, PaperID=1, Decision="confirmed")]
+        loser = [rpd_row(DecisionID=20, SubmissionID=600, PaperID=2, Decision="not_mine")]
+        result = report_paper_decision_conflicts(winner, loser)
+        self.assertEqual(result["conflicts"], [])
+        self.assertEqual(result["reconcilable"], [])
+
+    def test_6_no_decision_rows_at_all_is_normal_unaffected_behavior(self):
+        result = report_paper_decision_conflicts([], [])
+        self.assertEqual(result["conflicts"], [])
+        self.assertEqual(result["reconcilable"], [])
+        report = build_report_decision_conflict_report([], [])
+        self.assertTrue(report["execution_permitted"])
+
+    def test_7_multiple_conflicting_submissions_is_deterministic_and_complete(self):
+        """Plan fingerprints depend on stable ordering -- run twice with
+        dict-iteration-order-shuffled input and require byte-identical
+        output, sorted by SubmissionID."""
+        winner = [
+            rpd_row(DecisionID=11, SubmissionID=700, PaperID=1, Decision="confirmed"),
+            rpd_row(DecisionID=12, SubmissionID=600, PaperID=1, Decision="confirmed"),
+            rpd_row(DecisionID=13, SubmissionID=500, PaperID=1, Decision="confirmed"),
+        ]
+        loser = [
+            rpd_row(DecisionID=23, SubmissionID=500, PaperID=2, Decision="not_mine"),
+            rpd_row(DecisionID=21, SubmissionID=700, PaperID=2, Decision="not_mine"),
+            rpd_row(DecisionID=22, SubmissionID=600, PaperID=2, Decision="not_mine"),
+        ]
+        result_a = report_paper_decision_conflicts(winner, loser)
+        result_b = report_paper_decision_conflicts(list(reversed(winner)), list(reversed(loser)))
+        self.assertEqual(result_a, result_b, "input order must never affect output")
+        self.assertEqual(len(result_a["conflicts"]), 3)
+        self.assertEqual([c["SubmissionID"] for c in result_a["conflicts"]], [500, 600, 700],
+                          "conflicts must be sorted by SubmissionID for determinism")
+
+    def test_identical_and_differing_collisions_coexist_independently(self):
+        """One shared SubmissionID agrees (reconcilable), another
+        disagrees (conflict) -- each classified on its own, neither
+        contaminates the other."""
+        winner = [
+            rpd_row(DecisionID=11, SubmissionID=500, PaperID=1, Decision="confirmed", Note="x"),
+            rpd_row(DecisionID=12, SubmissionID=501, PaperID=1, Decision="confirmed", Note="y"),
+        ]
+        loser = [
+            rpd_row(DecisionID=21, SubmissionID=500, PaperID=2, Decision="confirmed", Note="x"),
+            rpd_row(DecisionID=22, SubmissionID=501, PaperID=2, Decision="not_mine", Note="y"),
+        ]
+        result = report_paper_decision_conflicts(winner, loser)
+        self.assertEqual(len(result["reconcilable"]), 1)
+        self.assertEqual(result["reconcilable"][0]["SubmissionID"], 500)
+        self.assertEqual(len(result["conflicts"]), 1)
+        self.assertEqual(result["conflicts"][0]["SubmissionID"], 501)
 
 
 class CaseOnlyReviewRepresentationTests(unittest.TestCase):
@@ -511,6 +633,37 @@ class FullPlanNeverPermitsExecution(unittest.TestCase):
         self.assertFalse(plan["execution_permitted"])
         self.assertTrue(any("author_content_conflicts" in b for b in plan["unresolved_conflicts"]))
         self.assertTrue(any("AuthorNameRaw" in r for r in plan["data_loss_risks"]))
+
+    def test_report_decision_conflict_blocks_the_whole_pair(self):
+        winner = rp_row(PaperID=1, DOI="10.1/x", TenantID=1)
+        loser = rp_row(PaperID=2, TenantID=1)
+        dep_counts = {(t, fk): {"winner": 0, "loser": 0} for t, fk, *_ in CHILD_TABLE_SPECS}
+        winner_decisions = [rpd_row(DecisionID=11, SubmissionID=500, PaperID=1, Decision="confirmed")]
+        loser_decisions = [rpd_row(DecisionID=21, SubmissionID=500, PaperID=2, Decision="not_mine")]
+        plan = generate_pair_plan(1, 2, winner, loser, dep_counts, "high", None, False, "has_doi",
+                                   winner_report_decisions=winner_decisions, loser_report_decisions=loser_decisions)
+        self.assertEqual(len(plan["report_paper_decision_conflicts"]), 1)
+        self.assertEqual(plan["classification"], "PLAN_REQUIRES_HUMAN_APPROVAL")
+        self.assertFalse(plan["execution_permitted"])
+        self.assertTrue(any("report_paper_decision_conflicts" in b for b in plan["unresolved_conflicts"]))
+
+    def test_report_decision_reconcilable_does_not_block(self):
+        winner = rp_row(PaperID=1, DOI="10.1/x", TenantID=1)
+        loser = rp_row(PaperID=2, TenantID=1)
+        dep_counts = {(t, fk): {"winner": 0, "loser": 0} for t, fk, *_ in CHILD_TABLE_SPECS}
+        winner_decisions = [rpd_row(DecisionID=11, SubmissionID=500, PaperID=1, Decision="confirmed", Note="x")]
+        loser_decisions = [rpd_row(DecisionID=21, SubmissionID=500, PaperID=2, Decision="confirmed", Note="x")]
+        plan = generate_pair_plan(1, 2, winner, loser, dep_counts, "high", None, False, "has_doi",
+                                   winner_report_decisions=winner_decisions, loser_report_decisions=loser_decisions)
+        self.assertEqual(plan["report_paper_decision_conflicts"], [])
+        self.assertEqual(len(plan["report_paper_decision_reconcilable"]), 1)
+        self.assertEqual(plan["classification"], "SAFE_PLAN_CANDIDATE")
+        self.assertFalse(plan["execution_permitted"])  # still never true, even when SAFE
+
+    def test_missing_row_plan_has_empty_report_decision_fields(self):
+        plan = generate_pair_plan(1, 2, {}, {}, {}, None, None, None, None, missing_row=True)
+        self.assertEqual(plan["report_paper_decision_conflicts"], [])
+        self.assertEqual(plan["report_paper_decision_reconcilable"], [])
 
     def test_clean_journal_and_author_state_does_not_block(self):
         winner = rp_row(PaperID=1, DOI="10.1/x", JournalID=440, TenantID=1)

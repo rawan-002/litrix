@@ -297,6 +297,101 @@ def build_author_conflict_report(winner_authors, loser_authors):
     }
 
 
+def report_paper_decision_conflicts(winner_decisions, loser_decisions):
+    """Pure detection of same-SubmissionID ReportPaperDecision collisions
+    that dedup_papers.py's remap_simple_child() generic bulk-UPDATE/
+    per-row-conflict-drop fallback would otherwise silently resolve by
+    DELETE-ing the loser's row, with no snapshot, no audit, no flag
+    (Phase 5I finding; see backend/reports/phase_5j_report_paper_decision_integrity.md).
+
+    Identity key matches the live uq_decision_submission_paper unique
+    index exactly: UNIQUE ("SubmissionID", "PaperID"). Each side can have
+    at most one row per SubmissionID (enforced by that same constraint),
+    so two rows "collide" here precisely when they share a SubmissionID --
+    remap_simple_child()'s bulk UPDATE would try to give the loser's row
+    the survivor's PaperID, which is exactly what that unique index
+    forbids whenever the survivor already has its own row for that
+    SubmissionID.
+
+    winner_decisions / loser_decisions: iterables of dicts with at least
+    "SubmissionID", "Decision", "Note" (ideally every ReportPaperDecision
+    column -- callers decide how to fetch them; this function never
+    queries the DB itself).
+
+    A SubmissionID present on only one side is not a collision at all --
+    nothing to reconcile, remap_simple_child()'s bulk UPDATE succeeds with
+    no fallback. Among shared SubmissionIDs:
+      - "conflicts": Decision or Note differ (compared with plain `!=`,
+        so None/non-None are never treated as equal -- no normalization,
+        no .strip()/.lower() is applied to either field). This is a
+        GENUINE conflict -- two independent researcher self-declarations
+        that disagree -- and must never be auto-resolved in either
+        direction (Policy C).
+      - "reconcilable": Decision AND Note are both identical. Nothing is
+        being chosen between the researcher's own decisions here (they
+        agree), so this MAY be auto-resolved, but only via lossless audit
+        preservation of the loser's complete original row before it is
+        ever allowed to reach the existing drop-on-conflict fallback --
+        see preserve_report_decision_reconciliation() in
+        merge_execution_safety.py.
+
+    Returns {"conflicts": [...], "reconcilable": [...]}, both sorted by
+    SubmissionID for determinism (plan fingerprints depend on stable
+    ordering)."""
+    winner_by_sub = {d["SubmissionID"]: d for d in winner_decisions}
+    loser_by_sub = {d["SubmissionID"]: d for d in loser_decisions}
+    shared_subs = set(winner_by_sub) & set(loser_by_sub)
+
+    conflicts = []
+    reconcilable = []
+    for sub_id in sorted(shared_subs):
+        w, l = winner_by_sub[sub_id], loser_by_sub[sub_id]
+        if w.get("Decision") != l.get("Decision") or w.get("Note") != l.get("Note"):
+            conflicts.append({
+                "SubmissionID": sub_id,
+                "winner_decision_id": w.get("DecisionID"),
+                "loser_decision_id": l.get("DecisionID"),
+                "winner_decision": w.get("Decision"),
+                "loser_decision": l.get("Decision"),
+                "winner_note": w.get("Note"),
+                "loser_note": l.get("Note"),
+            })
+        else:
+            reconcilable.append({
+                "SubmissionID": sub_id,
+                "winner_decision_id": w.get("DecisionID"),
+                "loser_decision_id": l.get("DecisionID"),
+                "loser_row": dict(l),
+            })
+    return {"conflicts": conflicts, "reconcilable": reconcilable}
+
+
+def build_report_decision_conflict_report(winner_decisions, loser_decisions):
+    """Pure function -- Phase 5J. Wraps report_paper_decision_conflicts()
+    into the plan schema, parallel to build_author_conflict_report() above.
+
+    Any non-empty "conflicts" list blocks automatic execution for the
+    pair -- no automatic choice is ever made between a researcher's own,
+    disagreeing ReportPaperDecision rows (Policy C, Case A). A non-empty
+    "reconcilable" list does NOT block execution -- it is surfaced in the
+    plan purely as an explicit signal that lossless audit preservation is
+    required of the executor at merge time (Policy C, Case B); the plan
+    itself never writes anything."""
+    result = report_paper_decision_conflicts(winner_decisions, loser_decisions)
+    conflicts = result["conflicts"]
+    return {
+        "conflicts": conflicts,
+        "reconcilable": result["reconcilable"],
+        "execution_permitted": len(conflicts) == 0,
+        "blocking_reason": (
+            f"{len(conflicts)} ReportPaperDecision row(s) share a SubmissionID with the loser but "
+            f"differ in Decision/Note -- remap_simple_child()'s generic unique-violation fallback would "
+            f"silently DELETE one side; no automatic choice is made between a researcher's own decisions, "
+            f"a human must resolve which value survives"
+        ) if conflicts else None,
+    }
+
+
 def build_doi_state(winner_doi, loser_doi):
     """Pure function. Winner/loser DOI values already lower-cased/stripped
     of a leading 'https://doi.org/' by the caller (same normalization
@@ -334,7 +429,15 @@ CHILD_TABLE_SPECS = [
     ("ExternalAuthors", "PaperID", "NO ACTION", True, "simple_children_remap",
      "In dedup_papers.py's SIMPLE_CHILDREN -- remap_simple_child() bulk UPDATE with a per-row SAVEPOINT/conflict-drop fallback."),
     ("PaperKeywords", "PaperID", "NO ACTION", True, "simple_children_remap",
-     "Listed in SIMPLE_CHILDREN, but the table does not exist in this database today (confirmed via information_schema.tables) -- dead list entry, harmless."),
+     "In SIMPLE_CHILDREN -- remap_simple_child() bulk UPDATE with a per-row SAVEPOINT/conflict-drop "
+     "fallback. Phase 5K/5K.1 correction: this table DOES exist (live-verified via information_schema.tables "
+     "and pg_constraint, 2026-11-14) with a real composite PRIMARY KEY (\"PaperID\",\"KeywordID\") -- the "
+     "comment that used to be here, claiming the table did not exist, was itself stale and incorrect (see "
+     "phase_5k_simple_children_integrity_audit.md). A survivor/loser pair sharing a KeywordID genuinely "
+     "triggers the per-row conflict-drop fallback; this is still low risk because the table carries no "
+     "payload columns beyond the key itself (PaperID, KeywordID only) -- the dropped row asserts nothing "
+     "the kept (PaperID, KeywordID) pair doesn't already assert. Covered by a real-PostgreSQL collision "
+     "test as of Phase 5K.1 (test_merge_executor_integration.py)."),
     ("CitationsHistory", "PaperID", "NO ACTION", True, "simple_children_remap",
      "In SIMPLE_CHILDREN -- remap_simple_child() bulk UPDATE with conflict-drop fallback."),
     ("ReportPaperDecision", "PaperID", "SET NULL", True, "simple_children_remap",
@@ -343,6 +446,20 @@ CHILD_TABLE_SPECS = [
      "NOT remapped by any existing logic -- only the table's primary PaperID column is in SIMPLE_CHILDREN. If a loser PaperID is ever referenced here, a real merge today would let it SET NULL silently on delete (not error, not cascade -- just silently lose the 'resolved to' link)."),
     ("AuthorReviewQueue", "PaperID", "CASCADE", False, "unhandled_cascade",
      "NOT in SIMPLE_CHILDREN, NOT special-cased, NOT included in snapshot_paper()'s captured child tables. If a loser PaperID ever has rows here, deleting the loser ResearchPaper row would CASCADE-delete them with zero recovery snapshot specific to this table."),
+    ("PaperGrants", "PaperID", "NO ACTION", True, "simple_children_remap",
+     "In dedup_papers.py's SIMPLE_CHILDREN -- remap_simple_child() bulk UPDATE with a per-row SAVEPOINT/"
+     "conflict-drop fallback, same mechanism as ExternalAuthors/PaperKeywords/CitationsHistory. The table "
+     "does not exist in this database today (confirmed live via information_schema.tables, 2026-11-14), "
+     "so this entry issues zero extra SQL right now -- fetch_dependency_counts() already defensively checks "
+     "existence before querying any SIMPLE_CHILDREN table, and existing_child_tables() (dedup_papers.py) "
+     "already does the same before merge_group() ever touches it, so the EXECUTION side already handles a "
+     "future PaperGrants table correctly with no further change needed. Registered here (Phase 5K.1) purely "
+     "to close the PLANNING/reporting-side visibility gap Phase 5K found: dedup_papers.py's SIMPLE_CHILDREN "
+     "already listed this table, but this file's CHILD_TABLE_SPECS had no matching entry, so a generated "
+     "plan would never have mentioned it at all. The moment the table is created, build_child_table_actions()/"
+     "compute_classification() will automatically start reporting and evaluating it in every plan, with no "
+     "further code change. Its real columns/constraints remain NOT VERIFIED until the table actually "
+     "exists -- re-audit then, the same way Phase 5K/5K.1 did for PaperKeywords."),
 ]
 
 
@@ -413,7 +530,8 @@ def build_survivor_reason(keep_reason):
 
 
 def compute_classification(pair_confidence_val, hard_excl, is_distinct, field_actions, child_actions, doi_state,
-                            missing_row=False, tenant_blocked=False, journal_state=None, author_conflict_report=None):
+                            missing_row=False, tenant_blocked=False, journal_state=None, author_conflict_report=None,
+                            report_decision_conflict_report=None, citations_conflict_report=None):
     if missing_row:
         return "BLOCKED", ["one or both PaperIDs not found in ResearchPaper"]
     if tenant_blocked:
@@ -440,6 +558,10 @@ def compute_classification(pair_confidence_val, hard_excl, is_distinct, field_ac
         blockers.append(f"journal_state: {journal_state['blocking_reason']}")
     if author_conflict_report is not None and not author_conflict_report["execution_permitted"]:
         blockers.append(f"author_content_conflicts: {author_conflict_report['blocking_reason']}")
+    if report_decision_conflict_report is not None and not report_decision_conflict_report["execution_permitted"]:
+        blockers.append(f"report_paper_decision_conflicts: {report_decision_conflict_report['blocking_reason']}")
+    if citations_conflict_report is not None and not citations_conflict_report["execution_permitted"]:
+        blockers.append(f"citations_cites_per_year_conflicts: {citations_conflict_report['blocking_reason']}")
 
     if blockers:
         return "PLAN_REQUIRES_HUMAN_APPROVAL", blockers
@@ -448,7 +570,9 @@ def compute_classification(pair_confidence_val, hard_excl, is_distinct, field_ac
 
 def generate_pair_plan(winner_id, loser_id, winner_row, loser_row, dep_counts,
                         pair_confidence_val, hard_excl, is_distinct, keep_reason,
-                        missing_row=False, winner_authors=None, loser_authors=None):
+                        missing_row=False, winner_authors=None, loser_authors=None,
+                        winner_report_decisions=None, loser_report_decisions=None,
+                        winner_citations_row=None, loser_citations_row=None):
     if missing_row:
         classification, blockers = compute_classification(None, None, None, [], [], {"action": "NO_CHANGE"}, missing_row=True)
         return {
@@ -457,6 +581,8 @@ def generate_pair_plan(winner_id, loser_id, winner_row, loser_row, dep_counts,
             "survivor_reason": None, "doi_state": None, "journal_state": None,
             "field_actions": [], "child_table_actions": [],
             "author_content_conflicts": [], "unresolved_conflicts": blockers,
+            "report_paper_decision_conflicts": [], "report_paper_decision_reconcilable": [],
+            "citations_cites_per_year_conflicts": [], "citations_cites_per_year_reconcilable": [],
             "data_loss_risks": [], "requires_human_approval": True,
             "execution_permitted": False,
         }
@@ -466,6 +592,10 @@ def generate_pair_plan(winner_id, loser_id, winner_row, loser_row, dep_counts,
     journal_state = build_journal_state(winner_row.get("JournalID"), loser_row.get("JournalID"))
     child_actions = build_child_table_actions(dep_counts)
     author_conflict_report = build_author_conflict_report(winner_authors or [], loser_authors or [])
+    report_decision_conflict_report = build_report_decision_conflict_report(
+        winner_report_decisions or [], loser_report_decisions or [])
+    citations_conflict_report = build_citations_conflict_report(
+        winner_id, loser_id, winner_citations_row, loser_citations_row)
 
     tenant_blocked = winner_row.get("TenantID") != loser_row.get("TenantID") \
         and winner_row.get("TenantID") is not None and loser_row.get("TenantID") is not None
@@ -473,7 +603,9 @@ def generate_pair_plan(winner_id, loser_id, winner_row, loser_row, dep_counts,
     classification, blockers = compute_classification(
         pair_confidence_val, hard_excl, is_distinct, field_actions, child_actions,
         doi_state, missing_row=False, tenant_blocked=tenant_blocked,
-        journal_state=journal_state, author_conflict_report=author_conflict_report)
+        journal_state=journal_state, author_conflict_report=author_conflict_report,
+        report_decision_conflict_report=report_decision_conflict_report,
+        citations_conflict_report=citations_conflict_report)
 
     data_loss_risks = [
         f"{fa['field']}: loser has a value ({fa['loser_value']!r}) the winner lacks; an unmodified merge_group() run today would discard it (no backfill logic exists yet)"
@@ -506,6 +638,10 @@ def generate_pair_plan(winner_id, loser_id, winner_row, loser_row, dep_counts,
         "field_actions": field_actions,
         "child_table_actions": child_actions,
         "author_content_conflicts": author_conflict_report["conflicts"],
+        "report_paper_decision_conflicts": report_decision_conflict_report["conflicts"],
+        "report_paper_decision_reconcilable": report_decision_conflict_report["reconcilable"],
+        "citations_cites_per_year_conflicts": citations_conflict_report["conflicts"],
+        "citations_cites_per_year_reconcilable": citations_conflict_report["reconcilable"],
         "unresolved_conflicts": blockers,
         "data_loss_risks": data_loss_risks,
         "requires_human_approval": classification != "SAFE_PLAN_CANDIDATE",
@@ -559,6 +695,159 @@ def fetch_authors_rows(cur, pid):
     return [{"UserID": uid, "AuthorNameRaw": raw} for uid, raw in cur.fetchall()]
 
 
+REPORT_DECISION_COLUMNS = [
+    "DecisionID", "SubmissionID", "PaperID", "Decision", "Note", "DecidedAt",
+    "MissingTitle", "MissingDOI", "MissingYear", "MissingResolvedAt", "MissingResolvedToPaperID",
+]
+
+
+def fetch_report_decision_rows(cur, pid):
+    """SELECT-only. Returns every ReportPaperDecision row for one PaperID,
+    as dicts with every column (not just SubmissionID/Decision/Note) --
+    the full-row shape report_paper_decision_conflicts() (Phase 5J) needs
+    for lossless audit preservation of a "reconcilable" collision's loser
+    row, not only for comparing Decision/Note."""
+    cols_sql = ', '.join(f'"{c}"' for c in REPORT_DECISION_COLUMNS)
+    cur.execute(f'SELECT {cols_sql} FROM "ReportPaperDecision" WHERE "PaperID" = %s', (pid,))
+    return [dict(zip(REPORT_DECISION_COLUMNS, row)) for row in cur.fetchall()]
+
+
+CITATIONS_COLUMNS = ["PaperID", "CitationsCount", "CitesPerYear", "LastUpdate"]
+
+
+def fetch_citations_row(cur, pid):
+    """SELECT-only. Returns the one "Citations" row for a PaperID as a dict
+    with every column (PaperID, CitationsCount, CitesPerYear, LastUpdate),
+    or None if no row exists for this paper -- mirrors
+    fetch_report_decision_rows()'s "full row, not just the compared field"
+    shape (Phase 5J), needed here for the same reason: lossless audit
+    preservation of a reconcilable CitesPerYear collision's loser row
+    (Phase 5L.1) needs every original column, not only CitesPerYear."""
+    cols_sql = ', '.join(f'"{c}"' for c in CITATIONS_COLUMNS)
+    cur.execute(f'SELECT {cols_sql} FROM "Citations" WHERE "PaperID" = %s', (pid,))
+    row = cur.fetchone()
+    return dict(zip(CITATIONS_COLUMNS, row)) if row else None
+
+
+def citations_cites_per_year_conflicts(winner_id, loser_id, winner_citations_row, loser_citations_row):
+    """Pure detection of a "Citations"."CitesPerYear" collision that
+    dedup_papers.py's merge_group() Citations-reconciliation block
+    (INSERT ... ON CONFLICT (PaperID) DO UPDATE ... GREATEST(CitationsCount)
+    ...) would otherwise silently discard: CitesPerYear is never named on
+    either side of that statement, and the loser's whole Citations row is
+    unconditionally DELETEd afterward whenever it exists (Phase 5L finding;
+    see backend/reports/phase_5l_citations_data_integrity_investigation.md).
+
+    winner_id/loser_id: the two PaperIDs -- supplied explicitly (not
+    derived from the rows' own "PaperID" field) because a side with no
+    Citations row at all has no row to derive its PaperID from, and this
+    function must still be able to attribute conflicts/reconciliation
+    correctly to both sides even then.
+
+    winner_citations_row / loser_citations_row: dicts as returned by
+    fetch_citations_row() (every Citations column), or None if that paper
+    currently has no Citations row at all -- treated the same as a NULL
+    CitesPerYear for this comparison, matching merge_group()'s own
+    behavior: a paper with no Citations row has nothing to lose and
+    nothing to collide with.
+
+    Phase 5L.1 collision policy (brief section 2B), compared with plain
+    `==`/`!=` on the raw PostgreSQL scalar -- no normalization, no
+    rounding, no tolerance:
+      NULL / NULL                    -> allowed, nothing to reconcile.
+      non-NULL survivor / NULL loser -> allowed; nothing is lost (the
+          survivor's own row is never touched by merge_group()'s Citations
+          INSERT/UPDATE, and the loser had no value to contribute).
+      NULL survivor / non-NULL loser -> allowed, but RECONCILABLE: the
+          loser's value would otherwise be silently discarded the instant
+          its Citations row is deleted -- the complete original loser row
+          must be preserved in AuditLog before that deletion.
+      equal non-NULL values          -> allowed, but RECONCILABLE: the
+          values agree, so nothing is being chosen between disagreeing
+          sources, but the loser's row is still about to be destroyed with
+          no trace -- preserve evidence of it anyway (same provenance-
+          preservation reasoning as the ReportPaperDecision Case B
+          precedent, Phase 5J).
+      different non-NULL values      -> BLOCKED. Never auto-resolved in
+          either direction -- Phase 5L found CitesPerYear is a bare scalar,
+          not a per-year structure, so no GREATEST()-style heuristic (or
+          any other simple operation) is semantically defensible; there is
+          no repository-backed rule to pick a winner between two
+          disagreeing non-NULL values, and this function never guesses one.
+
+    Returns {"conflicts": [...], "reconcilable": [...]}, each entry
+    carrying winner_paper_id/loser_paper_id (derived from the rows
+    themselves where available) plus either "loser_row" (reconcilable --
+    the complete original row to preserve) or "reason" (conflicts --
+    deliberately never the raw CitesPerYear values, so a caller surfacing
+    this dict to an HTTP client does not leak them)."""
+    winner_val = winner_citations_row.get("CitesPerYear") if winner_citations_row else None
+    loser_val = loser_citations_row.get("CitesPerYear") if loser_citations_row else None
+    winner_paper_id = winner_id
+    loser_paper_id = loser_id
+
+    conflicts = []
+    reconcilable = []
+
+    if loser_val is not None:
+        if winner_val is None:
+            reconcilable.append({
+                "winner_paper_id": winner_paper_id,
+                "loser_paper_id": loser_paper_id,
+                "loser_row": dict(loser_citations_row),
+                "reason": "survivor has no CitesPerYear (NULL, or no Citations row at all); "
+                          "the loser's non-NULL value would otherwise be silently discarded "
+                          "when the loser's Citations row is deleted",
+            })
+        elif winner_val == loser_val:
+            reconcilable.append({
+                "winner_paper_id": winner_paper_id,
+                "loser_paper_id": loser_paper_id,
+                "loser_row": dict(loser_citations_row),
+                "reason": "both sides carry the same CitesPerYear value; nothing is being "
+                          "chosen between disagreeing sources, but the loser's row is still "
+                          "about to be deleted -- preserving evidence of it anyway",
+            })
+        else:
+            conflicts.append({
+                "winner_paper_id": winner_paper_id,
+                "loser_paper_id": loser_paper_id,
+                "reason": "survivor and loser carry different, non-NULL CitesPerYear values -- "
+                          "no repository-backed rule exists to pick a winner; refusing to guess",
+            })
+    # else: winner_val non-NULL / loser_val None, or both None -- allowed,
+    # nothing to reconcile. The survivor's own row is never modified by
+    # merge_group()'s Citations block regardless of this function's
+    # verdict, and there is nothing on the loser's side to lose.
+
+    return {"conflicts": conflicts, "reconcilable": reconcilable}
+
+
+def build_citations_conflict_report(winner_id, loser_id, winner_citations_row, loser_citations_row):
+    """Pure function -- Phase 5L.1. Wraps citations_cites_per_year_conflicts()
+    into the plan schema, parallel to build_report_decision_conflict_report()
+    above.
+
+    Any non-empty "conflicts" list blocks automatic execution for the pair
+    -- no automatic choice is ever made between two disagreeing, non-NULL
+    CitesPerYear values. A non-empty "reconcilable" list does NOT block
+    execution -- it is surfaced in the plan purely as an explicit signal
+    that lossless audit preservation is required of the executor at merge
+    time; the plan itself never writes anything."""
+    result = citations_cites_per_year_conflicts(winner_id, loser_id, winner_citations_row, loser_citations_row)
+    conflicts = result["conflicts"]
+    return {
+        "conflicts": conflicts,
+        "reconcilable": result["reconcilable"],
+        "execution_permitted": len(conflicts) == 0,
+        "blocking_reason": (
+            f'survivor and loser "Citations" rows carry different, non-NULL CitesPerYear values -- '
+            f"no repository-backed rule exists to pick a winner; no automatic choice is made, "
+            f"a human must resolve which value survives"
+        ) if conflicts else None,
+    }
+
+
 def build_papers_dict_for_pure_functions(cur, ids):
     """Mirrors dedup_papers.py's own load_papers() shape closely enough to
     feed pair_confidence()/hard_exclusion_reason()/choose_keep() correctly."""
@@ -589,18 +878,35 @@ def build_papers_dict_for_pure_functions(cur, ids):
     return papers
 
 
-def generate_plan_for_real_pair(cur, id_a, id_b):
+def generate_plan_for_real_pair(cur, id_a, id_b, return_raw_fetch=False):
     """Given two real PaperIDs (order not assumed), determine winner/loser
     via dedup_papers.py's own choose_keep(), compute pair_confidence()/
     hard_exclusion_reason()/_is_distinct_record() the same way, then build
-    the full plan. Read-only throughout."""
+    the full plan. Read-only throughout.
+
+    return_raw_fetch (Phase 5N.1): when True, returns (plan, raw_fetch)
+    instead of just plan. raw_fetch is a dict with the exact winner_row/
+    loser_row/winner_authors/loser_authors/winner_citations_row/
+    loser_citations_row values this function already fetched above --
+    the same rows Phase 5N measured duplicate_merge_service.py's
+    get_plan_for_pair() re-fetching a second time, purely to feed
+    compute_plan_fingerprint(). Exposing them here lets that caller reuse
+    them instead of re-querying, with ZERO change to this function's
+    return value for every other existing caller (default False keeps
+    the original single-dict return exactly as before -- the CLI's
+    main() and the one other direct test caller both rely on this).
+    raw_fetch is None in the missing_row branch (nothing was fetched).
+    This is deliberately a second return value, not a new key merged
+    into the plan dict itself, so the public plan schema (and the CLI's
+    own json.dump of it) never changes shape."""
     from dedup_papers import choose_keep, choose_keep_reason, pair_confidence, hard_exclusion_reason, _is_distinct_record
 
     papers = build_papers_dict_for_pure_functions(cur, [id_a, id_b])
     if id_a not in papers or id_b not in papers:
         winner_id = id_a if id_a in papers else id_b
         loser_id = id_b if id_a in papers else id_a
-        return generate_pair_plan(winner_id, loser_id, {}, {}, {}, None, None, None, None, missing_row=True)
+        plan = generate_pair_plan(winner_id, loser_id, {}, {}, {}, None, None, None, None, missing_row=True)
+        return (plan, None) if return_raw_fetch else plan
 
     winner_id, losers = choose_keep([id_a, id_b], papers)
     loser_id = losers[0]
@@ -614,10 +920,26 @@ def generate_plan_for_real_pair(cur, id_a, id_b):
     dep_counts = fetch_dependency_counts(cur, winner_id, loser_id)
     winner_authors = fetch_authors_rows(cur, winner_id)
     loser_authors = fetch_authors_rows(cur, loser_id)
+    winner_report_decisions = fetch_report_decision_rows(cur, winner_id)
+    loser_report_decisions = fetch_report_decision_rows(cur, loser_id)
+    winner_citations_row = fetch_citations_row(cur, winner_id)
+    loser_citations_row = fetch_citations_row(cur, loser_id)
 
-    return generate_pair_plan(winner_id, loser_id, winner_row, loser_row, dep_counts,
+    plan = generate_pair_plan(winner_id, loser_id, winner_row, loser_row, dep_counts,
                                pc, hard, distinct, keep_reason,
-                               winner_authors=winner_authors, loser_authors=loser_authors)
+                               winner_authors=winner_authors, loser_authors=loser_authors,
+                               winner_report_decisions=winner_report_decisions,
+                               loser_report_decisions=loser_report_decisions,
+                               winner_citations_row=winner_citations_row,
+                               loser_citations_row=loser_citations_row)
+    if not return_raw_fetch:
+        return plan
+    raw_fetch = {
+        "winner_row": winner_row, "loser_row": loser_row,
+        "winner_authors": winner_authors, "loser_authors": loser_authors,
+        "winner_citations_row": winner_citations_row, "loser_citations_row": loser_citations_row,
+    }
+    return plan, raw_fetch
 
 
 # ---------------------------------------------------------------------------

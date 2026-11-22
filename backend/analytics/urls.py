@@ -32,7 +32,7 @@ from .views import (
 )
 from . import (
     campaign_views, my_reports_views, reconciliation_views,
-    network_views, public_views, ai_views,
+    network_views, public_views, ai_views, duplicate_merge_views,
 )
 
 router = DefaultRouter()
@@ -115,6 +115,29 @@ urlpatterns = [
     path('admin/author-review-queue/<int:review_id>/decide/',
          reconciliation_views.review_queue_decide,
          name='author-review-queue-decide'),
+
+    # ---- Duplicate-Paper Merge Review (Phase 5D) ----
+    path('duplicates/candidates/',
+         duplicate_merge_views.list_candidates,
+         name='duplicates-candidates'),
+    path('duplicates/pairs/<int:paper_a>/<int:paper_b>/plan/',
+         duplicate_merge_views.get_merge_plan,
+         name='duplicates-plan'),
+    path('duplicates/approvals/',
+         duplicate_merge_views.approvals_list_create,
+         name='duplicates-approvals-list-create'),
+    path('duplicates/approvals/<int:approval_id>/',
+         duplicate_merge_views.get_approval,
+         name='duplicates-approval-detail'),
+    path('duplicates/approvals/<int:approval_id>/approve/',
+         duplicate_merge_views.approve_approval,
+         name='duplicates-approval-approve'),
+    path('duplicates/approvals/<int:approval_id>/reject/',
+         duplicate_merge_views.reject_approval,
+         name='duplicates-approval-reject'),
+    path('duplicates/approvals/<int:approval_id>/execute/',
+         duplicate_merge_views.execute_merge,
+         name='duplicates-approval-execute'),
 
     # ---- PUBLIC DASHBOARD (no auth, read-only for supervisor) ----
     # See public_views.py for the security stance + endpoint contract.

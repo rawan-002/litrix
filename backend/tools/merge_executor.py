@@ -35,18 +35,18 @@ EXECUTED transition itself, which Phase 4I explicitly left unimplemented
 as "a future executor's job" (see merge_approval.py's own module
 docstring) -- this phase IS that future executor.
 
-merge_group() is deliberately left completely UNMODIFIED. It is real,
-tested, production code with 59 historical merges behind it; splitting its
-internal AuditLog-write/delete sequence apart to interleave a MergeApproval
-update between them would mean editing that trusted code path during a
-phase that performs no live execution to validate the edit against. See
+merge_group()'s internal remap/AuditLog-write/delete sequence and ordering
+(remaps -> AuditLog -> delete) is unchanged from its original, trusted
+form -- matching Phase 4H's own approved executor design (report Section
+H). Phase 5B made one targeted, additive change to it: the AuditLog INSERT
+now takes an explicit, keyword-only tenant_id/executor_user_id (previously
+a hardcoded TenantID=1, UserID=NULL -- a real multi-tenancy bug, since any
+merge for a tenant other than 1 stamped its audit row with the wrong
+tenant) and returns the inserted LogID via RETURNING instead of making the
+caller re-derive it with a "most recent matching row" SELECT. See
 "Transaction Sequence, And Why It Diverges From The Literal Task Ordering"
-in the phase report for the full reasoning -- the ordering used here
-(remaps -> AuditLog -> delete, all inside one unmodified merge_group()
-call -> THEN mark MergeApproval EXECUTED) matches Phase 4H's own approved
-executor design (report Section H) rather than this phase's own request
-text verbatim, and that divergence is a deliberate, flagged choice, not an
-oversight.
+in the phase report for the ordering reasoning, which this change does not
+affect.
 
 Hard boundary, by design (see test_merge_executor.py's static guard tests):
   - No network client of any kind exists in this file.
@@ -65,6 +65,7 @@ Hard boundary, by design (see test_merge_executor.py's static guard tests):
     the exact (survivor, loser) direction -- there is no code path, flag,
     or parameter that bypasses this.
 """
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,6 +117,8 @@ EXEC_BLOCKED_JOURNAL_CONFLICT = "JOURNAL_CONFLICT"
 EXEC_BLOCKED_AUTHOR_CONFLICT = "AUTHOR_CONFLICT"
 EXEC_BLOCKED_DEPENDENCY_GAP = "DEPENDENCY_GAP"
 EXEC_BLOCKED_CROSS_TENANT = "CROSS_TENANT"
+EXEC_BLOCKED_REPORT_DECISION_CONFLICT = "REPORT_DECISION_CONFLICT"
+EXEC_BLOCKED_CITATIONS_CONFLICT = "CITATIONS_CONFLICT"
 
 
 @dataclass(frozen=True)
@@ -203,6 +206,166 @@ def _identity_valid(survivor_id, loser_id):
         and not isinstance(survivor_id, bool) and not isinstance(loser_id, bool)
 
 
+def _coerce_audit_metadata(raw):
+    """Normalize AuditLog.Metadata (a jsonb column) to a dict for the
+    independent re-verification below, or to None if it cannot be trusted
+    as one.
+
+    Whether a jsonb column comes back from `cur.execute(...)` already
+    decoded into a dict, or as the raw JSON text, depends on the driver
+    and how the cursor was obtained -- real-PostgreSQL integration testing
+    (Phase 5B deep review, 2026-11-13) confirmed that a cursor from
+    Django's `connection.cursor()` returns it as a plain `str`, not a
+    dict, in this project's configuration. Both shapes are legitimate
+    jsonb round-trips, so both are accepted here; anything else (invalid
+    JSON text, JSON that decodes to something other than an object, None,
+    or any other type) returns None, which the caller already treats as
+    a failed verification exactly like today's `not isinstance(..., dict)`
+    check did.
+    """
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _preserve_report_decision_reconciliation(cur, reconcilable, tenant_id, executor_user_id):
+    """Phase 5J, Policy C Case B. Writes one AuditLog row per
+    ReportPaperDecision collision whose Decision AND Note are identical
+    on both sides -- never called for a genuine conflict (those block
+    the entire merge at Step 15b, before this function is ever reached).
+
+    `reconcilable`: merge_plan_generator.report_paper_decision_conflicts()
+    ["reconcilable"] -- a list of {"SubmissionID", "winner_decision_id",
+    "loser_decision_id", "loser_row"} dicts, where "loser_row" is the
+    loser's COMPLETE original ReportPaperDecision row (every column, via
+    fetch_report_decision_rows()).
+
+    Issues real INSERT SQL -- the one deliberate, narrowly-scoped
+    exception to this execution path's usual "re-check live, never write
+    until every preflight check passes" shape, and mirrors
+    dedup_papers.py's own merge_group() AuditLog INSERT exactly (same 8
+    columns, same jsonb cast, same RETURNING "LogID" convention) so this
+    stays one consistent AuditLog convention project-wide, not a second
+    one. Never touches ReportPaperDecision itself and never deletes
+    anything -- merge_group()'s own unmodified remap_simple_child()
+    fallback still performs the actual (now provably harmless, since the
+    content was identical and is preserved here first) row removal,
+    immediately after this function returns, inside the SAME open
+    cursor/transaction -- so a later failure anywhere in merge_group()
+    rolls this INSERT back too, never committed independently.
+
+    Returns the list of inserted AuditLog LogIDs (RETURNING-based, same
+    convention merge_group() itself already uses)."""
+    log_ids = []
+    for item in reconcilable:
+        loser_row = item["loser_row"]
+        decided_at = loser_row.get("DecidedAt")
+        missing_resolved_at = loser_row.get("MissingResolvedAt")
+        metadata = {
+            "reconciliation": "identical_report_paper_decision",
+            "submission_id": item["SubmissionID"],
+            "kept_decision_id": item["winner_decision_id"],
+            "superseded_decision_id": item["loser_decision_id"],
+            "superseded_decision_row": {
+                "DecisionID": loser_row.get("DecisionID"),
+                "SubmissionID": loser_row.get("SubmissionID"),
+                "PaperID": loser_row.get("PaperID"),
+                "Decision": loser_row.get("Decision"),
+                "Note": loser_row.get("Note"),
+                "DecidedAt": decided_at.isoformat() if hasattr(decided_at, "isoformat") else decided_at,
+                "MissingTitle": loser_row.get("MissingTitle"),
+                "MissingDOI": loser_row.get("MissingDOI"),
+                "MissingYear": loser_row.get("MissingYear"),
+                "MissingResolvedAt": missing_resolved_at.isoformat() if hasattr(missing_resolved_at, "isoformat") else missing_resolved_at,
+                "MissingResolvedToPaperID": loser_row.get("MissingResolvedToPaperID"),
+            },
+        }
+        cur.execute(
+            'INSERT INTO "AuditLog" '
+            '("TenantID","UserID","Action","TargetType","TargetID",'
+            ' "Metadata","IpAddress","UserAgent") '
+            'VALUES (%s, %s, %s, %s, %s, %s::jsonb, NULL, %s) '
+            'RETURNING "LogID"',
+            [tenant_id, executor_user_id, "reportpaperdecision.merge.reconcile", "ReportPaperDecision",
+             item["loser_decision_id"], json.dumps(metadata, ensure_ascii=False, default=str),
+             "script:tools/merge_executor.py"],
+        )
+        log_ids.append(cur.fetchone()[0])
+    return log_ids
+
+
+def _preserve_citations_reconciliation(cur, reconcilable, tenant_id, executor_user_id):
+    """Phase 5L.1. Writes one AuditLog row per "Citations"."CitesPerYear"
+    collision that is non-conflicting (NULL/non-NULL, or equal non-NULL)
+    but would otherwise be silently discarded -- never called for a
+    genuine conflict (those block the entire merge at Step 15c, before
+    this function is ever reached).
+
+    `reconcilable`: merge_plan_generator.citations_cites_per_year_conflicts()
+    ["reconcilable"] -- at most one item per pair (Citations is keyed
+    PaperID alone, so there is at most one row per paper to compare), each
+    a {"winner_paper_id", "loser_paper_id", "loser_row"} dict, where
+    "loser_row" is the loser's COMPLETE original Citations row (every
+    column -- PaperID, CitationsCount, CitesPerYear, LastUpdate -- via
+    merge_plan_generator.fetch_citations_row()).
+
+    Issues real INSERT SQL -- the same narrowly-scoped exception to this
+    execution path's usual "re-check live, never write until every
+    preflight check passes" shape that
+    _preserve_report_decision_reconciliation() already uses, and mirrors
+    its exact AuditLog shape (same 8 columns, same jsonb cast, same
+    RETURNING "LogID" convention) so this stays one consistent AuditLog
+    convention project-wide, not a third one. Never touches the
+    "Citations" table itself and never deletes anything -- merge_group()'s
+    own unmodified Citations-reconciliation block still performs the
+    actual (now provably recorded, never silent) row deletion, immediately
+    after this function returns, inside the SAME open cursor/transaction
+    -- so a later failure anywhere in merge_group() rolls this INSERT back
+    too, never committed independently. When `reconcilable` is empty (the
+    overwhelmingly common case today -- Phase 5L found CitesPerYear has
+    zero writers anywhere in this repository, so the live table is empty
+    in every environment this project can inspect), this issues zero SQL
+    -- zero behavior change from before this phase.
+
+    Returns the list of inserted AuditLog LogIDs (RETURNING-based, same
+    convention merge_group() and _preserve_report_decision_reconciliation()
+    themselves already use)."""
+    log_ids = []
+    for item in reconcilable:
+        loser_row = item["loser_row"]
+        last_update = loser_row.get("LastUpdate")
+        metadata = {
+            "reconciliation": "citations_cites_per_year",
+            "kept_paper_id": item["winner_paper_id"],
+            "superseded_paper_id": item["loser_paper_id"],
+            "reason": item["reason"],
+            "superseded_citations_row": {
+                "PaperID": loser_row.get("PaperID"),
+                "CitationsCount": loser_row.get("CitationsCount"),
+                "CitesPerYear": loser_row.get("CitesPerYear"),
+                "LastUpdate": last_update.isoformat() if hasattr(last_update, "isoformat") else last_update,
+            },
+        }
+        cur.execute(
+            'INSERT INTO "AuditLog" '
+            '("TenantID","UserID","Action","TargetType","TargetID",'
+            ' "Metadata","IpAddress","UserAgent") '
+            'VALUES (%s, %s, %s, %s, %s, %s::jsonb, NULL, %s) '
+            'RETURNING "LogID"',
+            [tenant_id, executor_user_id, "citations.merge.reconcile", "Citations",
+             item["loser_paper_id"], json.dumps(metadata, ensure_ascii=False, default=str),
+             "script:tools/merge_executor.py"],
+        )
+        log_ids.append(cur.fetchone()[0])
+    return log_ids
+
+
 def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_fingerprint):
     """Given an exact approved merge identity, re-validates everything live
     and -- ONLY if every check in REQUIRED PRE-FLIGHT ORDER passes -- performs
@@ -277,7 +440,9 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
         return ExecutionResult(False, EXEC_BLOCKED_MISSING_ROW)
 
     # --- Steps 6/7: re-fetch both rows AFTER acquiring the lock. ---
-    winner_row, loser_row, winner_authors, loser_authors, w_cit, l_cit = \
+    winner_row, loser_row, winner_authors, loser_authors, w_cit, l_cit, \
+        winner_report_decisions, loser_report_decisions, \
+        winner_citations_row, loser_citations_row = \
         fetch_current_state(cur, survivor_id, loser_id)
     if winner_row is None or loser_row is None:
         return ExecutionResult(False, EXEC_BLOCKED_MISSING_ROW)
@@ -292,6 +457,22 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
     if not tenant_ok:
         return ExecutionResult(False, EXEC_BLOCKED_CROSS_TENANT, {"reason": tenant_reason})
 
+    # Phase 5B: the tenant both papers agree on must ALSO match the tenant
+    # the approval itself was recorded under. validate_same_tenant() above
+    # only confirms winner and loser agree with EACH OTHER right now -- it
+    # says nothing about whether that live value still matches what
+    # create_pending_approval() verified and stored at creation time. This
+    # closes that gap (e.g. a future bug or direct DB edit that moved both
+    # papers to a different tenant together, after the approval already
+    # existed) before the one value that is now trusted is handed to
+    # merge_group() for the audit row.
+    live_tenant_id = winner_row.get("TenantID")
+    if live_tenant_id != approval.tenant_id:
+        return ExecutionResult(False, EXEC_BLOCKED_CROSS_TENANT, {
+            "reason": f"live ResearchPaper TenantID={live_tenant_id!r} does not match "
+                      f"MergeApproval {approval.approval_id}'s own TenantID={approval.tenant_id!r}",
+        })
+
     # --- Steps 8/9/13/14: fingerprint + duplicate-safety + DOI-safety, via
     # the exact same validate_against_plan() Phase 4G already built and
     # tested -- not reimplemented. The "plan" it validates against is built
@@ -301,7 +482,10 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
     from dedup_papers import (  # noqa: E402 (local import matches existing convention in merge_execution_safety.py)
         author_content_conflicts, hard_exclusion_reason, pair_confidence,
     )
-    from merge_plan_generator import build_journal_state, build_papers_dict_for_pure_functions  # noqa: E402
+    from merge_plan_generator import (  # noqa: E402
+        build_journal_state, build_papers_dict_for_pure_functions,
+        citations_cites_per_year_conflicts, report_paper_decision_conflicts,
+    )
 
     papers = build_papers_dict_for_pure_functions(cur, [survivor_id, loser_id])
     pc = pair_confidence(survivor_id, loser_id, papers)
@@ -316,6 +500,8 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
     preflight = validate_against_plan(
         plan_stub, winner_row, loser_row, winner_authors, loser_authors,
         w_cit, l_cit, pc, hard, doi_conflict,
+        winner_cites_per_year=winner_citations_row.get("CitesPerYear") if winner_citations_row else None,
+        loser_cites_per_year=loser_citations_row.get("CitesPerYear") if loser_citations_row else None,
     )
     if not preflight.passed:
         return ExecutionResult(False, EXEC_BLOCKED_PREFLIGHT_FAILED,
@@ -338,6 +524,56 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
     conflicts = author_content_conflicts(winner_authors, loser_authors)
     if conflicts:
         return ExecutionResult(False, EXEC_BLOCKED_AUTHOR_CONFLICT, {"conflicts": conflicts})
+
+    # --- Step 15b (Phase 5J): re-check ReportPaperDecision collisions,
+    # live, exactly like the author-conflict re-check immediately above --
+    # never trusted from the plan/fingerprint alone. An approval created
+    # before this protection existed, or a stale/hand-crafted plan
+    # payload, cannot bypass this: winner_report_decisions/
+    # loser_report_decisions were just re-fetched fresh from the live
+    # database at Steps 6/7, under the row lock, not read from `approval`
+    # or `plan_stub`. A genuine conflict (Decision or Note differ) blocks
+    # the ENTIRE merge -- no partial reconciliation of only the
+    # non-conflicting SubmissionIDs is attempted; Policy C never picks a
+    # side between a researcher's own disagreeing decisions. ---
+    report_decision_result = report_paper_decision_conflicts(winner_report_decisions, loser_report_decisions)
+    report_decision_conflicts = report_decision_result["conflicts"]
+    if report_decision_conflicts:
+        return ExecutionResult(False, EXEC_BLOCKED_REPORT_DECISION_CONFLICT,
+                                {"conflicts": report_decision_conflicts})
+
+    # --- Step 15c (Phase 5L.1): re-check "Citations"."CitesPerYear"
+    # collisions, live, exactly like the author-conflict and
+    # ReportPaperDecision re-checks immediately above -- never trusted
+    # from the plan/fingerprint alone. winner_citations_row/
+    # loser_citations_row were just re-fetched fresh from the live
+    # database at Steps 6/7, under the row lock, not read from `approval`
+    # or `plan_stub`. CitesPerYear now also participates in
+    # compute_plan_fingerprint() (Steps 8/9 above already independently
+    # catch most drift via a STALE_FINGERPRINT block whenever a live
+    # CitesPerYear value no longer matches what the approval was
+    # fingerprinted against) -- but that is NOT a substitute for this
+    # dedicated check: it still fires even when the fingerprint ALREADY
+    # matches (e.g. an approval recorded while CitesPerYear already
+    # carried a genuine unresolved conflict, or any future caller that
+    # builds a plan_stub without ever running
+    # citations_cites_per_year_conflicts() at all). A genuine conflict
+    # (different, non-NULL CitesPerYear on each side) blocks the ENTIRE
+    # merge -- no partial reconciliation is attempted and nothing is ever
+    # chosen automatically between two disagreeing non-NULL values. The
+    # detail returned here deliberately carries only PaperIDs and a
+    # reason string, never the raw CitesPerYear values themselves. ---
+    citations_result = citations_cites_per_year_conflicts(
+        survivor_id, loser_id, winner_citations_row, loser_citations_row)
+    citations_conflicts = citations_result["conflicts"]
+    if citations_conflicts:
+        return ExecutionResult(False, EXEC_BLOCKED_CITATIONS_CONFLICT,
+                                {"conflicts": [
+                                    {"winner_paper_id": c["winner_paper_id"],
+                                     "loser_paper_id": c["loser_paper_id"],
+                                     "reason": c["reason"]}
+                                    for c in citations_conflicts
+                                ]})
 
     # --- Step 16: re-check the two previously-flagged, still-unhandled
     # dependency gaps, live -- never assumed zero. ---
@@ -364,8 +600,8 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
         )
 
     # Child remaps + CitationsByYear merge + the AuditLog write + the loser
-    # DELETE -- merge_group(), completely UNMODIFIED (see module docstring
-    # for why this file does not split its internals apart).
+    # DELETE -- merge_group(), unmodified except for the AuditLog
+    # tenant_id/executor_user_id fix (see module docstring).
     child_tables = existing_child_tables(cur)
     a_cols = authors_columns(cur)
     papers_meta = {
@@ -376,20 +612,107 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
             "citations": l_cit,
         }
     }
-    merge_group(cur, survivor_id, [loser_id], papers_meta, child_tables, a_cols)
+    executor_user_id = getattr(user, "user_id", None)
+
+    # Phase 5J, Policy C Case B: a ReportPaperDecision collision whose
+    # Decision AND Note agree on both sides (report_decision_result
+    # computed fresh above, at Step 15b) is not blocked -- nothing is
+    # being chosen between the researcher's own decisions, they already
+    # agree -- but merge_group()'s unmodified, generic remap_simple_child()
+    # fallback would still silently DELETE the loser's row with zero
+    # audit trail once it hits the real unique-constraint violation. This
+    # writes one AuditLog row per such collision, with the loser's
+    # COMPLETE original row, BEFORE merge_group() runs -- same open
+    # cursor/transaction, so a later failure anywhere in merge_group()
+    # rolls this back too (never committed independently). When
+    # reconcilable is empty (the overwhelmingly common case: no
+    # ReportPaperDecision collision at all), this issues zero SQL -- zero
+    # behavior change from before this phase.
+    reconcilable = report_decision_result["reconcilable"]
+    if reconcilable:
+        _preserve_report_decision_reconciliation(
+            cur, reconcilable, tenant_id=live_tenant_id, executor_user_id=executor_user_id,
+        )
+
+    # Phase 5L.1: a Citations.CitesPerYear collision that is NULL/non-NULL
+    # or equal-non-NULL (citations_result computed fresh above, at Step
+    # 15c) is not blocked -- either nothing is being chosen between
+    # disagreeing sources, or there is nothing to choose between at all --
+    # but merge_group()'s unmodified Citations-reconciliation block would
+    # still unconditionally DELETE the loser's row the instant it exists,
+    # with zero audit trail for CitesPerYear specifically (it is never
+    # named in that INSERT/UPDATE). This writes one AuditLog row per such
+    # collision, with the loser's COMPLETE original Citations row, BEFORE
+    # merge_group() runs -- same open cursor/transaction, so a later
+    # failure anywhere in merge_group() rolls this back too. When
+    # citations_reconcilable is empty (the overwhelmingly common case
+    # today: Phase 5L found CitesPerYear has zero writers anywhere in this
+    # repository), this issues zero SQL -- zero behavior change from
+    # before this phase.
+    citations_reconcilable = citations_result["reconcilable"]
+    if citations_reconcilable:
+        _preserve_citations_reconciliation(
+            cur, citations_reconcilable, tenant_id=live_tenant_id, executor_user_id=executor_user_id,
+        )
+
+    audit_log_ids = merge_group(
+        cur, survivor_id, [loser_id], papers_meta, child_tables, a_cols,
+        tenant_id=live_tenant_id, executor_user_id=executor_user_id,
+    )
     # merge_group() raises RuntimeError on a profile-preservation violation
     # -- left to propagate unhandled; the caller's transaction rolls back.
 
-    # Locate the AuditLog row merge_group() just wrote, to link it from the
-    # approval (ExecutionAuditLogID) -- merge_group() itself has no RETURNING
-    # clause on that INSERT and is not modified to add one.
+    # Phase 5B: merge_group() now returns the exact AuditLog LogID it
+    # inserted for this loser via RETURNING -- no more "most recent
+    # matching row" SELECT, which could in principle pick up an unrelated
+    # row. Still independently re-read and verified below (never trust the
+    # write blindly) before marking the approval EXECUTED.
+    audit_log_id = audit_log_ids.get(loser_id)
+    if audit_log_id is None:
+        raise RuntimeError(
+            f"merge_group() did not return an AuditLog LogID for loser {loser_id} "
+            f"-- refusing to mark MergeApproval {approval.approval_id} EXECUTED "
+            f"with a missing audit reference"
+        )
+
     cur.execute(
-        'SELECT "LogID" FROM "AuditLog" WHERE "Action" = %s AND "TargetID" = %s '
-        'ORDER BY "LogID" DESC LIMIT 1',
-        (MERGE_AUDIT_ACTION, loser_id),
+        'SELECT "Action", "TargetType", "TargetID", "TenantID", "UserID", "Metadata" '
+        'FROM "AuditLog" WHERE "LogID" = %s',
+        (audit_log_id,),
     )
     audit_row = cur.fetchone()
-    audit_log_id = audit_row[0] if audit_row else None
+    if audit_row is None:
+        raise RuntimeError(
+            f"AuditLog LogID {audit_log_id} returned by merge_group() does not exist "
+            f"-- refusing to mark MergeApproval {approval.approval_id} EXECUTED"
+        )
+    a_action, a_target_type, a_target_id, a_tenant_id, a_user_id, a_metadata = audit_row
+    if a_action != MERGE_AUDIT_ACTION:
+        raise RuntimeError(
+            f"AuditLog LogID {audit_log_id} has Action={a_action!r}, expected "
+            f"{MERGE_AUDIT_ACTION!r} -- refusing to link an unrelated audit row"
+        )
+    if a_target_id != loser_id:
+        raise RuntimeError(
+            f"AuditLog LogID {audit_log_id} has TargetID={a_target_id!r}, expected "
+            f"the loser {loser_id!r} -- refusing to link a mismatched audit row"
+        )
+    a_metadata = _coerce_audit_metadata(a_metadata)
+    if a_metadata is None or a_metadata.get("kept_paper_id") != survivor_id:
+        raise RuntimeError(
+            f"AuditLog LogID {audit_log_id} metadata does not identify survivor "
+            f"{survivor_id!r} as kept_paper_id -- refusing to link a mismatched audit row"
+        )
+    if a_tenant_id != live_tenant_id:
+        raise RuntimeError(
+            f"AuditLog LogID {audit_log_id} has TenantID={a_tenant_id!r}, expected the "
+            f"independently verified TenantID={live_tenant_id!r} -- refusing to link"
+        )
+    if a_user_id != executor_user_id:
+        raise RuntimeError(
+            f"AuditLog LogID {audit_log_id} has UserID={a_user_id!r}, expected the "
+            f"authenticated executor's UserID={executor_user_id!r} -- refusing to link"
+        )
 
     # Mark the approval EXECUTED -- the transition Phase 4I explicitly left
     # for "a future executor" to implement (merge_approval.py's own module

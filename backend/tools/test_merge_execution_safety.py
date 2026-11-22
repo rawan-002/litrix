@@ -284,10 +284,13 @@ class FakeCursor:
 
     WRITE_VERBS = ("INSERT ", "UPDATE ", "DELETE ", "TRUNCATE ", "ALTER ", "DROP ", "CREATE ")
 
-    def __init__(self, research_papers=None, authors=None, audit_rows=None):
+    def __init__(self, research_papers=None, authors=None, audit_rows=None, report_decisions=None,
+                 citations_rows=None):
         self.research_papers = research_papers or {}   # PaperID -> dict of RP_COLUMNS+PaperID
         self.authors = authors or {}                    # PaperID -> [{"UserID":..,"AuthorNameRaw":..}]
         self.audit_rows = audit_rows or []               # list of (LogID, TargetID, Metadata, CreatedAt)
+        self.report_decisions = report_decisions or {}   # PaperID -> [full ReportPaperDecision row dicts]
+        self.citations_rows = citations_rows or {}       # PaperID -> {"CitationsCount","CitesPerYear","LastUpdate"}
         self._result = None
         self.executed_sql = []
 
@@ -340,6 +343,23 @@ class FakeCursor:
             self._result = [tuple(row.get(c) for c in (["PaperID"] + cols))]
             return
 
+        if sql_upper.startswith('SELECT "DECISIONID"') and 'FROM "REPORTPAPERDECISION"' in sql_upper:
+            pid = params[0]
+            from merge_plan_generator import REPORT_DECISION_COLUMNS as cols
+            rows = self.report_decisions.get(pid, [])
+            self._result = [tuple(r.get(c) for c in cols) for r in rows]
+            return
+
+        if sql_upper.startswith('SELECT "PAPERID", "CITATIONSCOUNT", "CITESPERYEAR", "LASTUPDATE"') \
+                and 'FROM "CITATIONS"' in sql_upper:
+            pid = params[0]
+            row = self.citations_rows.get(pid)
+            if row is None:
+                self._result = []
+            else:
+                self._result = [(pid, row.get("CitationsCount"), row.get("CitesPerYear"), row.get("LastUpdate"))]
+            return
+
         raise AssertionError(f"FakeCursor cannot route this SQL: {sql!r}")
 
     def assertNotWrite(self, is_write, verb, sql):
@@ -366,21 +386,28 @@ def _paper_dict(**overrides):
 class FetchCurrentStateTests(unittest.TestCase):
     def test_missing_row_returns_none(self):
         cur = FakeCursor(research_papers={5232: _paper_dict(PaperID=5232, _citations=1)})
-        w, l, wa, la, wc, lc = fetch_current_state(cur, 5232, 999999)
+        w, l, wa, la, wc, lc, wrd, lrd, wcr, lcr = fetch_current_state(cur, 5232, 999999)
         self.assertIsNotNone(w)
         self.assertIsNone(l)
+        self.assertIsNone(wcr, "no Citations row fixture was supplied for 5232")
+        self.assertIsNone(lcr)
 
     def test_existing_rows_returned(self):
         cur = FakeCursor(
             research_papers={5232: _paper_dict(PaperID=5232, _citations=10),
                               5482: _paper_dict(PaperID=5482, DOI=None, _citations=5)},
             authors={5232: BASE_WINNER_AUTHORS, 5482: BASE_LOSER_AUTHORS},
+            citations_rows={5232: {"CitationsCount": 10, "CitesPerYear": 2.5, "LastUpdate": None}},
         )
-        w, l, wa, la, wc, lc = fetch_current_state(cur, 5232, 5482)
+        w, l, wa, la, wc, lc, wrd, lrd, wcr, lcr = fetch_current_state(cur, 5232, 5482)
         self.assertEqual(w["PaperID"], 5232)
         self.assertEqual(l["PaperID"], 5482)
         self.assertEqual(wc, 10)
         self.assertEqual(lc, 5)
+        self.assertEqual(wrd, [])
+        self.assertEqual(lrd, [])
+        self.assertEqual(wcr, {"PaperID": 5232, "CitationsCount": 10, "CitesPerYear": 2.5, "LastUpdate": None})
+        self.assertIsNone(lcr, "no Citations row fixture was supplied for 5482")
 
 
 class LockPairRowsTests(unittest.TestCase):
@@ -883,7 +910,11 @@ class CanarySimulationTests(unittest.TestCase):
         )
         run_canary_simulation(cur, 5232, 5482, plan, approval_artifact=artifact)
         for sql in cur.executed_sql:
-            for verb in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+            # Trailing space on each verb (matching FakeCursor.WRITE_VERBS'
+            # own convention) so a mere column NAME containing the
+            # substring (e.g. "LastUpdate", selected by Phase 5L.1's new
+            # Citations query) is never mistaken for the SQL verb itself.
+            for verb in ("INSERT ", "UPDATE ", "DELETE ", "TRUNCATE "):
                 self.assertNotIn(verb, sql.upper())
 
 

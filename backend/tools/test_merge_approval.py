@@ -114,14 +114,21 @@ class InMemoryApprovalCursor:
             return
 
         if "FOR UPDATE" in sql_upper:
-            (approval_id,) = params
+            approval_id, tenant_id = params
             row = self.rows.get(approval_id)
+            if row is not None and row["TenantID"] != tenant_id:
+                row = None
             self._result = [tuple(row[c] for c in ma.APPROVAL_COLUMNS)] if row else []
             return
 
         if sql_upper.startswith("UPDATE \"MERGEAPPROVAL\""):
-            *set_params, approval_id = params
+            *set_params, approval_id, tenant_id = params
             row = self.rows[approval_id]
+            if row["TenantID"] != tenant_id:
+                raise AssertionError(
+                    "UPDATE reached a row the tenant-scoped SELECT should "
+                    "already have filtered out"
+                )
             if "\"STATUS\" = %S, \"REVIEWEDBYUSERID\"" in sql_upper:
                 status, reviewer, notes = set_params
                 row["Status"], row["ReviewedByUserID"], row["ReviewerNotes"] = status, reviewer, notes
@@ -410,6 +417,88 @@ class TransitionTests(unittest.TestCase):
         result = approve_pending(cur, user, 999999, "fp-abc")
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "not_found")
+
+    # -----------------------------------------------------------------------
+    # Tenant isolation on transitions (_transition()'s SELECT/UPDATE are now
+    # scoped by TenantID, read from the authenticated user, not the caller's
+    # input). A user from a different tenant must get the same "not_found"
+    # a nonexistent ApprovalID gets -- never a tenant-specific error that
+    # would confirm the row exists for someone else.
+    # -----------------------------------------------------------------------
+
+    def test_approve_pending_rejects_cross_tenant_approval_id(self):
+        cur = InMemoryApprovalCursor()
+        owner = make_user(user_id=1, tenant_id=1)
+        outsider = make_user(user_id=99, tenant_id=2)
+        with patch(AUDIT_PATCH_TARGET) as mock_audit:
+            created = create_pending_approval(cur, owner, 5232, 5482, "plan-1", "fp-abc", tenant_id=1)
+            result = approve_pending(cur, outsider, created.approval.approval_id,
+                                      created.approval.plan_fingerprint)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "not_found")
+        mock_audit.assert_not_called()
+        still_pending = fetch_current_approval(cur, 5232, 5482, "fp-abc")
+        self.assertEqual(still_pending.status, STATUS_PENDING)
+
+    def test_reject_pending_rejects_cross_tenant_approval_id(self):
+        cur = InMemoryApprovalCursor()
+        owner = make_user(user_id=1, tenant_id=1)
+        outsider = make_user(user_id=99, tenant_id=2)
+        with patch(AUDIT_PATCH_TARGET) as mock_audit:
+            created = create_pending_approval(cur, owner, 5232, 5482, "plan-1", "fp-abc", tenant_id=1)
+            result = reject_pending(cur, outsider, created.approval.approval_id,
+                                     created.approval.plan_fingerprint)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "not_found")
+        mock_audit.assert_not_called()
+        still_pending = fetch_current_approval(cur, 5232, 5482, "fp-abc")
+        self.assertEqual(still_pending.status, STATUS_PENDING)
+
+    def test_revoke_approved_rejects_cross_tenant_approval_id(self):
+        cur = InMemoryApprovalCursor()
+        owner = make_user(user_id=1, tenant_id=1)
+        outsider = make_user(user_id=99, tenant_id=2)
+        with patch(AUDIT_PATCH_TARGET):
+            created = create_pending_approval(cur, owner, 5232, 5482, "plan-1", "fp-abc", tenant_id=1)
+            approve_pending(cur, owner, created.approval.approval_id, created.approval.plan_fingerprint)
+        with patch(AUDIT_PATCH_TARGET) as mock_audit:
+            result = revoke_approved(cur, outsider, created.approval.approval_id,
+                                      created.approval.plan_fingerprint, reason="not mine to revoke")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "not_found")
+        mock_audit.assert_not_called()
+        still_approved = fetch_current_approval(cur, 5232, 5482, "fp-abc")
+        self.assertEqual(still_approved.status, STATUS_APPROVED)
+
+    def test_approve_pending_still_works_for_correct_tenant(self):
+        """Regression guard: the new TenantID filter must not break the
+        legitimate same-tenant path."""
+        cur = InMemoryApprovalCursor()
+        owner = make_user(user_id=1, tenant_id=7)
+        with patch(AUDIT_PATCH_TARGET):
+            created = create_pending_approval(cur, owner, 5232, 5482, "plan-1", "fp-abc", tenant_id=7)
+            result = approve_pending(cur, owner, created.approval.approval_id,
+                                      created.approval.plan_fingerprint, notes="same tenant, fine")
+        self.assertTrue(result.ok)
+        self.assertEqual(result.approval.status, STATUS_APPROVED)
+
+    def test_transition_with_unresolved_tenant_id_fails_closed(self):
+        """A caller whose user object carries no tenant_id at all (e.g. a
+        bare/malformed object from some future CLI path) must be refused
+        explicitly, never silently matched against an arbitrary tenant."""
+        cur = InMemoryApprovalCursor()
+        owner = make_user(user_id=1, tenant_id=1)
+        bad_caller = SimpleNamespace(
+            user_id=5, user_type='Admin', is_authenticated=True,
+            has_litrix_perm=lambda code: True,
+        )  # deliberately no `tenant_id` attribute
+        with patch(AUDIT_PATCH_TARGET) as mock_audit:
+            created = create_pending_approval(cur, owner, 5232, 5482, "plan-1", "fp-abc", tenant_id=1)
+            result = approve_pending(cur, bad_caller, created.approval.approval_id,
+                                      created.approval.plan_fingerprint)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "tenant_unresolved")
+        mock_audit.assert_not_called()
 
     def test_reversed_pair_is_a_different_approval_row_entirely(self):
         """Approving {survivor=5232, loser=5482} must never be reachable by
