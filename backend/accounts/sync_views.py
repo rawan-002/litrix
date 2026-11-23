@@ -364,7 +364,9 @@ def trigger_citation_refresh(request):
 
     Body (all optional): scope ('missing' default, or 'all' to re-refresh
     every paper), serp_budget (int >= 0, default 0 = OpenAlex only; caps
-    paid SerpAPI calls), user_id (restrict to one researcher).
+    paid SerpAPI calls), openalex_search_budget (int >= 0, default 800; caps
+    paid OpenAlex title-search calls — DOI lookups stay free/uncapped),
+    user_id (restrict to one researcher).
 
     Citation numbers only — the script never inserts papers, edits metadata,
     touches Authors links, or modifies Researcher.CitationsByYear (the
@@ -383,6 +385,14 @@ def trigger_citation_refresh(request):
         return Response({'error': 'serp_budget must be an integer'}, status=400)
     # Server-side ceiling so a UI typo can't burn the whole quota.
     serp_budget = min(serp_budget, 500)
+
+    try:
+        openalex_search_budget = max(0, int(request.data.get('openalex_search_budget', 800)))
+    except (TypeError, ValueError):
+        return Response({'error': 'openalex_search_budget must be an integer'}, status=400)
+    # Server-side ceiling: OpenAlex's own $1/day free budget covers ~1,000
+    # paid search calls, so stay comfortably under that even on a UI typo.
+    openalex_search_budget = min(openalex_search_budget, 900)
 
     user_id = request.data.get('user_id')
 
@@ -409,6 +419,7 @@ def trigger_citation_refresh(request):
         args += ['--serp-budget', str(serp_budget)]
     else:
         args.append('--no-serp')
+    args += ['--openalex-search-budget', str(openalex_search_budget)]
     if user_id:
         args += ['--user', str(int(user_id))]
 
@@ -426,6 +437,7 @@ def trigger_citation_refresh(request):
             __import__('json').dumps({
                 'scope': scope,
                 'serp_budget': serp_budget,
+                'openalex_search_budget': openalex_search_budget,
             }),
         ])
         job_id = cur.fetchone()[0]
@@ -439,6 +451,7 @@ def trigger_citation_refresh(request):
         'message': 'Citation refresh started',
         'scope': scope,
         'serp_budget': serp_budget,
+        'openalex_search_budget': openalex_search_budget,
     }, status=201)
 
 

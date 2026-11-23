@@ -2,9 +2,12 @@
 
 Unlike citations/per_paper.py (OpenAlex only), this covers the local/Arabic
 venues OpenAlex misses and the Scholar counts researchers actually compare
-against. Stage 1 is OpenAlex (free): DOI lookup, else a strict title+lastname
-match. Stage 2 is a SerpAPI Scholar title search for whatever Stage 1 couldn't
-resolve, hard-capped by --serp-budget so a run can't silently drain the quota.
+against. Stage 1 is OpenAlex: a free DOI lookup first, else a paid title
+search (hard-capped by --openalex-search-budget — DOI lookups are free and
+uncapped, but a title search costs against OpenAlex's own $1/day budget, and
+a run with no cap can burn through it and start 429-looping mid-run). Stage 2
+is a SerpAPI Scholar title search for whatever Stage 1 couldn't resolve,
+hard-capped by --serp-budget so a run can't silently drain that quota either.
 
 Routing is source-aware: papers with "ResearchPaper"."Source" = 'Scholar' (i.e.
 we originally pulled them from that researcher's own Google Scholar profile)
@@ -34,7 +37,6 @@ import csv
 import json
 import time
 import argparse
-import threading
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -43,7 +45,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import Json
-import httpx
+
+from openalex_client import OpenAlexClient
 
 try:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
@@ -97,43 +100,6 @@ def has_lastname_match(authorships, lastnames, require_all=False):
     return all(ln in text for ln in lastnames) if require_all else any(ln in text for ln in lastnames)
 
 
-_local = threading.local()
-
-
-def client():
-    if not hasattr(_local, 'c'):
-        _local.c = httpx.Client(
-            timeout=20,
-            headers={"User-Agent": f"LitrixRefreshHybrid/1.0 (mailto:{CONTACT_EMAIL})"},
-        )
-    return _local.c
-
-
-def openalex_get(url, params=None, retries=5):
-    p = dict(params or {})
-    p["mailto"] = CONTACT_EMAIL
-    if OPENALEX_API_KEY:
-        p["api_key"] = OPENALEX_API_KEY
-    backoff = [10, 30, 60, 120, 180]
-    for attempt in range(retries):
-        try:
-            r = client().get(url, params=p)
-            if r.status_code == 429:
-                wait = backoff[min(attempt, len(backoff) - 1)]
-                ra = r.headers.get("Retry-After")
-                if ra and ra.isdigit():
-                    wait = max(wait, min(int(ra), 300))
-                time.sleep(wait)
-                continue
-            if r.status_code == 404:
-                return None
-            r.raise_for_status()
-            return r.json()
-        except Exception:
-            time.sleep(2 + attempt * 2)
-    return None
-
-
 def to_year_dict(counts_by_year):
     if not counts_by_year:
         return {}
@@ -144,9 +110,10 @@ def to_year_dict(counts_by_year):
     }
 
 
-def openalex_fetch_one(paper_row, strict=False):
+def openalex_fetch_one(paper_row, oa_client, strict=False):
     """Returns (pid, year_dict|None, method). DOI lookup first (deterministic,
-    trusted even in strict mode), else a title search.
+    trusted even in strict mode, and free), else a title search (paid, capped
+    by oa_client's search budget).
 
     strict=True is used for papers NOT sourced from Google Scholar (ORCID /
     manual imports) — these have no SerpAPI cross-check available for us, so
@@ -158,8 +125,7 @@ def openalex_fetch_one(paper_row, strict=False):
     pid, doi, title, authors_str, pub_year = paper_row[0], paper_row[1], paper_row[2], paper_row[3], paper_row[4]
 
     if doi:
-        clean = str(doi).strip().lower().removeprefix("https://doi.org/").removeprefix("doi.org/")
-        oa = openalex_get(f"https://api.openalex.org/works/doi:{clean}")
+        oa = oa_client.lookup_by_doi(doi)
         if oa:
             cby = to_year_dict(oa.get("counts_by_year") or [])
             return (pid, cby, 'doi') if cby else (pid, {}, 'doi_empty')
@@ -173,10 +139,10 @@ def openalex_fetch_one(paper_row, strict=False):
         # risky to accept in strict mode; leave unresolved rather than guess.
         return (pid, None, 'strict_no_lastnames')
 
-    data = openalex_get(
-        "https://api.openalex.org/works",
-        {"search": title, "per-page": 8 if strict else 5},
-    )
+    if oa_client.search_budget is not None and oa_client.searches_used >= oa_client.search_budget:
+        return (pid, None, 'openalex_budget_exhausted')
+
+    data = oa_client.search_by_title(title, per_page=8 if strict else 5)
     if not data:
         return (pid, None, 'no_match')
 
@@ -349,6 +315,13 @@ def main():
     ap.add_argument("--serp-budget", type=int, default=None,
                     help="HARD cap on SerpAPI calls this run "
                          "(default: 50 in --apply, 0 in --dry-run).")
+    ap.add_argument("--openalex-search-budget", type=int, default=800,
+                    help="HARD cap on paid OpenAlex title-SEARCH calls this run "
+                         "(default 800, under the ~1,000/day the $1 free budget "
+                         "covers). DOI lookups are free and never counted against "
+                         "this. Once spent, remaining papers are left unresolved "
+                         "(Scholar-sourced ones still get a SerpAPI Stage 2 try) "
+                         "instead of hammering OpenAlex into repeated 429s.")
     ap.add_argument("--no-serp", action="store_true", help="OpenAlex only — skip Stage 2.")
     ap.add_argument("--write-citations-table", action="store_true",
                     help='Also UPSERT "Citations" + append "CitationsHistory".')
@@ -381,7 +354,15 @@ def main():
           f"{f' | user {args.user}' if args.user else ''}"
           f"{f' | years {years}' if years else ''}")
     print(f"SerpAPI fallback: {'ON (budget ' + str(serp_budget) + ' calls)' if use_serp else 'OFF'}")
-    print(f"OpenAlex API key: {'loaded (higher quota)' if OPENALEX_API_KEY else 'none (free polite pool)'}\n")
+    print(f"OpenAlex API key: {'loaded (higher quota)' if OPENALEX_API_KEY else 'none (free polite pool)'}")
+    print(f"OpenAlex search budget: {args.openalex_search_budget} paid title-search calls "
+          f"(DOI lookups are free and uncapped)\n")
+
+    oa_client = OpenAlexClient(
+        contact_email=CONTACT_EMAIL,
+        api_key=OPENALEX_API_KEY,
+        search_budget=args.openalex_search_budget,
+    )
 
     papers = select_papers(cur, args.user, only_missing=not args.all, limit=args.limit, years=years)
     print(f"Found {len(papers)} papers in scope\n")
@@ -421,7 +402,7 @@ def main():
         print(f"=== Stage 1: OpenAlex ({args.workers} workers) ===")
         done = 0
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = {pool.submit(openalex_fetch_one, p, p[7] != 'Scholar'): p[0] for p in papers}
+            futures = {pool.submit(openalex_fetch_one, p, oa_client, p[7] != 'Scholar'): p[0] for p in papers}
             for fut in as_completed(futures):
                 pid_fallback = futures[fut]
                 try:
@@ -594,9 +575,14 @@ def main():
     )
 
     print("=" * 70)
-    print(f"  OpenAlex via DOI      : {stats['oa_doi']}")
-    print(f"  OpenAlex via title    : {stats['oa_title']}")
+    print(f"  OpenAlex via DOI      : {stats['oa_doi']}  (free, uncapped)")
+    print(f"  OpenAlex via title    : {stats['oa_title']}  "
+          f"(paid searches used: {oa_client.searches_used}/{args.openalex_search_budget})")
     print(f"  OpenAlex found, 0 cit : {stats['oa_empty']}")
+    if oa_client.budget_exhausted:
+        print(f"  [warn] OpenAlex search budget exhausted during this run — some papers "
+              f"were left unresolved instead of retrying into 429s. Re-run tomorrow (budget "
+              f"resets daily) or pass a smaller --limit per run.")
     print(f"  SerpAPI accepted (OK) : {stats['serp_ok']}  "
           f"(calls used: {stats['serp_calls']}/{serp_budget if use_serp else 0})")
     print(f"  SerpAPI flagged       : {stats['serp_flagged']}")
