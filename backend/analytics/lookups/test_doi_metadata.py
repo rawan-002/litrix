@@ -1,0 +1,236 @@
+"""
+Tests for the Phase 2 DOI-metadata extensions to lookups/core.py
+(_crossref_authors, _openalex_authors, _reconstruct_openalex_abstract,
+the extended _paper_from_crossref/_paper_from_openalex, and
+paper_metadata_by_doi()'s CrossRef-primary/OpenAlex-enrichment merge).
+
+NO Django import anywhere in this file. core._request_json is monkey-
+patched in every test -- no external network request is ever made here.
+
+Run: cd backend && python analytics/lookups/test_doi_metadata.py
+"""
+import os
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from analytics.lookups import core  # noqa: E402
+
+
+CROSSREF_FULL = {
+    "message": {
+        "title": ["A Study of Things"],
+        "container-title": ["Journal of Examples"],
+        "ISSN": ["1234-5678"],
+        "publisher": "Example Press",
+        "published-print": {"date-parts": [[2024, 3, 1]]},
+        "DOI": "10.1000/xyz123",
+        "type": "journal-article",
+        "abstract": "<jats:p>This is the <jats:italic>abstract</jats:italic> text.</jats:p>",
+        "author": [
+            {"given": "Jane", "family": "Doe", "ORCID": "https://orcid.org/0000-0001-2345-6789",
+             "affiliation": [{"name": "Al-Baha University"}]},
+            {"given": "John", "family": "Smith", "affiliation": []},
+        ],
+    }
+}
+
+CROSSREF_NO_ABSTRACT_NO_AUTHORS = {
+    "message": {
+        "title": ["Bare Paper"],
+        "container-title": ["Some Journal"],
+        "ISSN": ["9999-0000"],
+        "publisher": "Pub Co",
+        "issued": {"date-parts": [[2023]]},
+        "DOI": "10.1000/bare1",
+        "type": "journal-article",
+    }
+}
+
+OPENALEX_FULL = {
+    "primary_location": {"source": {"display_name": "OA Journal", "issn": ["1111-2222"],
+                                     "issn_l": "1111-2222", "host_organization_name": "OA Press",
+                                     "type": "journal"}},
+    "title": "A Study of Things",
+    "publication_year": 2024,
+    "doi": "https://doi.org/10.1000/xyz123",
+    "type": "article",
+    "authorships": [
+        {"author": {"display_name": "Jane Doe", "orcid": "https://orcid.org/0000-0001-2345-6789"},
+         "institutions": [{"display_name": "Al-Baha University"}]},
+        {"author": {"display_name": "John Smith"}, "institutions": []},
+    ],
+    "abstract_inverted_index": {"This": [0], "is": [1], "an": [2], "abstract": [3]},
+}
+
+
+def _fake_request_json(responses):
+    """responses: dict url-substring -> json dict. Returns a function
+    suitable for patching core._request_json."""
+    def _fn(url, params=None):
+        for key, value in responses.items():
+            if key in url:
+                return value
+        return None
+    return _fn
+
+
+class CrossrefParsingTests(unittest.TestCase):
+    def test_extracts_ordered_authors_with_orcid_and_affiliation(self):
+        with patch.object(core, "_request_json", _fake_request_json(
+                {"api.crossref.org": CROSSREF_FULL})):
+            paper = core._paper_from_crossref("10.1000/xyz123")
+        self.assertEqual(len(paper["authors"]), 2)
+        self.assertEqual(paper["authors"][0]["name"], "Jane Doe")
+        self.assertEqual(paper["authors"][0]["orcid"], "0000-0001-2345-6789")
+        self.assertEqual(paper["authors"][0]["affiliation"], "Al-Baha University")
+        self.assertEqual(paper["authors"][1]["name"], "John Smith")
+        self.assertIsNone(paper["authors"][1]["orcid"])
+        self.assertIsNone(paper["authors"][1]["affiliation"])
+
+    def test_extracts_and_strips_jats_abstract(self):
+        with patch.object(core, "_request_json", _fake_request_json(
+                {"api.crossref.org": CROSSREF_FULL})):
+            paper = core._paper_from_crossref("10.1000/xyz123")
+        self.assertEqual(paper["abstract"], "This is the abstract text.")
+
+    def test_missing_abstract_is_none_not_a_failed_lookup(self):
+        with patch.object(core, "_request_json", _fake_request_json(
+                {"api.crossref.org": CROSSREF_NO_ABSTRACT_NO_AUTHORS})):
+            paper = core._paper_from_crossref("10.1000/bare1")
+        self.assertIsNotNone(paper)
+        self.assertIsNone(paper["abstract"])
+        self.assertEqual(paper["authors"], [])
+
+    def test_malformed_author_entry_is_skipped_not_fatal(self):
+        data = {"message": dict(CROSSREF_FULL["message"], author=[
+            {"given": "Jane", "family": "Doe"}, "not-a-dict", {"family": ""},
+        ])}
+        with patch.object(core, "_request_json", _fake_request_json({"api.crossref.org": data})):
+            paper = core._paper_from_crossref("10.1000/xyz123")
+        self.assertEqual(len(paper["authors"]), 1)
+        self.assertEqual(paper["authors"][0]["name"], "Jane Doe")
+
+
+class OpenAlexParsingTests(unittest.TestCase):
+    def test_extracts_ordered_authorships_with_orcid_and_institution(self):
+        with patch.object(core, "_request_json", _fake_request_json(
+                {"api.openalex.org": OPENALEX_FULL})):
+            paper = core._paper_from_openalex("10.1000/xyz123")
+        self.assertEqual(len(paper["authors"]), 2)
+        self.assertEqual(paper["authors"][0]["name"], "Jane Doe")
+        self.assertEqual(paper["authors"][0]["orcid"], "0000-0001-2345-6789")
+        self.assertEqual(paper["authors"][0]["affiliation"], "Al-Baha University")
+
+    def test_falls_back_to_raw_affiliation_strings_when_no_institutions(self):
+        data = dict(OPENALEX_FULL, authorships=[
+            {"author": {"display_name": "Solo Author"}, "institutions": [],
+             "raw_affiliation_strings": ["Some Dept, Some Uni"]},
+        ])
+        with patch.object(core, "_request_json", _fake_request_json({"api.openalex.org": data})):
+            paper = core._paper_from_openalex("10.1000/xyz123")
+        self.assertEqual(paper["authors"][0]["affiliation"], "Some Dept, Some Uni")
+
+    def test_reconstructs_abstract_from_inverted_index(self):
+        with patch.object(core, "_request_json", _fake_request_json(
+                {"api.openalex.org": OPENALEX_FULL})):
+            paper = core._paper_from_openalex("10.1000/xyz123")
+        self.assertEqual(paper["abstract"], "This is an abstract")
+
+    def test_missing_inverted_index_gives_none(self):
+        data = dict(OPENALEX_FULL)
+        data.pop("abstract_inverted_index")
+        with patch.object(core, "_request_json", _fake_request_json({"api.openalex.org": data})):
+            paper = core._paper_from_openalex("10.1000/xyz123")
+        self.assertIsNone(paper["abstract"])
+
+    def test_malformed_inverted_index_gives_none_not_garbage(self):
+        for bad_index in ({"word": "not-a-list"}, {"word": [-1]}, {"word": ["x"]}, "not-a-dict", {}):
+            self.assertIsNone(core._reconstruct_openalex_abstract(bad_index))
+
+    def test_inverted_index_handles_repeated_words(self):
+        idx = {"the": [0, 3], "cat": [1], "sat": [2]}
+        self.assertEqual(core._reconstruct_openalex_abstract(idx), "the cat sat the")
+
+
+class FallbackAndEnrichmentTests(unittest.TestCase):
+    def test_crossref_primary_used_when_complete(self):
+        with patch.object(core, "_request_json", _fake_request_json({
+                "api.crossref.org": CROSSREF_FULL, "api.openalex.org": OPENALEX_FULL})):
+            paper = core.paper_metadata_by_doi("10.1000/xyz123")
+        self.assertEqual(paper["source"], "CrossRef")
+        # CrossRef already had an abstract -- OpenAlex must never be
+        # queried at all when nothing is missing.
+        with patch.object(core, "_paper_from_openalex") as mock_openalex:
+            with patch.object(core, "_request_json", _fake_request_json(
+                    {"api.crossref.org": CROSSREF_FULL})):
+                core.paper_metadata_by_doi("10.1000/xyz123")
+            mock_openalex.assert_not_called()
+
+    def test_openalex_enriches_missing_abstract_without_overwriting_present_fields(self):
+        with patch.object(core, "_request_json", _fake_request_json({
+                "api.crossref.org": CROSSREF_NO_ABSTRACT_NO_AUTHORS,
+                "api.openalex.org": OPENALEX_FULL})):
+            paper = core.paper_metadata_by_doi("10.1000/bare1")
+        # journal/publisher/doi came from CrossRef (primary) and must be
+        # untouched even though OpenAlex was also queried for enrichment.
+        self.assertEqual(paper["journal"], "Some Journal")
+        self.assertEqual(paper["publisher"], "Pub Co")
+        self.assertEqual(paper["field_sources"]["journal"], "CrossRef")
+        # abstract/authors were missing from CrossRef -- filled from OpenAlex.
+        self.assertEqual(paper["abstract"], "This is an abstract")
+        self.assertEqual(paper["field_sources"]["abstract"], "OpenAlex")
+        self.assertEqual(len(paper["authors"]), 2)
+        self.assertEqual(paper["field_sources"]["authors"], "OpenAlex")
+
+    def test_full_openalex_fallback_when_crossref_has_no_hit(self):
+        with patch.object(core, "_request_json", _fake_request_json(
+                {"api.openalex.org": OPENALEX_FULL})):
+            paper = core.paper_metadata_by_doi("10.1000/xyz123")
+        self.assertEqual(paper["source"], "OpenAlex")
+        self.assertEqual(paper["field_sources"]["journal"], "OpenAlex")
+
+    def test_returns_none_when_neither_provider_hits(self):
+        with patch.object(core, "_request_json", _fake_request_json({})):
+            paper = core.paper_metadata_by_doi("10.1000/nonexistent")
+        self.assertIsNone(paper)
+
+    def test_empty_authors_list_is_treated_as_missing_for_enrichment(self):
+        """A paper whose CrossRef authors list is genuinely empty ([])
+        must still be eligible for OpenAlex author enrichment -- an empty
+        list must never be mistaken for 'CrossRef already provided this'."""
+        self.assertFalse(core._has_value([]))
+        self.assertFalse(core._has_value(None))
+        self.assertFalse(core._has_value(""))
+        self.assertTrue(core._has_value("x"))
+        self.assertTrue(core._has_value(["x"]))
+        self.assertTrue(core._has_value(0))  # a real year of 0 (edge case) must count as present
+
+
+class DoiNormalizationEdgeCaseTests(unittest.TestCase):
+    """doi_value()/is_doi() -- lookups/core.py's own light-weight helpers,
+    distinct from doi_pipeline.normalize.normalize_doi() but exercised
+    here because paper_metadata_by_doi()'s callers build the request URL
+    from doi_value()'s output."""
+
+    def test_doi_value_strips_doi_org_prefix(self):
+        self.assertEqual(core.doi_value("https://doi.org/10.1000/xyz123"), "10.1000/xyz123")
+
+    def test_doi_value_strips_trailing_punctuation(self):
+        self.assertEqual(core.doi_value("10.1000/xyz123)."), "10.1000/xyz123")
+
+    def test_doi_value_handles_empty_and_none(self):
+        self.assertEqual(core.doi_value(""), "")
+        self.assertEqual(core.doi_value(None), "")
+
+    def test_is_doi_recognizes_bare_and_prefixed_forms(self):
+        self.assertTrue(core.is_doi("10.1000/xyz123"))
+        self.assertTrue(core.is_doi("https://doi.org/10.1000/xyz123"))
+        self.assertFalse(core.is_doi("not a doi"))
+        self.assertFalse(core.is_doi(""))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

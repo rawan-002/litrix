@@ -301,6 +301,84 @@ def journal_by_name(name: str) -> Optional[dict]:
     return None
 
 
+def _strip_orcid_url(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    return (raw.replace("https://orcid.org/", "")
+               .replace("http://orcid.org/", "").strip() or None)
+
+
+def _crossref_authors(item: dict) -> List[dict]:
+    """Ordered author list from a CrossRef work's raw `author[]` array.
+    Each entry: {name, orcid, affiliation}. A malformed individual entry
+    is skipped, never fails the whole extraction."""
+    authors = []
+    for a in item.get("author") or []:
+        if not isinstance(a, dict):
+            continue
+        given  = clean_text(a.get("given", "") or "")
+        family = clean_text(a.get("family", "") or "")
+        name = f"{given} {family}".strip() or clean_text(a.get("name", "") or "")
+        if not name:
+            continue
+        affs = [clean_text(x.get("name", "")) for x in (a.get("affiliation") or [])
+                if isinstance(x, dict) and x.get("name")]
+        authors.append({
+            "name":        name,
+            "orcid":       _strip_orcid_url(a.get("ORCID")),
+            "affiliation": affs[0] if affs else None,
+        })
+    return authors
+
+
+def _openalex_authors(data: dict) -> List[dict]:
+    """Ordered author list from an OpenAlex work's raw `authorships[]` array."""
+    authors = []
+    for a in data.get("authorships") or []:
+        if not isinstance(a, dict):
+            continue
+        author = a.get("author") or {}
+        name = clean_text(author.get("display_name", "") or "")
+        if not name:
+            continue
+        insts = [clean_text(i.get("display_name", "")) for i in (a.get("institutions") or [])
+                 if isinstance(i, dict) and i.get("display_name")]
+        if not insts:
+            insts = [clean_text(x) for x in (a.get("raw_affiliation_strings") or []) if x]
+        authors.append({
+            "name":        name,
+            "orcid":       _strip_orcid_url(author.get("orcid")),
+            "affiliation": insts[0] if insts else None,
+        })
+    return authors
+
+
+def _reconstruct_openalex_abstract(inverted_index) -> Optional[str]:
+    """OpenAlex stores the abstract as {word: [positions...]} rather than
+    plain text (to avoid redistributing full-text verbatim under its terms).
+    Reconstructs original word order. Returns None -- never partial or
+    garbled text -- on any malformed input; a broken index must look
+    identical to 'no abstract available', never surface as corrupted text."""
+    if not inverted_index or not isinstance(inverted_index, dict):
+        return None
+    try:
+        slots = {}
+        max_pos = -1
+        for word, positions in inverted_index.items():
+            if not isinstance(positions, list):
+                return None
+            for pos in positions:
+                if not isinstance(pos, int) or pos < 0:
+                    return None
+                slots[pos] = word
+                max_pos = max(max_pos, pos)
+        if max_pos < 0:
+            return None
+        return " ".join(slots.get(i, "") for i in range(max_pos + 1)).strip() or None
+    except (TypeError, ValueError):
+        return None
+
+
 def _paper_from_crossref(doi: str) -> Optional[dict]:
     data = _request_json(f"https://api.crossref.org/works/{doi_value(doi)}")
     if not data:
@@ -310,6 +388,11 @@ def _paper_from_crossref(doi: str) -> Optional[dict]:
     journals = [clean_text(x) for x in item.get("container-title", []) if x]
     date = item.get("published-print") or item.get("published-online") or item.get("issued") or {}
     year = (date.get("date-parts") or [[None]])[0][0]
+    # CrossRef's `abstract`, when present, is JATS-XML-tagged text (e.g.
+    # "<jats:p>...</jats:p>") -- clean_text()'s existing tag-stripping
+    # regex already handles arbitrary XML tags, reused as-is rather than
+    # writing a second stripper. Frequently absent -- never guessed here.
+    raw_abstract = item.get("abstract")
     return {
         "source":      "CrossRef",
         "paper_title": titles[0] if titles else "",
@@ -319,6 +402,8 @@ def _paper_from_crossref(doi: str) -> Optional[dict]:
         "year":        year,
         "doi":         item.get("DOI", ""),
         "type":        item.get("type", ""),
+        "authors":     _crossref_authors(item),
+        "abstract":    clean_text(raw_abstract) if raw_abstract else None,
     }
 
 
@@ -343,15 +428,93 @@ def _paper_from_openalex(doi: str) -> Optional[dict]:
         "year":        data.get("publication_year"),
         "doi":         found_doi,
         "type":        data.get("type", "") or source.get("type", ""),
+        "authors":     _openalex_authors(data),
+        "abstract":    _reconstruct_openalex_abstract(data.get("abstract_inverted_index")),
     }
 
 
 def paper_by_doi(doi: str) -> Optional[dict]:
-    """Try CrossRef first, fallback to OpenAlex. Returns None if neither hits."""
+    """Try CrossRef first, fallback to OpenAlex. Returns None if neither hits.
+
+    Unchanged since before Phase 2 -- this is still a simple "first usable
+    hit wins" lookup, kept exactly as-is because backfill_dois.py and
+    enrich_quartiles.py (its only two existing callers) depend on this
+    shape. The two parsers above now also return `authors`/`abstract`
+    keys, which these existing callers simply never read -- additive, not
+    a behavior change for them. See paper_metadata_by_doi() below for the
+    DOI-based-submission workflow's own richer, enrichment-aware lookup."""
     for fn in (_paper_from_crossref, _paper_from_openalex):
         paper = fn(doi)
         if paper and (paper.get("journal") or paper.get("issn")):
             return paper
+    return None
+
+
+_METADATA_FIELDS = (
+    "paper_title", "journal", "issn", "publisher", "year", "doi", "type",
+    "authors", "abstract",
+)
+
+
+def _has_value(v) -> bool:
+    """True for a genuinely-present value. Deliberately excludes None, '',
+    and [] so an empty authors list or blank abstract reads as 'still
+    missing' -- not as 'this provider already supplied it'."""
+    if v is None:
+        return False
+    if isinstance(v, (str, list)):
+        return len(v) > 0
+    return True
+
+
+def paper_metadata_by_doi(doi: str) -> Optional[dict]:
+    """Full metadata lookup for the DOI-based-submission workflow (Phase 2).
+
+    CrossRef is the primary provider. When it produces a usable paper
+    (same "has a journal or issn" bar paper_by_doi() uses), OpenAlex is
+    additionally queried ONLY to enrich whichever _METADATA_FIELDS CrossRef
+    left empty (most commonly `abstract`, which CrossRef rarely supplies)
+    -- never to overwrite a field CrossRef already provided (_has_value()
+    gate on the OpenAlex side). If CrossRef has no hit at all, OpenAlex is
+    used as a full fallback instead, exactly as paper_by_doi() does.
+
+    An unconditional second provider call on every lookup would double the
+    external-request cost for no benefit when CrossRef already returned
+    everything -- OpenAlex is only queried when something is still missing.
+
+    Returns None only if neither provider produces a usable paper.
+    Otherwise returns a dict with every _METADATA_FIELDS key, 'source'
+    (this paper's primary provider), and 'field_sources' --
+    {field_name: 'CrossRef'|'OpenAlex'} for every field with a genuine
+    value, so a caller can display per-field provenance, not just a
+    single overall source."""
+    crossref = _paper_from_crossref(doi)
+    has_crossref = bool(crossref) and (crossref.get("journal") or crossref.get("issn"))
+
+    if has_crossref:
+        merged = dict(crossref)
+        field_sources = {f: "CrossRef" for f in _METADATA_FIELDS if _has_value(merged.get(f))}
+
+        missing = [f for f in _METADATA_FIELDS if not _has_value(merged.get(f))]
+        if missing:
+            openalex = _paper_from_openalex(doi)
+            if openalex:
+                for f in missing:
+                    if _has_value(openalex.get(f)):
+                        merged[f] = openalex[f]
+                        field_sources[f] = "OpenAlex"
+
+        merged["field_sources"] = field_sources
+        return merged
+
+    # CrossRef had nothing usable at all -- full OpenAlex fallback.
+    openalex = _paper_from_openalex(doi)
+    if openalex and (openalex.get("journal") or openalex.get("issn")):
+        openalex["field_sources"] = {
+            f: "OpenAlex" for f in _METADATA_FIELDS if _has_value(openalex.get(f))
+        }
+        return openalex
+
     return None
 
 

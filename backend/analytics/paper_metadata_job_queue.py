@@ -1,0 +1,255 @@
+"""
+Plain-Python core for the DOI metadata job queue (PaperMetadataJob).
+
+No Django import anywhere in this file -- mirrors backend/tools/
+dedup_papers.py's/merge_executor.py's own convention of keeping the real
+logic testable with a mocked psycopg2-style cursor and zero Django
+dependency (confirmed: neither of those files' own test files calls
+django.setup() either). The Django-facing layer
+(paper_metadata_service.py, the two API views, and the
+process_paper_metadata_jobs management command) are thin wrappers around
+the functions here -- the one existing precedent for a DB-backed job
+queue in this project, send_due_notifications.py, embeds its claim logic
+directly inside the management command; this module deliberately
+extracts that logic instead, specifically so it can be unit-tested
+without any Django import at all.
+
+Every function here takes an already-open DB cursor (`cur`) and performs
+no commit/rollback of its own -- the caller is responsible for wrapping
+each call in its own short transaction. Critically: NOTHING in this
+module ever makes an external HTTP request -- claiming, completing, and
+failing a job are all pure, short database operations. The actual
+CrossRef/OpenAlex call happens in the worker, strictly between a claim
+transaction and a completion transaction, never inside either (Phase 2's
+explicit "never hold a transaction open while waiting for an external
+HTTP request" requirement).
+"""
+import json
+from dataclasses import dataclass
+from typing import Optional
+
+STATUS_QUEUED = "QUEUED"
+STATUS_RUNNING = "RUNNING"
+STATUS_SUCCEEDED = "SUCCEEDED"
+STATUS_FAILED = "FAILED"
+ALL_STATUSES = {STATUS_QUEUED, STATUS_RUNNING, STATUS_SUCCEEDED, STATUS_FAILED}
+
+DEFAULT_MAX_ATTEMPTS = 5
+
+# A single provider call's own timeout (lookups/core.py's REQUEST_TIMEOUT)
+# is 25s; a genuinely-alive worker should never hold RUNNING anywhere
+# near this long, so 300s (5 min) is a conservative stale-job threshold,
+# not a tight one.
+STALE_RUNNING_AFTER_SECONDS = 300
+
+# Re-request policy: a SUCCEEDED job under this age is handed back as-is
+# instead of re-querying the provider for an identical, very recent
+# request. Older SUCCEEDED jobs, and any FAILED job regardless of age,
+# always allow a brand-new job to be created.
+SUCCEEDED_REUSE_WINDOW_SECONDS = 3600
+
+JOB_COLUMNS = [
+    "JobID", "TenantID", "RequestedByUserID", "Doi", "Status", "Attempts",
+    "MaxAttempts", "NextRetryAt", "LockedAt", "LockedBy", "StartedAt",
+    "CompletedAt", "ErrorCode", "ErrorMessage", "ResultPayload",
+    "ProviderUsed", "CreatedAt",
+]
+_JOB_COLS_SQL = ', '.join(f'"{c}"' for c in JOB_COLUMNS)
+
+
+@dataclass(frozen=True)
+class Job:
+    job_id: int
+    tenant_id: int
+    requested_by_user_id: int
+    doi: str
+    status: str
+    attempts: int
+    max_attempts: int
+    next_retry_at: object
+    locked_at: object
+    locked_by: Optional[str]
+    started_at: object
+    completed_at: object
+    error_code: Optional[str]
+    error_message: Optional[str]
+    result_payload: Optional[dict]
+    provider_used: Optional[str]
+    created_at: object
+
+    def to_dict(self) -> dict:
+        return {
+            "jobId": self.job_id,
+            "doi": self.doi,
+            "status": self.status,
+            "attempts": self.attempts,
+            "maxAttempts": self.max_attempts,
+            "errorCode": self.error_code,
+            "errorMessage": self.error_message,
+            "result": self.result_payload,
+            "providerUsed": self.provider_used,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "startedAt": self.started_at.isoformat() if self.started_at else None,
+            "completedAt": self.completed_at.isoformat() if self.completed_at else None,
+        }
+
+
+def _row_to_job(row) -> Optional[Job]:
+    if row is None:
+        return None
+    return Job(*row)
+
+
+def compute_backoff_seconds(attempts: int) -> int:
+    """Bounded exponential backoff: 30s, 60s, 120s, 240s, ... capped at
+    900s (15 min). `attempts` is the count INCLUDING the attempt that just
+    failed (i.e. 1 after the first failure)."""
+    base = 30 * (2 ** max(0, attempts - 1))
+    return min(base, 900)
+
+
+def enqueue_job(cur, tenant_id: int, user_id: int, normalized_doi: str):
+    """Create a new QUEUED job, or return an existing active/recent one
+    for this (tenant, doi) -- see module docstring's re-request policy.
+    Returns (Job, created: bool). Caller must already be inside a short
+    transaction.atomic(); `normalized_doi` must already be
+    normalize_doi()'s output (see paper_metadata_service.py) -- this
+    function performs no DOI validation of its own."""
+    cur.execute(
+        f'''SELECT {_JOB_COLS_SQL} FROM "PaperMetadataJob"
+            WHERE "TenantID" = %s AND "Doi" = %s
+              AND ("Status" IN ('QUEUED', 'RUNNING')
+                   OR ("Status" = 'SUCCEEDED'
+                       AND "CompletedAt" > NOW() - INTERVAL '1 second' * %s))
+            ORDER BY "CreatedAt" DESC
+            LIMIT 1''',
+        (tenant_id, normalized_doi, SUCCEEDED_REUSE_WINDOW_SECONDS),
+    )
+    existing = _row_to_job(cur.fetchone())
+    if existing:
+        return existing, False
+
+    cur.execute(
+        f'''INSERT INTO "PaperMetadataJob"
+                ("TenantID", "RequestedByUserID", "Doi", "Status", "MaxAttempts")
+            VALUES (%s, %s, %s, '{STATUS_QUEUED}', %s)
+            RETURNING {_JOB_COLS_SQL}''',
+        (tenant_id, user_id, normalized_doi, DEFAULT_MAX_ATTEMPTS),
+    )
+    return _row_to_job(cur.fetchone()), True
+
+
+def claim_next_job(cur, worker_id: str):
+    """Atomically claim one QUEUED, due (NextRetryAt <= NOW()) job --
+    SELECT ... FOR UPDATE SKIP LOCKED inside a single UPDATE statement's
+    own subquery, so two workers racing to claim never both succeed on
+    the same row (the exact pattern send_due_notifications.py already
+    uses for ScheduledNotification, here claiming exactly one row rather
+    than a batch, since each job requires its own, individually-timed
+    external call). Returns the claimed Job, or None if nothing is due.
+    Caller must already be inside a short transaction.atomic() -- this
+    function never makes a network call itself."""
+    cur.execute(
+        f'''UPDATE "PaperMetadataJob"
+            SET "Status" = '{STATUS_RUNNING}', "LockedAt" = NOW(),
+                "LockedBy" = %s, "StartedAt" = NOW(), "Attempts" = "Attempts" + 1
+            WHERE "JobID" = (
+                SELECT "JobID" FROM "PaperMetadataJob"
+                WHERE "Status" = '{STATUS_QUEUED}' AND "NextRetryAt" <= NOW()
+                ORDER BY "NextRetryAt" ASC
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            RETURNING {_JOB_COLS_SQL}''',
+        (worker_id,),
+    )
+    return _row_to_job(cur.fetchone())
+
+
+def recover_stale_jobs(cur, stale_after_seconds: int = STALE_RUNNING_AFTER_SECONDS) -> int:
+    """Reset any RUNNING job whose LockedAt is older than
+    `stale_after_seconds` back to QUEUED (if attempts remain) or straight
+    to FAILED (if exhausted) -- recovers from a worker that crashed or
+    was killed mid-job without ever reaching complete_job_success/
+    complete_job_failure. Returns the number of rows recovered. Caller
+    must already be inside a short transaction.atomic()."""
+    cur.execute(
+        f'''UPDATE "PaperMetadataJob"
+            SET "Status" = CASE WHEN "Attempts" >= "MaxAttempts"
+                                 THEN '{STATUS_FAILED}' ELSE '{STATUS_QUEUED}' END,
+                "ErrorCode" = CASE WHEN "Attempts" >= "MaxAttempts"
+                                   THEN 'STALE_WORKER' ELSE "ErrorCode" END,
+                "ErrorMessage" = CASE WHEN "Attempts" >= "MaxAttempts"
+                                      THEN 'Worker became unresponsive and attempts were exhausted'
+                                      ELSE "ErrorMessage" END,
+                "CompletedAt" = CASE WHEN "Attempts" >= "MaxAttempts" THEN NOW() ELSE NULL END,
+                "NextRetryAt" = NOW(),
+                "LockedAt" = NULL, "LockedBy" = NULL
+            WHERE "Status" = '{STATUS_RUNNING}'
+              AND "LockedAt" < NOW() - INTERVAL '1 second' * %s''',
+        (stale_after_seconds,),
+    )
+    return cur.rowcount
+
+
+def complete_job_success(cur, job_id: int, result_payload: dict, provider_used: str) -> bool:
+    """Marks a RUNNING job SUCCEEDED. Returns False (no-op) if the job was
+    not actually RUNNING under this JobID -- defensive against a job
+    that was concurrently recovered as stale between claim and
+    completion. Caller must already be inside a short transaction.atomic()."""
+    cur.execute(
+        f'''UPDATE "PaperMetadataJob"
+            SET "Status" = '{STATUS_SUCCEEDED}', "CompletedAt" = NOW(),
+                "ResultPayload" = %s::jsonb, "ProviderUsed" = %s,
+                "LockedAt" = NULL, "LockedBy" = NULL
+            WHERE "JobID" = %s AND "Status" = '{STATUS_RUNNING}' ''',
+        (json.dumps(result_payload), provider_used, job_id),
+    )
+    return cur.rowcount == 1
+
+
+def complete_job_failure(cur, job_id: int, attempts: int, max_attempts: int,
+                          error_code: str, error_message: str) -> bool:
+    """Marks a RUNNING job FAILED (attempts exhausted) or QUEUED again
+    with a backed-off NextRetryAt (attempts remain). `error_message` is
+    truncated to the column width -- callers must pass a safe,
+    pre-sanitized message, never a raw exception string (see
+    process_paper_metadata_jobs.py). Returns False if the job was not
+    actually RUNNING under this JobID. Caller must already be inside a
+    short transaction.atomic()."""
+    safe_message = (error_message or "")[:500]
+    if attempts >= max_attempts:
+        cur.execute(
+            f'''UPDATE "PaperMetadataJob"
+                SET "Status" = '{STATUS_FAILED}', "CompletedAt" = NOW(),
+                    "ErrorCode" = %s, "ErrorMessage" = %s,
+                    "LockedAt" = NULL, "LockedBy" = NULL
+                WHERE "JobID" = %s AND "Status" = '{STATUS_RUNNING}' ''',
+            (error_code, safe_message, job_id),
+        )
+    else:
+        delay = compute_backoff_seconds(attempts)
+        cur.execute(
+            f'''UPDATE "PaperMetadataJob"
+                SET "Status" = '{STATUS_QUEUED}',
+                    "ErrorCode" = %s, "ErrorMessage" = %s,
+                    "NextRetryAt" = NOW() + INTERVAL '1 second' * %s,
+                    "LockedAt" = NULL, "LockedBy" = NULL
+                WHERE "JobID" = %s AND "Status" = '{STATUS_RUNNING}' ''',
+            (error_code, safe_message, delay, job_id),
+        )
+    return cur.rowcount == 1
+
+
+def get_job_for_tenant(cur, tenant_id: int, job_id: int):
+    """Tenant-scoped read by JobID. Returns None for a job that doesn't
+    exist OR belongs to a different tenant -- these are deliberately
+    indistinguishable to the caller, matching this project's established
+    duplicate-merge/manual-paper-entry convention of never revealing
+    cross-tenant existence."""
+    cur.execute(
+        f'''SELECT {_JOB_COLS_SQL} FROM "PaperMetadataJob"
+            WHERE "JobID" = %s AND "TenantID" = %s''',
+        (job_id, tenant_id),
+    )
+    return _row_to_job(cur.fetchone())

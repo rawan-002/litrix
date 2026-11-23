@@ -1,1 +1,13 @@
 web: gunicorn litrix_backend.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 120
+
+# Phase 2 (DOI-Based Research Submission) -- the PaperMetadataJob
+# worker. This line alone does NOT create a running service: Render
+# does not auto-provision extra Procfile process types the way
+# Heroku did. It is additive and inert until a human either (a) creates
+# a second Render service (type: Background Worker, same repo/branch)
+# with its Start Command set to this line's command, or (b) adopts the
+# draft render.yaml alongside this Procfile, which declares that same
+# service as code. See this phase's implementation report, section 7,
+# for the full reasoning and plan/cost caveat. Never deployed by this
+# phase.
+worker: python manage.py process_paper_metadata_jobs --loop

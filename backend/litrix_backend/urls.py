@@ -8,6 +8,10 @@ Top-level routes:
                             analytics.urls, which is a protected,
                             already-committed file for the duplicate-
                             merge feature)
+    /api/paper-metadata/  → DOI metadata job API (Phase 2 of DOI-based
+                            research submission; same reason as
+                            manual-papers above -- kept out of the
+                            protected analytics.urls)
     /api-auth/            → DRF browsable login/logout (dev only)
 """
 from django.contrib import admin
@@ -17,6 +21,7 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/auth/', include('accounts.urls')),
     path('api/manual-papers/', include('analytics.manual_paper_urls')),
+    path('api/paper-metadata/', include('analytics.paper_metadata_urls')),
     path('api/', include('analytics.urls')),
     path('api-auth/', include('rest_framework.urls')),
 ]
