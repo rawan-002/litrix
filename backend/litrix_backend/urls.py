@@ -12,6 +12,10 @@ Top-level routes:
                             research submission; same reason as
                             manual-papers above -- kept out of the
                             protected analytics.urls)
+    /api/paper-submissions/ → Paper submission & approval workflow
+                            (Phase 3 of DOI-based research submission;
+                            same reason as manual-papers/paper-metadata
+                            above -- kept out of the protected analytics.urls)
     /api-auth/            → DRF browsable login/logout (dev only)
 """
 from django.contrib import admin
@@ -22,6 +26,7 @@ urlpatterns = [
     path('api/auth/', include('accounts.urls')),
     path('api/manual-papers/', include('analytics.manual_paper_urls')),
     path('api/paper-metadata/', include('analytics.paper_metadata_urls')),
+    path('api/paper-submissions/', include('analytics.paper_submission_urls')),
     path('api/', include('analytics.urls')),
     path('api-auth/', include('rest_framework.urls')),
 ]
