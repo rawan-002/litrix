@@ -7,7 +7,6 @@ from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import Json
 from serpapi import GoogleSearch
-import httpx
 
 try:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
@@ -20,10 +19,21 @@ SERP_KEY = os.getenv("SERP_API_KEY")
 if not SERP_KEY:
     print("Missing SERP_API_KEY")
     sys.exit(1)
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "noreply@example.com")
+OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
+from openalex_client import OpenAlexClient
+
+# One client, reused for the whole run (one researcher's articles) --
+# search_by_title() is paid (OpenAlex title SEARCH), capped here the same
+# way citations/refresh_hybrid.py caps its own: so a single researcher sync
+# can never silently burn an unbounded chunk of the $1/day OpenAlex budget.
+# DOI lookups elsewhere in the pipeline (not used by this script) stay free.
+_oa_client = OpenAlexClient(contact_email=CONTACT_EMAIL, api_key=OPENALEX_API_KEY, search_budget=300)
 
 
 def normalize_title(t):
@@ -122,16 +132,10 @@ def openalex_enrich(title, scholar_authors_str):
     lastnames = extract_lastnames(scholar_authors_str)
     if not lastnames:
         return None, None, None
-    try:
-        r = httpx.get(
-            "https://api.openalex.org/works",
-            params={"search": title, "per-page": 5, "mailto": "ra20awn@gmail.com"},
-            timeout=20,
-        )
-        r.raise_for_status()
-        results = r.json().get("results", []) or []
-    except Exception:
+    data = _oa_client.search_by_title(title, per_page=5)
+    if not data:
         return None, None, None
+    results = data.get("results", []) or []
     for w in results:
         if normalize_title(w.get("title") or "") != n_target:
             continue
