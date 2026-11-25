@@ -170,3 +170,196 @@ def record_success(cur, import_run_id, tenant_id, researcher_id, paper_id,
         ''',
         (import_run_id,),
     )
+
+
+# =============================================================================
+# psycopg2 variants (Phase 3.2, Slice 2) -- for standalone CLI scraper
+# scripts (backend/scrapers/, backend/tools/, backend/*.py) that talk to
+# psycopg2 directly via litrix_db.db(), per CLAUDE.md's "two write paths"
+# doctrine: scrapers never depend on Django. These are fully independent
+# implementations of the same contracts as the Django-based functions
+# above -- they do not call, import from, or alter the behavior of any
+# function above. Verified (Phase 3.2, Slice 2) that this module's
+# existing `from django.db import transaction, connection` import is safe
+# to leave in place for a non-Django caller: `django.db.connection` is a
+# lazy proxy that only raises ImproperlyConfigured when actually USED
+# (e.g. `.cursor()`), not at import time -- confirmed by direct test,
+# this phase -- so a psycopg2-only script importing this module never
+# triggers Django settings/setup.
+#
+# `db_connect` below is a zero-arg callable returning a NEW psycopg2
+# connection (callers pass litrix_db.db) -- each "independent" helper
+# opens, uses, commits, and closes its OWN connection, so its durability
+# never depends on whatever connection/transaction the caller's main work
+# loop is using.
+# =============================================================================
+
+def resolve_tenant_for_user_psycopg2(cur, user_id):
+    """psycopg2 counterpart to resolve_tenant_for_user() above -- same
+    contract, takes a plain psycopg2 cursor instead of a Django one."""
+    cur.execute('SELECT "TenantID" FROM "Users" WHERE "UserID" = %s', (user_id,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def create_and_commit_import_run_psycopg2(db_connect, tenant_id, initiated_by_user_id, import_type):
+    """Creates ImportRun(Status='RUNNING') and commits it on its own,
+    independent connection, BEFORE the caller's own work begins. Returns
+    the new ImportRunID."""
+    conn = db_connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            '''
+            INSERT INTO "ImportRun"
+                ("TenantID", "InitiatedByUserID", "ImportType", "Status", "StartedAt")
+            VALUES (%s, %s, %s, 'RUNNING', NOW())
+            RETURNING "ImportRunID"
+            ''',
+            (tenant_id, initiated_by_user_id, import_type),
+        )
+        run_id = cur.fetchone()[0]
+        conn.commit()
+        return run_id
+    finally:
+        conn.close()
+
+
+def _close_run_failed_no_record_psycopg2(db_connect, import_run_id, error_summary):
+    """psycopg2 counterpart to _close_run_failed_no_record() above --
+    same reasoning: no PaperImportRecord is written here (no valid
+    TenantID in one caller's case, no paper-level outcome at all in the
+    other), so TotalRecords/FailedRecords stay 0."""
+    conn = db_connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            '''
+            UPDATE "ImportRun"
+            SET "Status" = 'FAILED', "CompletedAt" = NOW(),
+                "ErrorSummary" = %s, "TotalRecords" = 0, "FailedRecords" = 0
+            WHERE "ImportRunID" = %s
+            ''',
+            (error_summary, import_run_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def record_tenant_resolution_failure_psycopg2(db_connect, import_run_id, user_id, reason):
+    """psycopg2 counterpart to record_tenant_resolution_failure()."""
+    _close_run_failed_no_record_psycopg2(db_connect, import_run_id, f"UserID {user_id}: {reason}")
+
+
+def record_unexpected_failure_psycopg2(db_connect, import_run_id, exc):
+    """psycopg2 counterpart to record_unexpected_failure(). The caller is
+    responsible for re-raising `exc` afterward -- not swallowed here."""
+    summary = f"{type(exc).__name__}: {exc}"[:500]
+    _close_run_failed_no_record_psycopg2(db_connect, import_run_id, summary)
+
+
+def record_failure_independently_psycopg2(db_connect, import_run_id, tenant_id, researcher_id,
+                                            source_record_id, operation_type, error_details):
+    """psycopg2 counterpart to record_failure_independently() -- writes a
+    FAILED or DUPLICATE_CANDIDATE PaperImportRecord on its own,
+    independent connection/commit, exactly as the "commit-on-failure"
+    decision for scholar.py requires: called right after
+    ROLLBACK TO SAVEPOINT, it survives regardless of the main loop's own
+    connection/transaction state."""
+    assert operation_type in ('FAILED', 'DUPLICATE_CANDIDATE'), operation_type
+    conn = db_connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            '''
+            INSERT INTO "PaperImportRecord"
+                ("ImportRunID", "TenantID", "ResearcherID", "PaperID",
+                 "SourceRecordID", "OperationType", "ErrorDetails")
+            VALUES (%s, %s, %s, NULL, %s, %s, %s)
+            ''',
+            (import_run_id, tenant_id, researcher_id, source_record_id,
+             operation_type, error_details),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def record_outcome_psycopg2(cur, import_run_id, tenant_id, researcher_id, paper_id,
+                             source_record_id, operation_type, field_values, source_provider):
+    """Writes one PaperImportRecord (CREATED/UPDATED/SKIPPED) + one
+    PaperFieldProvenance row per non-None item in field_values, using the
+    CALLER's own cursor/connection -- commits together with whatever else
+    the caller's main loop is doing (e.g. scholar.py's existing periodic
+    every-50-articles commit). Unlike record_success() above, this does
+    NOT close the ImportRun -- a scraper run spans many articles; closure
+    happens once, at the very end of the whole run, via
+    close_import_run_with_aggregate_counts_psycopg2()."""
+    assert operation_type in ('CREATED', 'UPDATED', 'SKIPPED'), operation_type
+    cur.execute(
+        '''
+        INSERT INTO "PaperImportRecord"
+            ("ImportRunID", "TenantID", "ResearcherID", "PaperID", "SourceRecordID", "OperationType")
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING "RecordID"
+        ''',
+        (import_run_id, tenant_id, researcher_id, paper_id, source_record_id, operation_type),
+    )
+    record_id = cur.fetchone()[0]
+
+    for field_name, value in field_values.items():
+        if value is None:
+            continue
+        cur.execute(
+            '''
+            INSERT INTO "PaperFieldProvenance"
+                ("PaperID", "ImportRunID", "PaperImportRecordID", "FieldName",
+                 "SourceProvider", "AppliedValue", "Decision")
+            VALUES (%s, %s, %s, %s, %s, %s, 'APPLIED_EMPTY')
+            ''',
+            (paper_id, import_run_id, record_id, field_name, source_provider, str(value)),
+        )
+
+
+def close_import_run_with_aggregate_counts_psycopg2(db_connect, import_run_id, status, error_summary=None):
+    """Closes a scraper-style ImportRun. Counts are computed via an
+    aggregate query over PaperImportRecord -- never incremented manually
+    during the run, per the explicit Phase 3.2 Slice 2 decision. Used for
+    BOTH the normal end-of-run close AND an outer-level crash close (any
+    exception, including KeyboardInterrupt) -- a crash must still report
+    whatever was actually committed before it happened, never a forced
+    0/0 (that is what _close_run_failed_no_record_psycopg2 is for
+    instead -- the genuinely-nothing-was-attempted case).
+
+    If `status='COMPLETED'` but the aggregate FailedRecords count is > 0,
+    this downgrades the final status to 'PARTIALLY_COMPLETED' -- a run
+    that actually had failures is never reported as a clean COMPLETED,
+    whether this is the normal end-of-run call or a crash close."""
+    conn = db_connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            'SELECT COUNT(*) FROM "PaperImportRecord" WHERE "ImportRunID" = %s AND "OperationType" = \'FAILED\'',
+            (import_run_id,),
+        )
+        failed_count = cur.fetchone()[0]
+        if status == 'COMPLETED' and failed_count > 0:
+            status = 'PARTIALLY_COMPLETED'
+        cur.execute(
+            '''
+            UPDATE "ImportRun" SET
+                "Status" = %s, "CompletedAt" = NOW(),
+                "ErrorSummary" = COALESCE(%s, "ErrorSummary"),
+                "TotalRecords" = (SELECT COUNT(*) FROM "PaperImportRecord" WHERE "ImportRunID" = %s),
+                "SuccessfulRecords" = (SELECT COUNT(*) FROM "PaperImportRecord"
+                                       WHERE "ImportRunID" = %s AND "OperationType" IN ('CREATED','UPDATED','SKIPPED')),
+                "FailedRecords" = (SELECT COUNT(*) FROM "PaperImportRecord"
+                                   WHERE "ImportRunID" = %s AND "OperationType" = 'FAILED')
+            WHERE "ImportRunID" = %s
+            ''',
+            (status, error_summary, import_run_id, import_run_id, import_run_id, import_run_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()

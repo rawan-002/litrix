@@ -25,6 +25,7 @@ OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
+from analytics import import_provenance
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
 
@@ -245,7 +246,23 @@ def main():
     user_id = int(sys.argv[2])
     force = '--force' in sys.argv[3:]
 
-    # Check the cooldown before spending a SerpAPI call.
+    # Phase 3.2, Slice 2: resolve TenantID FIRST -- before the cooldown
+    # check, before any API call (Scholar fetch or OpenAlex enrichment).
+    # Never insert a NULL TenantID into ResearchPaper or PaperImportRecord.
+    tenant_conn = db()
+    tenant_cur = tenant_conn.cursor()
+    tenant_id = import_provenance.resolve_tenant_for_user_psycopg2(tenant_cur, user_id)
+    tenant_conn.close()
+    if tenant_id is None:
+        import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
+            db, tenant_id=None, initiated_by_user_id=None, import_type='SCHOLAR')
+        import_provenance.record_tenant_resolution_failure_psycopg2(
+            db, import_run_id, user_id, "Users.TenantID is NULL or UserID not found")
+        print(f"UserID {user_id}: TenantID could not be resolved -- aborting.")
+        sys.exit(1)
+
+    # Check the cooldown before spending a SerpAPI call. Nothing is
+    # imported if this stops the run, so no ImportRun is created here.
     guard_conn = db()
     eligible, info = check_cooldown(guard_conn, user_id)
     guard_conn.close()
@@ -267,157 +284,282 @@ def main():
 
     if not articles:
         print("No articles fetched")
+        # Same reasoning as the cooldown-skip above: nothing to import,
+        # so no ImportRun is created.
         sys.exit(1)
+
+    # Phase 3.2, Slice 2: ImportRun created now that there is real work to
+    # do. Everything from here on is wrapped so ANY exception -- including
+    # KeyboardInterrupt -- marks it FAILED instead of leaving it stuck at
+    # RUNNING (per the explicit decision to catch BaseException at this
+    # outer level).
+    import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
+        db, tenant_id=tenant_id, initiated_by_user_id=None, import_type='SCHOLAR')
 
     conn = db()
     cur = conn.cursor()
-    cur.execute('SELECT "FullName_Ar" FROM "Users" WHERE "UserID" = %s', (user_id,))
-    row = cur.fetchone()
-    if not row:
-        print(f"UserID {user_id} not found")
-        sys.exit(1)
-    print(f"Researcher: {row[0]}\n")
+    try:
+        cur.execute('SELECT "FullName_Ar" FROM "Users" WHERE "UserID" = %s', (user_id,))
+        row = cur.fetchone()
+        if not row:
+            print(f"UserID {user_id} not found")
+            raise RuntimeError(f"UserID {user_id} not found at main-loop stage "
+                                f"(resolved earlier, now missing -- race or deletion)")
+        print(f"Researcher: {row[0]}\n")
 
-    n_inserted = n_existing = n_linked_new = 0
-    n_enriched = n_journal_linked = 0
+        n_inserted = n_existing = n_linked_new = 0
+        n_enriched = n_journal_linked = 0
 
-    for i, a in enumerate(articles, 1):
-        title = (a.get("title") or "").strip()
-        if not title:
-            continue
-        norm = normalize_title(title)
-        scholar_authors_str = a.get("authors") or ""
+        for i, a in enumerate(articles, 1):
+            title = (a.get("title") or "").strip()
+            if not title:
+                continue
+            norm = normalize_title(title)
+            scholar_authors_str = a.get("authors") or ""
+            # SourceRecordID namespace (Phase 3.1C Task 4): scholar IDs are
+            # scoped per-author-profile, not globally unique, so the
+            # profile's own scholar_id is part of the namespace -- same
+            # fallback chain this script's own dedup key already uses.
+            source_record_id = (
+                f"scholar:{scholar_id}:"
+                f"{a.get('cites_id') or a.get('citation_id') or a.get('link') or norm}"
+            )
 
-        cur.execute(
-            'SELECT "PaperID", "DOI", "JournalID" FROM "ResearchPaper" '
-            'WHERE "NormalizedTitle" = %s OR LOWER("Title") = LOWER(%s) LIMIT 1',
-            (norm, title),
-        )
-        existing = cur.fetchone()
-
-        if existing:
-            paper_id, existing_doi, existing_journal = existing
-            n_existing += 1
-        else:
-            year = a.get("year")
+            # Per-article safety net (Test 3/Test 7's requirement): an
+            # unexpected failure on ONE article must not abort the whole
+            # run, AND must not leave a half-done write (e.g. a successful
+            # INSERT with a failing enrichment afterward) sitting in the
+            # open transaction to be silently committed later even though
+            # its only PaperImportRecord says FAILED. SAVEPOINT sp_article
+            # wraps the ENTIRE per-article body -- on any exception,
+            # ROLLBACK TO SAVEPOINT sp_article undoes everything this
+            # article did (INSERT, cited_by UPDATE, enrichment UPDATE,
+            # Authors link), so the FAILED record's claim ("nothing
+            # happened for this item") is actually true. Only
+            # BaseException (not a plain Exception -- e.g. KeyboardInterrupt)
+            # escapes this and is handled by the outer try/except below,
+            # which marks the WHOLE run FAILED.
+            cur.execute('SAVEPOINT sp_article')
             try:
-                year = int(year) if year else None
-            except (ValueError, TypeError):
-                year = None
-            cited_by_count = 0
-            try:
-                cb = a.get("cited_by") or {}
-                cited_by_count = int(cb.get("value") or 0)
-            except (ValueError, TypeError):
-                pass
-            raw_log = dict(a)
-            raw_log['cited_by_count'] = cited_by_count
-
-            try:
-                cur.execute('SAVEPOINT before_insert')
-                cur.execute('''
-                    INSERT INTO "ResearchPaper" (
-                        "Title", "NormalizedTitle", "PubYear",
-                        "Source", "RawData_Log", "ScrapedAt", "IsVerified"
-                    )
-                    VALUES (%s, %s, %s, 'Scholar', %s, NOW(), TRUE)
-                    RETURNING "PaperID"
-                ''', (title, norm, year, Json(raw_log)))
-                paper_id = cur.fetchone()[0]
-                cur.execute('RELEASE SAVEPOINT before_insert')
-                existing_doi = existing_journal = None
-                n_inserted += 1
-            except psycopg2.errors.UniqueViolation:
-                cur.execute('ROLLBACK TO SAVEPOINT before_insert')
+                # Policy decision (Phase 3.2 Slice 2, 2026-11-25): papers
+                # are SHARED across tenants -- this lookup is deliberately
+                # NOT TenantID-scoped, matching ResearchPaper's global
+                # unique indexes (researchpaper_title_unique,
+                # uq_paper_normalized_title, uq_paper_doi_normalized --
+                # none of them include TenantID). A paper found here, no
+                # matter which tenant first imported it, keeps its
+                # existing ResearchPaper.TenantID; only the new
+                # PaperImportRecord.TenantID reflects the importing
+                # tenant. See docs/phase3_known_issues.md for the
+                # consequences this has elsewhere (Manual Entry, reports).
                 cur.execute(
                     'SELECT "PaperID", "DOI", "JournalID" FROM "ResearchPaper" '
-                    'WHERE LOWER("Title") = LOWER(%s) LIMIT 1',
-                    (title,),
+                    'WHERE "NormalizedTitle" = %s OR LOWER("Title") = LOWER(%s) LIMIT 1',
+                    (norm, title),
                 )
-                r = cur.fetchone()
-                if not r:
-                    continue
-                paper_id, existing_doi, existing_journal = r
-                n_existing += 1
+                existing = cur.fetchone()
 
-        try:
-            cb = a.get("cited_by") or {}
-            scholar_cited = int(cb.get("value") or 0)
-            cur.execute('''
-                UPDATE "ResearchPaper"
-                SET "RawData_Log" = jsonb_set(
-                    COALESCE("RawData_Log", '{}'::jsonb),
-                    '{cited_by_count}', to_jsonb(%s::int)
-                )
-                WHERE "PaperID" = %s
-            ''', (scholar_cited, paper_id))
-        except (ValueError, TypeError):
-            pass
+                operation_type = None
+                provenance_fields = {}
 
-        if not existing_doi or not existing_journal:
-            time.sleep(0.15)
-            doi, journal_name, issn = openalex_enrich(title, scholar_authors_str)
-            if doi or journal_name:
-                final_doi = doi
-                if final_doi:
-                    cur.execute(
-                        'SELECT "PaperID" FROM "ResearchPaper" '
-                        'WHERE LOWER("DOI") = %s AND "PaperID" <> %s',
-                        (final_doi.lower(), paper_id),
-                    )
-                    if cur.fetchone():
-                        final_doi = None
-                jid = find_journal_id(cur, issn, journal_name)
+                if existing:
+                    paper_id, existing_doi, existing_journal = existing
+                    n_existing += 1
+                    operation_type = 'SKIPPED'  # upgraded to UPDATED below if actually enriched
+                else:
+                    year = a.get("year")
+                    try:
+                        year = int(year) if year else None
+                    except (ValueError, TypeError):
+                        year = None
+                    cited_by_count = 0
+                    try:
+                        cb = a.get("cited_by") or {}
+                        cited_by_count = int(cb.get("value") or 0)
+                    except (ValueError, TypeError):
+                        pass
+                    raw_log = dict(a)
+                    raw_log['cited_by_count'] = cited_by_count
+
+                    try:
+                        cur.execute('SAVEPOINT before_insert')
+                        cur.execute('''
+                            INSERT INTO "ResearchPaper" (
+                                "TenantID", "Title", "NormalizedTitle", "PubYear",
+                                "Source", "RawData_Log", "ScrapedAt", "IsVerified"
+                            )
+                            VALUES (%s, %s, %s, %s, 'Scholar', %s, NOW(), TRUE)
+                            RETURNING "PaperID"
+                        ''', (tenant_id, title, norm, year, Json(raw_log)))
+                        paper_id = cur.fetchone()[0]
+                        cur.execute('RELEASE SAVEPOINT before_insert')
+                        existing_doi = existing_journal = None
+                        n_inserted += 1
+                        operation_type = 'CREATED'
+                        provenance_fields['Title'] = title
+                        provenance_fields['PubYear'] = year
+                    except psycopg2.errors.UniqueViolation as e:
+                        cur.execute('ROLLBACK TO SAVEPOINT before_insert')
+                        cur.execute(
+                            'SELECT "PaperID", "DOI", "JournalID" FROM "ResearchPaper" '
+                            'WHERE LOWER("Title") = LOWER(%s) LIMIT 1',
+                            (title,),
+                        )
+                        r = cur.fetchone()
+                        if not r:
+                            # Handled uniformly by the outer per-article
+                            # except below (rollback sp_article, record
+                            # FAILED, continue) -- not recorded here
+                            # directly, to keep failure-recording in one
+                            # place.
+                            raise RuntimeError(
+                                f"UniqueViolation on insert, no existing row found by title: {e}")
+                        paper_id, existing_doi, existing_journal = r
+                        n_existing += 1
+                        operation_type = 'SKIPPED'
+
+                try:
+                    cb = a.get("cited_by") or {}
+                    scholar_cited = int(cb.get("value") or 0)
+                    cur.execute('''
+                        UPDATE "ResearchPaper"
+                        SET "RawData_Log" = jsonb_set(
+                            COALESCE("RawData_Log", '{}'::jsonb),
+                            '{cited_by_count}', to_jsonb(%s::int)
+                        )
+                        WHERE "PaperID" = %s
+                    ''', (scholar_cited, paper_id))
+                except (ValueError, TypeError):
+                    pass
+
+                if not existing_doi or not existing_journal:
+                    time.sleep(0.15)
+                    doi, journal_name, issn = openalex_enrich(title, scholar_authors_str)
+                    if doi or journal_name:
+                        final_doi = doi
+                        if final_doi:
+                            cur.execute(
+                                'SELECT "PaperID" FROM "ResearchPaper" '
+                                'WHERE LOWER("DOI") = %s AND "PaperID" <> %s',
+                                (final_doi.lower(), paper_id),
+                            )
+                            if cur.fetchone():
+                                final_doi = None
+                        jid = find_journal_id(cur, issn, journal_name)
+                        cur.execute('''
+                            UPDATE "ResearchPaper"
+                            SET "DOI"       = COALESCE("DOI", %s),
+                                "JournalID" = COALESCE("JournalID", %s)
+                            WHERE "PaperID" = %s
+                        ''', (final_doi, jid, paper_id))
+                        n_enriched += 1
+                        if jid:
+                            n_journal_linked += 1
+                        # Phase 3.2, Slice 2 (item B): COALESCE only fills
+                        # a column that was previously empty -- so a field
+                        # gets a provenance row ONLY when it was actually
+                        # empty beforehand AND a real value was supplied
+                        # now. "Attempted" (doi/jid computed) is not the
+                        # same as "actually filled" (existing_doi/
+                        # existing_journal was falsy AND the new value is
+                        # truthy) -- COALESCE silently keeps the old value
+                        # otherwise, and no row is written for that case.
+                        if not existing_doi and final_doi:
+                            provenance_fields['DOI'] = final_doi
+                            if operation_type != 'CREATED':
+                                operation_type = 'UPDATED'
+                        if not existing_journal and jid:
+                            provenance_fields['JournalID'] = jid
+                            if operation_type != 'CREATED':
+                                operation_type = 'UPDATED'
+
                 cur.execute('''
-                    UPDATE "ResearchPaper"
-                    SET "DOI"       = COALESCE("DOI", %s),
-                        "JournalID" = COALESCE("JournalID", %s)
-                    WHERE "PaperID" = %s
-                ''', (final_doi, jid, paper_id))
-                n_enriched += 1
-                if jid:
-                    n_journal_linked += 1
+                    INSERT INTO "Authors" (
+                        "UserID", "PaperID", "AuthorOrder",
+                        "IsCorrespondingAuthor", "MappingConfidence", "MappingCriteria",
+                        "AuthorNameRaw", "Is_Verified"
+                    )
+                    VALUES (%s, %s, NULL, FALSE, 1.0, 'scholar_id_verified', %s, TRUE)
+                    ON CONFLICT ("UserID", "PaperID") DO NOTHING
+                ''', (user_id, paper_id, scholar_authors_str))
+                if cur.rowcount > 0:
+                    n_linked_new += 1
+
+                import_provenance.record_outcome_psycopg2(
+                    cur, import_run_id, tenant_id, user_id, paper_id,
+                    source_record_id, operation_type, provenance_fields,
+                    source_provider='Scholar',
+                )
+                cur.execute('RELEASE SAVEPOINT sp_article')
+            except Exception as e:
+                # Any failure for this one article -- application-level
+                # (e.g. a mocked/real openalex_enrich exception) or a
+                # genuine psycopg2.Error -- is recovered the same way:
+                # roll back everything this article did, record it FAILED
+                # independently, and move on to the next article. Only if
+                # the rollback itself fails is the connection genuinely
+                # broken (not just this article's transaction) -- that
+                # case re-raises to the outer handler, which closes the
+                # whole run.
+                try:
+                    cur.execute('ROLLBACK TO SAVEPOINT sp_article')
+                except psycopg2.Error:
+                    raise e
+                import_provenance.record_failure_independently_psycopg2(
+                    db, import_run_id, tenant_id, user_id, source_record_id,
+                    'FAILED', f"{type(e).__name__}: {e}"[:500],
+                )
+                continue
+
+            if i % 50 == 0:
+                print(f"  progress: {i}/{len(articles)} (enriched={n_enriched}, journals={n_journal_linked})")
+                conn.commit()
+
+        cby_dict = {
+            str(item.get("year")): int(item.get("citations") or 0)
+            for item in cited_by_graph
+            if item.get("year") is not None
+        } or None
 
         cur.execute('''
-            INSERT INTO "Authors" (
-                "UserID", "PaperID", "AuthorOrder",
-                "IsCorrespondingAuthor", "MappingConfidence", "MappingCriteria",
-                "AuthorNameRaw", "Is_Verified"
-            )
-            VALUES (%s, %s, NULL, FALSE, 1.0, 'scholar_id_verified', %s, TRUE)
-            ON CONFLICT ("UserID", "PaperID") DO NOTHING
-        ''', (user_id, paper_id, scholar_authors_str))
-        if cur.rowcount > 0:
-            n_linked_new += 1
+            INSERT INTO "Researcher" ("UserID", "CitationsByYear", "LastSyncedAt")
+            VALUES (%s, %s, NOW())
+            ON CONFLICT ("UserID") DO UPDATE
+            SET "CitationsByYear" = EXCLUDED."CitationsByYear",
+                "LastSyncedAt"    = NOW()
+        ''', (user_id, Json(cby_dict) if cby_dict else None))
 
-        if i % 50 == 0:
-            print(f"  progress: {i}/{len(articles)} (enriched={n_enriched}, journals={n_journal_linked})")
-            conn.commit()
-
-    cby_dict = {
-        str(item.get("year")): int(item.get("citations") or 0)
-        for item in cited_by_graph
-        if item.get("year") is not None
-    } or None
-
-    cur.execute('''
-        INSERT INTO "Researcher" ("UserID", "CitationsByYear", "LastSyncedAt")
-        VALUES (%s, %s, NOW())
-        ON CONFLICT ("UserID") DO UPDATE
-        SET "CitationsByYear" = EXCLUDED."CitationsByYear",
-            "LastSyncedAt"    = NOW()
-    ''', (user_id, Json(cby_dict) if cby_dict else None))
-
-    conn.commit()
-    print(f"\nDone")
-    print(f"  Articles:        {len(articles)}")
-    print(f"  Inserted:        {n_inserted}")
-    print(f"  Existing:        {n_existing}")
-    print(f"  New links:       {n_linked_new}")
-    print(f"  Enriched:        {n_enriched}")
-    print(f"  Journal linked:  {n_journal_linked}")
-    cur.close()
-    conn.close()
+        conn.commit()
+        print(f"\nDone")
+        print(f"  Articles:        {len(articles)}")
+        print(f"  Inserted:        {n_inserted}")
+        print(f"  Existing:        {n_existing}")
+        print(f"  New links:       {n_linked_new}")
+        print(f"  Enriched:        {n_enriched}")
+        print(f"  Journal linked:  {n_journal_linked}")
+        import_provenance.close_import_run_with_aggregate_counts_psycopg2(
+            db, import_run_id, 'COMPLETED')
+    except BaseException as exc:
+        # Phase 3.2, Slice 2 fix: close with the REAL aggregate counts
+        # (whatever was actually committed before the crash), not a
+        # forced 0/0 -- record_unexpected_failure_psycopg2 is for the
+        # genuinely-nothing-was-attempted case (e.g. tenant resolution),
+        # not a mid-run crash where earlier articles/failures are real.
+        summary = f"{type(exc).__name__}: {exc}"[:500]
+        try:
+            import_provenance.close_import_run_with_aggregate_counts_psycopg2(
+                db, import_run_id, 'FAILED', error_summary=summary)
+        except Exception as close_exc:
+            # The close itself failing (e.g. the independent connection it
+            # opens can't be made) must never replace the ORIGINAL crash --
+            # log it and still re-raise exc below. Same pattern as the
+            # manual-entry path's record_unexpected_failure wrapping.
+            print(f"  WARNING: failed to close ImportRun {import_run_id} "
+                  f"as FAILED: {type(close_exc).__name__}: {close_exc}", file=sys.stderr)
+        raise
+    finally:
+        cur.close()
+        conn.close()
 
 
 if __name__ == "__main__":
