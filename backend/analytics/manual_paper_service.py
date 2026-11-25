@@ -25,6 +25,8 @@ from pathlib import Path
 
 from django.db import IntegrityError
 
+from . import import_provenance
+
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
@@ -195,11 +197,23 @@ def _link_author(cur, paper_id, tenant_id, author, order):
     )
 
 
-def create_manual_paper(cur, user, data):
+def create_manual_paper(cur, user, data, import_run_id):
     """Performs the real write. Caller MUST already be inside
     transaction.atomic() (same convention every other write-issuing
     function in this project's protected tools/ follows) -- this
     function never opens, commits, or rolls one back itself.
+
+    `import_run_id` (Phase 3.2, Slice 1): an ImportRun row the caller has
+    ALREADY created and committed, in its own, separate transaction,
+    before calling this function -- see import_provenance.py and
+    manual_paper_views.py. On success, this function writes the
+    corresponding PaperImportRecord/PaperFieldProvenance rows using the
+    SAME cursor/transaction as the ResearchPaper write itself, so they
+    commit together atomically. On a raised DuplicateDoiConflict/
+    TitleDuplicatesFound, this function does NOT record anything against
+    import_run_id -- that is the caller's job (manual_paper_views.py's
+    except clauses), done in a fresh, independent transaction so the
+    failure record survives this function's own transaction rolling back.
 
     Race-safety: the exact-DOI check is re-run HERE, immediately before
     the INSERT, inside the same transaction -- never trusting a result
@@ -305,5 +319,21 @@ def create_manual_paper(cur, user, data):
 
     for order, author in enumerate(data.get("authors") or [], start=1):
         _link_author(cur, paper_id, user.tenant_id, author, order)
+
+    import_provenance.record_success(
+        cur, import_run_id, user.tenant_id, user.user_id, paper_id,
+        source_record_id=f"doi:{normalized_doi}" if normalized_doi else None,
+        field_values={
+            "Title": title,
+            "Abstract": data.get("abstract") or None,
+            "PubYear": data.get("pub_year"),
+            "DOI": normalized_doi,
+            "JournalID": journal_id,
+            "Volume": data.get("volume") or None,
+            "Issue": data.get("issue") or None,
+            "Pages": data.get("pages") or None,
+        },
+        source_provider="Manual",
+    )
 
     return paper_id

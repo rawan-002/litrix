@@ -26,6 +26,8 @@ existing permission rather than invent a new one without a product
 mandate. Inventing a dedicated "manage_papers" permission would need a
 new Permission/RolePermission row this task has no mandate to create.
 """
+import logging
+
 from django.db import connection, transaction
 from rest_framework import status as http
 from rest_framework.decorators import api_view, permission_classes
@@ -33,9 +35,13 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from accounts.views import audit
+from doi_pipeline.normalize import normalize_doi
 
+from . import import_provenance
 from . import manual_paper_service as svc
 from .manual_paper_serializers import CheckDuplicatesSerializer, CreateManualPaperSerializer
+
+logger = logging.getLogger(__name__)
 
 
 def _can_create_paper(user):
@@ -87,21 +93,86 @@ def create_paper(request):
                          status=http.HTTP_400_BAD_REQUEST)
     v = serializer.validated_data
 
+    # Phase 3.2, Slice 1: never insert a NULL TenantID into ImportRun/
+    # PaperImportRecord. If the acting user somehow has no tenant, reject
+    # the request before any ResearchPaper write is attempted, and record
+    # the failure only in ImportRun.ErrorSummary (PaperImportRecord.TenantID
+    # is NOT NULL -- there is no valid row to write here).
+    if request.user.tenant_id is None:
+        import_run_id = import_provenance.create_and_commit_import_run(
+            tenant_id=None, initiated_by_user_id=request.user.user_id,
+            import_type='MANUAL_ENTRY',
+        )
+        import_provenance.record_tenant_resolution_failure(
+            import_run_id, request.user.user_id, "request.user.tenant_id is None",
+        )
+        return Response({'error': 'tenant_resolution_failed'}, status=http.HTTP_400_BAD_REQUEST)
+
+    # Created and committed in its OWN, independent transaction, before the
+    # main write below even starts -- so it is guaranteed visible to the
+    # failure-path writes in the except clauses, regardless of what happens
+    # to the main transaction.atomic() block.
+    import_run_id = import_provenance.create_and_commit_import_run(
+        tenant_id=request.user.tenant_id, initiated_by_user_id=request.user.user_id,
+        import_type='MANUAL_ENTRY',
+    )
+
+    # Same normalize_doi() call the service itself makes internally for
+    # the actual write -- computed once here so the DOI-conflict failure
+    # path's SourceRecordID matches the success path's exactly, instead
+    # of using the raw, un-normalized request value.
+    normalized_doi = normalize_doi(v['doi']) if v.get('doi') else None
+    doi_source_record_id = f"doi:{normalized_doi}" if normalized_doi else None
+
     try:
         with transaction.atomic():
             with connection.cursor() as cur:
-                paper_id = svc.create_manual_paper(cur, request.user, v)
+                paper_id = svc.create_manual_paper(cur, request.user, v, import_run_id)
     except svc.DuplicateDoiConflict as exc:
+        import_provenance.record_failure_independently(
+            import_run_id, request.user.tenant_id, request.user.user_id,
+            source_record_id=doi_source_record_id,
+            operation_type='FAILED',
+            error_details='doi_conflict',
+        )
         return Response(
             {'error': 'doi_conflict', 'existingPaper': _candidate_summary({**exc.existing_paper, 'doi': None})},
             status=http.HTTP_409_CONFLICT,
         )
     except svc.TitleDuplicatesFound as exc:
+        import_provenance.record_failure_independently(
+            import_run_id, request.user.tenant_id, request.user.user_id,
+            source_record_id=doi_source_record_id,
+            operation_type='DUPLICATE_CANDIDATE',
+            error_details='title_duplicates_found',
+        )
         return Response(
             {'error': 'duplicate_candidates_found',
              'titleCandidates': [_candidate_summary(c) for c in exc.candidates]},
             status=http.HTTP_409_CONFLICT,
         )
+    except Exception as exc:
+        # Any OTHER exception: transaction.atomic() has already rolled
+        # back whatever create_manual_paper partially attempted (no
+        # ResearchPaper row exists), so there is no paper-level outcome to
+        # attach a PaperImportRecord to -- record at the ImportRun level
+        # only (same reasoning as the tenant-resolution-failure path
+        # above), then re-raise so the real error still surfaces/logs
+        # normally (never swallowed).
+        #
+        # The recording call itself opens a fresh DB transaction/cursor
+        # and can, in principle, fail on its own (e.g. a dropped
+        # connection) -- that failure must never replace or hide the
+        # ORIGINAL exception being handled here. Logged, not swallowed.
+        try:
+            import_provenance.record_unexpected_failure(import_run_id, exc)
+        except Exception:
+            logger.exception(
+                "Failed to record ImportRun %s as FAILED after an unexpected "
+                "exception in create_manual_paper -- original exception is "
+                "still the one being re-raised.", import_run_id,
+            )
+        raise
 
     audit(
         user_id=request.user.user_id,
