@@ -563,9 +563,11 @@ def approve_submission(cur, user, submission_id):
         # paper_id-only, same as before this Slice, since
         # paper_submission_views.py and the existing test suite both
         # depend on that exact shape).
-        logger.warning(f"WARNING: DOI Submission {submission_id} approval: no resolvable "
-                       f"SourceProvider for field(s) {missing_source_fields} -- no "
-                       f"PaperFieldProvenance row written for them.")
+        logger.warning(
+            "DOI Submission %s approval: no resolvable SourceProvider for field(s) %s -- "
+            "no PaperFieldProvenance row written for them.",
+            submission_id, missing_source_fields,
+        )
 
     return paper_id
 
