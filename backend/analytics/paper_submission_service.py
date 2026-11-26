@@ -21,6 +21,7 @@ manual_paper_service.py already established (and was hardened to fix a
 real psycopg2-vs-django.db.IntegrityError bug), not the ORM.
 """
 import json
+import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +39,8 @@ from doi_pipeline.normalize import normalize_doi  # noqa: E402
 
 from . import import_provenance
 from . import paper_metadata_job_queue as job_queue
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Status / transition model (same shape as merge_approval.py's
@@ -560,9 +563,9 @@ def approve_submission(cur, user, submission_id):
         # paper_id-only, same as before this Slice, since
         # paper_submission_views.py and the existing test suite both
         # depend on that exact shape).
-        print(f"WARNING: DOI Submission {submission_id} approval: no resolvable "
-              f"SourceProvider for field(s) {missing_source_fields} -- no "
-              f"PaperFieldProvenance row written for them.", file=sys.stderr)
+        logger.warning(f"WARNING: DOI Submission {submission_id} approval: no resolvable "
+                       f"SourceProvider for field(s) {missing_source_fields} -- no "
+                       f"PaperFieldProvenance row written for them.")
 
     return paper_id
 
