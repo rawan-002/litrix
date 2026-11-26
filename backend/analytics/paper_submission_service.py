@@ -222,6 +222,21 @@ def create_submission_from_job(cur, user, job_id):
     if not job.result_payload:
         raise SubmissionError("job_not_succeeded", "job has no result payload")
 
+    # Pre-existing bug, fixed here (Phase 3.2, Slice 4 investigation):
+    # paper_metadata_job_queue._row_to_job() does not normalize
+    # ResultPayload the way this module's own _row_to_submission()
+    # already normalizes MetadataSnapshot -- a raw django.db.connection
+    # cursor (confirmed empirically, this phase) returns a JSONB column
+    # as a plain Python str, not an auto-parsed dict. Passing that str
+    # straight into json.dumps() below would double-encode it (a JSON
+    # string-of-a-string), corrupting MetadataSnapshot and making every
+    # later snapshot.get(...) call in _create_paper_from_snapshot() blow
+    # up with AttributeError. Normalized defensively here, once, same
+    # pattern as _row_to_submission().
+    result_payload = job.result_payload
+    if isinstance(result_payload, str):
+        result_payload = json.loads(result_payload)
+
     normalized_doi = normalize_doi(job.doi)
     if not normalized_doi:
         raise SubmissionError("invalid_doi")
@@ -243,7 +258,7 @@ def create_submission_from_job(cur, user, job_id):
             RETURNING "SubmissionID"''',
             (
                 user.tenant_id, user.user_id, job.job_id, normalized_doi,
-                json.dumps(job.result_payload), status,
+                json.dumps(result_payload), status,
                 resolution.reviewer_user_id, resolution.scope, resolution.department_id,
             ),
         )
