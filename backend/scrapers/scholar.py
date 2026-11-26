@@ -309,6 +309,19 @@ def main():
 
         n_inserted = n_existing = n_linked_new = 0
         n_enriched = n_journal_linked = 0
+        n_duplicate_in_run = 0
+        # Phase 3.2 Slice 3 fix: SourceRecordIDs already attempted THIS
+        # run. A duplicate within one fetch (e.g. Scholar's own paging
+        # returning the same article twice) must be skipped BEFORE any
+        # write is attempted -- a second PaperImportRecord insert with the
+        # same (ImportRunID, SourceRecordID) hits uq_paperimportrecord_run_source,
+        # and the resulting failure-recording path then self-deadlocks:
+        # record_failure_independently_psycopg2's own INSERT (on a SEPARATE
+        # connection) blocks waiting for THIS connection's still-uncommitted
+        # row with the same key to resolve, while this connection's only
+        # thread is the one stuck waiting on that call -- a permanent hang,
+        # empirically confirmed before this fix.
+        seen_source_record_ids = set()
 
         for i, a in enumerate(articles, 1):
             title = (a.get("title") or "").strip()
@@ -324,6 +337,11 @@ def main():
                 f"scholar:{scholar_id}:"
                 f"{a.get('cites_id') or a.get('citation_id') or a.get('link') or norm}"
             )
+            if source_record_id in seen_source_record_ids:
+                n_duplicate_in_run += 1
+                print(f"  duplicate in run, skipped (no record): {source_record_id}")
+                continue
+            seen_source_record_ids.add(source_record_id)
 
             # Per-article safety net (Test 3/Test 7's requirement): an
             # unexpected failure on ONE article must not abort the whole
@@ -505,10 +523,21 @@ def main():
                     cur.execute('ROLLBACK TO SAVEPOINT sp_article')
                 except psycopg2.Error:
                     raise e
-                import_provenance.record_failure_independently_psycopg2(
-                    db, import_run_id, tenant_id, user_id, source_record_id,
-                    'FAILED', f"{type(e).__name__}: {e}"[:500],
-                )
+                try:
+                    import_provenance.record_failure_independently_psycopg2(
+                        db, import_run_id, tenant_id, user_id, source_record_id,
+                        'FAILED', f"{type(e).__name__}: {e}"[:500],
+                    )
+                except Exception as record_exc:
+                    # Phase 3.2 Slice 3 fix: the independent connection now
+                    # sets lock_timeout, so a conflicting in-flight write
+                    # (e.g. a duplicate SourceRecordID -- see
+                    # seen_source_record_ids above) raises here instead of
+                    # hanging forever. Log and continue to the next
+                    # article -- never let recording a failure become a
+                    # second failure that takes down the whole run.
+                    print(f"  WARNING: failed to record FAILED for {source_record_id}: "
+                          f"{type(record_exc).__name__}: {record_exc}", file=sys.stderr)
                 continue
 
             if i % 50 == 0:
@@ -537,6 +566,7 @@ def main():
         print(f"  New links:       {n_linked_new}")
         print(f"  Enriched:        {n_enriched}")
         print(f"  Journal linked:  {n_journal_linked}")
+        print(f"  Duplicate in run:{n_duplicate_in_run}")
         import_provenance.close_import_run_with_aggregate_counts_psycopg2(
             db, import_run_id, 'COMPLETED')
     except BaseException as exc:

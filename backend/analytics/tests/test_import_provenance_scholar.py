@@ -28,6 +28,7 @@
 import os
 import sys
 import json
+import threading
 import psycopg2
 
 BACKEND = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -514,6 +515,69 @@ def main():
           "importing tenant; PaperImportRecord.TenantID = the tenant that performed THIS import. "
           "Known consequences of this policy elsewhere (Manual Entry's duplicate check, tenant "
           "reporting) are recorded, not fixed here -- see docs/phase3_known_issues.md.")
+
+    # ------------------------------------------------------------------
+    # Test 9 (Slice 3 fix): the SAME article (same cites_id -> same
+    # SourceRecordID) appears TWICE in one fetch. Before this fix, the
+    # second occurrence's failure-recording path self-deadlocked
+    # (empirically reproduced -- see the Slice 3 report): the whole
+    # process hung forever with the run stuck at RUNNING. Wrapped in a
+    # background thread with a hard 60s join so a regression shows up as
+    # a FAIL here, not an indefinite wait.
+    # ------------------------------------------------------------------
+    t9_title = f"{MARKER_TITLE} T9 duplicate-in-run"
+    t9_article = fake_article(t9_title, year=2024, cites_id="t9-dup-cites")
+    patch(
+        fetch=lambda sid: ([t9_article, dict(t9_article)], []),
+        enrich=lambda title, authors: (None, None, None),
+    )
+
+    def _run_t9():
+        run_main("fake-scholar-9", user_a)
+
+    t9_thread = threading.Thread(target=_run_t9, daemon=True)
+    t9_thread.start()
+    t9_thread.join(60)
+    t9_hung = t9_thread.is_alive()
+    unpatch()
+
+    if t9_hung:
+        # Release whatever this hung run's connections are stuck on so
+        # the rest of this suite (and anything run after it against
+        # litrix_mt_test) isn't blocked too.
+        cur.execute('SELECT pid FROM pg_stat_activity '
+                    'WHERE datname = %s AND pid <> pg_backend_pid()', ("litrix_mt_test",))
+        for (pid,) in cur.fetchall():
+            cur.execute('SELECT pg_terminate_backend(%s)', (pid,))
+        conn.commit()
+
+    run9_id = None if t9_hung else latest_run_id(cur, tenant_a)
+    if run9_id:
+        created_run_ids.append(run9_id)
+    cur.execute('SELECT "PaperID" FROM "ResearchPaper" WHERE "Title"=%s', (t9_title,))
+    rp9_rows = cur.fetchall()
+    for r in rp9_rows:
+        created_paper_ids.append(r[0])
+    run9_status = None
+    pir9_count = 0
+    if run9_id:
+        cur.execute('SELECT "Status" FROM "ImportRun" WHERE "ImportRunID"=%s', (run9_id,))
+        run9_status = cur.fetchone()[0]
+        cur.execute('SELECT COUNT(*) FROM "PaperImportRecord" '
+                    'WHERE "ImportRunID"=%s AND "SourceRecordID"=%s',
+                    (run9_id, "scholar:fake-scholar-9:t9-dup-cites"))
+        pir9_count = cur.fetchone()[0]
+
+    t9_pass = (
+        not t9_hung
+        and run9_status == 'COMPLETED'
+        and len(rp9_rows) == 1  # the paper was created exactly once, not twice
+        and pir9_count == 1     # exactly one PaperImportRecord for that SourceRecordID
+    )
+    results['9_duplicate_source_record_id_no_hang'] = t9_pass
+    print(f"\nTest 9 (duplicate SourceRecordID in one run, no hang): hung={t9_hung} (expected False) "
+          f"run_status={run9_status} (expected COMPLETED) papers_created={len(rp9_rows)} (expected 1) "
+          f"pir_count_for_key={pir9_count} (expected 1) -> {'PASS' if t9_pass else 'FAIL'}")
 
     conn.commit()
 

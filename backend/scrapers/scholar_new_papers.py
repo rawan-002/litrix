@@ -48,6 +48,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scholar import (  # noqa: E402
     db, normalize_title, serp_page, openalex_enrich, find_journal_id,
 )
+# scholar's own import above already put backend/ on sys.path (its
+# sys.path.insert runs as a module-level side effect), so this resolves
+# the same way scholar.py's own `from analytics import import_provenance`
+# does -- Phase 3.2, Slice 3.
+from analytics import import_provenance  # noqa: E402
 
 MAX_PAGES_PER_RESEARCHER = 3   # 300 newest articles — plenty for "new only"
 
@@ -99,15 +104,18 @@ def fetch_new_articles(scholar_id, cutoff_year, budget_left):
     return new_articles, calls, True
 
 
-def process_article(cur, a, user_id):
-    """Insert-or-link one Scholar article (ported from scholar.py main loop).
+def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, source_record_id):
+    """Insert-or-link one Scholar article (ported from scholar.py main loop;
+    Phase 3.2 Slice 3 -- now TenantID-aware on INSERT and provenance-wired).
 
-    Returns 'inserted' | 'linked_existing' | 'already_linked' | 'skipped'.
+    Returns 'inserted' | 'linked_existing' | 'already_linked' for the
+    human-readable totals/print output. Raises on a genuine failure (e.g.
+    a UniqueViolation whose fallback lookup finds nothing) -- the CALLER's
+    SAVEPOINT/except wrapper (main()) is what rolls back, records it
+    FAILED, and continues, same pattern as scholar.py. The caller has
+    already verified `title` is non-empty and computed `norm` -- an empty
+    title is a skip-with-no-record handled entirely by the caller.
     """
-    title = (a.get("title") or "").strip()
-    if not title:
-        return 'skipped'
-    norm = normalize_title(title)
     scholar_authors_str = a.get("authors") or ""
 
     cur.execute(
@@ -117,9 +125,11 @@ def process_article(cur, a, user_id):
     )
     existing = cur.fetchone()
 
+    provenance_fields = {}
     if existing:
         paper_id, existing_doi, existing_journal = existing
         was_new = False
+        operation_type = 'SKIPPED'  # upgraded to UPDATED below if actually enriched
     else:
         year = a.get("year")
         try:
@@ -137,17 +147,20 @@ def process_article(cur, a, user_id):
             cur.execute('SAVEPOINT before_insert')
             cur.execute('''
                 INSERT INTO "ResearchPaper" (
-                    "Title", "NormalizedTitle", "PubYear",
+                    "TenantID", "Title", "NormalizedTitle", "PubYear",
                     "Source", "RawData_Log", "ScrapedAt", "IsVerified"
                 )
-                VALUES (%s, %s, %s, 'Scholar', %s, NOW(), TRUE)
+                VALUES (%s, %s, %s, %s, 'Scholar', %s, NOW(), TRUE)
                 RETURNING "PaperID"
-            ''', (title, norm, year, Json(raw_log)))
+            ''', (tenant_id, title, norm, year, Json(raw_log)))
             paper_id = cur.fetchone()[0]
             cur.execute('RELEASE SAVEPOINT before_insert')
             existing_doi = existing_journal = None
             was_new = True
-        except psycopg2.errors.UniqueViolation:
+            operation_type = 'CREATED'
+            provenance_fields['Title'] = title
+            provenance_fields['PubYear'] = year
+        except psycopg2.errors.UniqueViolation as e:
             cur.execute('ROLLBACK TO SAVEPOINT before_insert')
             cur.execute(
                 'SELECT "PaperID", "DOI", "JournalID" FROM "ResearchPaper" '
@@ -156,11 +169,22 @@ def process_article(cur, a, user_id):
             )
             r = cur.fetchone()
             if not r:
-                return 'skipped'
+                # Phase 3.2 Slice 3: handled uniformly by the caller's
+                # per-article except (ROLLBACK TO SAVEPOINT sp_article,
+                # record FAILED, continue) -- same as scholar.py. Used to
+                # silently return 'skipped' here; that swallowed a real
+                # failure with no PaperImportRecord at all.
+                raise RuntimeError(
+                    f"UniqueViolation on insert, no existing row found by title: {e}")
             paper_id, existing_doi, existing_journal = r
             was_new = False
+            operation_type = 'SKIPPED'
 
-    # Enrich ONLY missing fields (COALESCE — never overwrites existing data)
+    # Enrich ONLY missing fields (COALESCE -- never overwrites existing
+    # data). Provenance row only when the field was actually empty before
+    # AND a real value was supplied now -- same "actually filled" rule as
+    # scholar.py Slice 2 (COALESCE silently keeps the old value otherwise,
+    # and no row is written for that case).
     if not existing_doi or not existing_journal:
         time.sleep(0.15)
         doi, journal_name, issn = openalex_enrich(title, scholar_authors_str)
@@ -181,6 +205,14 @@ def process_article(cur, a, user_id):
                     "JournalID" = COALESCE("JournalID", %s)
                 WHERE "PaperID" = %s
             ''', (final_doi, jid, paper_id))
+            if not existing_doi and final_doi:
+                provenance_fields['DOI'] = final_doi
+                if operation_type != 'CREATED':
+                    operation_type = 'UPDATED'
+            if not existing_journal and jid:
+                provenance_fields['JournalID'] = jid
+                if operation_type != 'CREATED':
+                    operation_type = 'UPDATED'
 
     cur.execute('''
         INSERT INTO "Authors" (
@@ -192,6 +224,11 @@ def process_article(cur, a, user_id):
         ON CONFLICT ("UserID", "PaperID") DO NOTHING
     ''', (user_id, paper_id, scholar_authors_str))
     linked_now = cur.rowcount > 0
+
+    import_provenance.record_outcome_psycopg2(
+        cur, import_run_id, tenant_id, user_id, paper_id,
+        source_record_id, operation_type, provenance_fields, source_provider='Scholar',
+    )
 
     if was_new:
         return 'inserted'
@@ -223,7 +260,7 @@ def main():
         where += ' AND u."UserID" = %s'
         params.append(args.user)
     cur.execute(f'''
-        SELECT u."UserID", u."FullName_Ar", u."Scholar_ID"
+        SELECT u."UserID", u."FullName_Ar", u."Scholar_ID", u."TenantID"
         FROM "Users" u
         WHERE {where}
         ORDER BY u."UserID"
@@ -234,57 +271,183 @@ def main():
           f"SerpAPI budget: {args.budget}\n")
 
     totals = {'inserted': 0, 'linked_existing': 0, 'already_linked': 0,
-              'skipped': 0, 'no_papers_skipped': 0, 'calls': 0}
+              'skipped': 0, 'no_papers_skipped': 0, 'failed': 0,
+              'duplicate_in_run': 0, 'calls': 0}
+    # In-memory, run-level error list (NULL-tenant skips, budget
+    # exhaustion) -- joined into ImportRun.ErrorSummary at close. Separate
+    # from per-article FAILED PaperImportRecord rows.
+    errors = []
+    import_run_id = None
+    # Phase 3.2 Slice 3 fix: SourceRecordIDs already attempted THIS run,
+    # across ALL researchers (the scholar_id namespace prefix already
+    # keeps different researchers' keys apart -- see the self-deadlock
+    # explanation at scholar.py's own seen_source_record_ids). A duplicate
+    # is skipped BEFORE any write, same reasoning as scholar.py.
+    seen_source_record_ids = set()
+    run_tenant_id = None
 
-    for user_id, name, scholar_id in researchers:
-        if totals['calls'] >= args.budget:
-            print(f"\n[BUDGET] {args.budget} SerpAPI calls used — stopping. "
-                  f"Re-run to continue with the remaining researchers.")
-            break
+    if args.apply and args.user:
+        run_tenant_id = import_provenance.resolve_tenant_for_user_psycopg2(cur, args.user)
+        if run_tenant_id is None:
+            # Phase 3.2 Slice 3 fix: --user mode targets exactly ONE
+            # researcher -- a NULL tenant for THAT researcher means this
+            # run could never do anything, so it fails immediately,
+            # consistent with scholar.py's single-subject rule. Batch
+            # mode (no --user) instead SKIPS just that one researcher
+            # inside the loop below and keeps going with the others.
+            # Deliberately OUTSIDE the try/except BaseException below, so
+            # the crash handler there never re-closes this same run.
+            failed_run_id = import_provenance.create_and_commit_import_run_psycopg2(
+                db, tenant_id=None, initiated_by_user_id=None, import_type='SCHOLAR')
+            import_provenance.record_tenant_resolution_failure_psycopg2(
+                db, failed_run_id, args.user, "TenantID is NULL")
+            print(f"UserID {args.user}: TenantID could not be resolved -- aborting.")
+            cur.close()
+            conn.close()
+            sys.exit(1)
 
-        cutoff = latest_pub_year(cur, user_id)
-        if cutoff is None:
-            # No stored papers → nothing to be "newer than". A first-time
-            # researcher needs the FULL sync (admin/sync table), not this.
-            totals['no_papers_skipped'] += 1
-            print(f"[skip] {name} (UID {user_id}) — no stored papers; "
-                  f"use the full Sync button instead")
-            continue
-
-        articles, calls, completed = fetch_new_articles(
-            scholar_id, cutoff, args.budget - totals['calls'])
-        totals['calls'] += calls
-
-        if not articles:
-            print(f"[ok]   {name} (UID {user_id}) — up to date "
-                  f"(latest stored year {cutoff}, {calls} call)")
-            continue
-
-        print(f"[new]  {name} (UID {user_id}) — {len(articles)} candidate(s) "
-              f"with year >= {cutoff}:")
-        for a in articles:
-            title = (a.get("title") or "").strip()
-            if args.apply:
-                status = process_article(cur, a, user_id)
-                totals[status] += 1
-                print(f"        {status:<16} [{a.get('year')}] {title[:70]}")
-            else:
-                print(f"        candidate        [{a.get('year')}] {title[:70]}")
+    try:
         if args.apply:
-            conn.commit()
+            # Phase 3.2, Slice 3: one ImportRun per invocation, created
+            # BEFORE any write. --dry-run never reaches this branch at
+            # all -- no ImportRun, no records, no papers, per the
+            # explicit decision that --dry-run writes NOTHING.
+            config_snapshot = {
+                "script": "scholar_new_papers",
+                "mode": "incremental",
+                "user": args.user,
+                "budget": args.budget,
+            }
+            import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
+                db, tenant_id=run_tenant_id, initiated_by_user_id=None,
+                import_type='SCHOLAR', config_snapshot=config_snapshot)
 
-    print(f"\n{'=' * 70}")
-    print(f"  SerpAPI calls used   : {totals['calls']}/{args.budget}")
-    if args.apply:
-        print(f"  New papers inserted  : {totals['inserted']}")
-        print(f"  Linked to existing   : {totals['linked_existing']}")
-        print(f"  Already linked       : {totals['already_linked']}")
-        print(f"  Skipped (no title)   : {totals['skipped']}")
-    print(f"  Researchers w/o papers: {totals['no_papers_skipped']} "
-          f"(need full sync first)")
+        for idx, (user_id, name, scholar_id, tenant_id) in enumerate(researchers):
+            if totals['calls'] >= args.budget:
+                remaining = len(researchers) - idx
+                errors.append(f"budget exhausted after {idx} researchers; "
+                              f"{remaining} not processed")
+                print(f"\n[BUDGET] {args.budget} SerpAPI calls used — stopping. "
+                      f"Re-run to continue with the remaining researchers.")
+                break
 
-    cur.close()
-    conn.close()
+            cutoff = latest_pub_year(cur, user_id)
+            if cutoff is None:
+                # No stored papers → nothing to be "newer than". A first-time
+                # researcher needs the FULL sync (admin/sync table), not this.
+                totals['no_papers_skipped'] += 1
+                print(f"[skip] {name} (UID {user_id}) — no stored papers; "
+                      f"use the full Sync button instead")
+                continue
+
+            if args.apply and tenant_id is None:
+                # Phase 3.2, Slice 3: never insert a NULL TenantID into
+                # ResearchPaper -- skip BEFORE any SerpAPI call.
+                errors.append(f"UID {user_id}: TenantID is NULL")
+                print(f"[skip] {name} (UID {user_id}) — TenantID is NULL")
+                continue
+
+            articles, calls, completed = fetch_new_articles(
+                scholar_id, cutoff, args.budget - totals['calls'])
+            totals['calls'] += calls
+
+            if not articles:
+                print(f"[ok]   {name} (UID {user_id}) — up to date "
+                      f"(latest stored year {cutoff}, {calls} call)")
+                continue
+
+            print(f"[new]  {name} (UID {user_id}) — {len(articles)} candidate(s) "
+                  f"with year >= {cutoff}:")
+            for a in articles:
+                title = (a.get("title") or "").strip()
+                if not args.apply:
+                    print(f"        candidate        [{a.get('year')}] {title[:70]}")
+                    continue
+                if not title:
+                    # Skip with NO record -- same as scholar.py.
+                    totals['skipped'] += 1
+                    print(f"        {'skipped':<16} [{a.get('year')}] (no title)")
+                    continue
+                norm = normalize_title(title)
+                source_record_id = (
+                    f"scholar:{scholar_id}:"
+                    f"{a.get('cites_id') or a.get('citation_id') or a.get('link') or norm}"
+                )
+                if source_record_id in seen_source_record_ids:
+                    totals['duplicate_in_run'] += 1
+                    print(f"        {'duplicate':<16} [{a.get('year')}] {title[:70]} "
+                          f"-- duplicate in run, skipped (no record)")
+                    continue
+                seen_source_record_ids.add(source_record_id)
+                cur.execute('SAVEPOINT sp_article')
+                try:
+                    status = process_article(
+                        cur, a, title, norm, user_id, tenant_id,
+                        import_run_id, source_record_id)
+                    cur.execute('RELEASE SAVEPOINT sp_article')
+                    totals[status] += 1
+                    print(f"        {status:<16} [{a.get('year')}] {title[:70]}")
+                except Exception as e:
+                    try:
+                        cur.execute('ROLLBACK TO SAVEPOINT sp_article')
+                    except psycopg2.Error:
+                        raise e
+                    try:
+                        import_provenance.record_failure_independently_psycopg2(
+                            db, import_run_id, tenant_id, user_id, source_record_id,
+                            'FAILED', f"{type(e).__name__}: {e}"[:500],
+                        )
+                    except Exception as record_exc:
+                        # Phase 3.2 Slice 3 fix: same guard as scholar.py --
+                        # the independent connection now sets lock_timeout,
+                        # so a conflicting in-flight write raises here
+                        # instead of hanging forever. Log and continue.
+                        print(f"        WARNING: failed to record FAILED for {source_record_id}: "
+                              f"{type(record_exc).__name__}: {record_exc}", file=sys.stderr)
+                    totals['failed'] += 1
+                    print(f"        {'FAILED':<16} [{a.get('year')}] {title[:70]} "
+                          f"-- {type(e).__name__}: {e}")
+            if args.apply:
+                conn.commit()
+
+        print(f"\n{'=' * 70}")
+        print(f"  SerpAPI calls used   : {totals['calls']}/{args.budget}")
+        if args.apply:
+            print(f"  New papers inserted  : {totals['inserted']}")
+            print(f"  Linked to existing   : {totals['linked_existing']}")
+            print(f"  Already linked       : {totals['already_linked']}")
+            print(f"  Skipped (no title)   : {totals['skipped']}")
+            print(f"  Duplicate in run     : {totals['duplicate_in_run']}")
+            print(f"  Failed (recorded)    : {totals['failed']}")
+        print(f"  Researchers w/o papers: {totals['no_papers_skipped']} "
+              f"(need full sync first)")
+
+        if args.apply:
+            import_provenance.close_import_run_with_aggregate_counts_psycopg2(
+                db, import_run_id, 'COMPLETED',
+                error_summary=('; '.join(errors) if errors else None),
+                had_run_level_errors=bool(errors),
+            )
+    except BaseException as exc:
+        if args.apply and import_run_id is not None:
+            summary = f"{type(exc).__name__}: {exc}"[:500]
+            if errors:
+                summary = '; '.join(errors) + ' | ' + summary
+            try:
+                import_provenance.close_import_run_with_aggregate_counts_psycopg2(
+                    db, import_run_id, 'FAILED', error_summary=summary,
+                    had_run_level_errors=bool(errors),
+                )
+            except Exception as close_exc:
+                # Never let the close itself replace the ORIGINAL crash --
+                # log it and still re-raise exc below. Same pattern as
+                # scholar.py's fix 5.
+                print(f"  WARNING: failed to close ImportRun {import_run_id} "
+                      f"as FAILED: {type(close_exc).__name__}: {close_exc}", file=sys.stderr)
+        raise
+    finally:
+        cur.close()
+        conn.close()
 
 
 if __name__ == "__main__":

@@ -24,8 +24,22 @@ Phase 3.1G) -- record_tenant_resolution_failure() therefore never writes a
 PaperImportRecord row; there is no valid value for that column when
 resolution itself is what failed. The failure is recorded only in
 ImportRun.ErrorSummary (nullable), per the explicit Phase 3.2 decision.
+
+Phase 3.2, Slice 3 fix: a self-deadlock was found (and empirically
+reproduced) where a duplicate SourceRecordID within one run causes
+record_failure_independently_psycopg2()'s own INSERT to wait forever on
+the caller's still-uncommitted row with the same
+(ImportRunID, SourceRecordID) key -- while the caller's only thread is
+the one blocked inside that very call. The real fix is in-run dedup at
+the caller (scholar.py/scholar_new_papers.py skip a repeated
+SourceRecordID before any write); every independent-connection function
+below ALSO now runs `SET lock_timeout = '5s'` immediately after
+connecting, as a safety net against any other way two connections could
+conflict on the same unique key -- turning a permanent hang into a
+bounded wait followed by a raised, loggable exception.
 """
 from django.db import transaction, connection
+from psycopg2.extras import Json
 
 
 def resolve_tenant_for_user(cur, user_id):
@@ -202,21 +216,36 @@ def resolve_tenant_for_user_psycopg2(cur, user_id):
     return row[0] if row else None
 
 
-def create_and_commit_import_run_psycopg2(db_connect, tenant_id, initiated_by_user_id, import_type):
+def create_and_commit_import_run_psycopg2(db_connect, tenant_id, initiated_by_user_id, import_type,
+                                            config_snapshot=None):
     """Creates ImportRun(Status='RUNNING') and commits it on its own,
     independent connection, BEFORE the caller's own work begins. Returns
-    the new ImportRunID."""
+    the new ImportRunID.
+
+    `config_snapshot` (Phase 3.2, Slice 3 addition) is an optional dict
+    stored in ImportRun.ConfigurationSnapshot (JSONB) -- e.g. the script
+    name, mode, and CLI args a batch run was invoked with. Defaults to
+    None (column stays NULL), so Slice 2 callers that never pass it are
+    completely unaffected."""
     conn = db_connect()
     try:
         cur = conn.cursor()
+        # Phase 3.2, Slice 3 fix: bound how long this independent
+        # connection will ever wait on a lock. Without this, a conflicting
+        # in-flight write on another connection (e.g. the duplicate-
+        # SourceRecordID self-deadlock this fix addresses) can block here
+        # forever instead of raising.
+        cur.execute("SET lock_timeout = '5s'")
         cur.execute(
             '''
             INSERT INTO "ImportRun"
-                ("TenantID", "InitiatedByUserID", "ImportType", "Status", "StartedAt")
-            VALUES (%s, %s, %s, 'RUNNING', NOW())
+                ("TenantID", "InitiatedByUserID", "ImportType", "Status", "StartedAt",
+                 "ConfigurationSnapshot")
+            VALUES (%s, %s, %s, 'RUNNING', NOW(), %s)
             RETURNING "ImportRunID"
             ''',
-            (tenant_id, initiated_by_user_id, import_type),
+            (tenant_id, initiated_by_user_id, import_type,
+             Json(config_snapshot) if config_snapshot is not None else None),
         )
         run_id = cur.fetchone()[0]
         conn.commit()
@@ -233,6 +262,7 @@ def _close_run_failed_no_record_psycopg2(db_connect, import_run_id, error_summar
     conn = db_connect()
     try:
         cur = conn.cursor()
+        cur.execute("SET lock_timeout = '5s'")  # Phase 3.2, Slice 3 fix -- see module docstring
         cur.execute(
             '''
             UPDATE "ImportRun"
@@ -271,6 +301,19 @@ def record_failure_independently_psycopg2(db_connect, import_run_id, tenant_id, 
     conn = db_connect()
     try:
         cur = conn.cursor()
+        # Phase 3.2, Slice 3 fix: this is the exact connection that used to
+        # hang forever on a duplicate SourceRecordID within one run -- its
+        # INSERT would wait indefinitely for the main connection's still-
+        # uncommitted row with the same (ImportRunID, SourceRecordID) key
+        # to resolve, while the main connection's only thread was the one
+        # blocked on THIS call. In-run dedup (the caller's
+        # seen_source_record_ids) now prevents that specific case from
+        # ever reaching here at all; this bounded timeout is the safety
+        # net for any other way two connections could conflict on the
+        # same key. The caller wraps this call in its own try/except and
+        # continues on failure -- never lets recording a failure become a
+        # second failure that takes down the whole run.
+        cur.execute("SET lock_timeout = '5s'")
         cur.execute(
             '''
             INSERT INTO "PaperImportRecord"
@@ -322,7 +365,8 @@ def record_outcome_psycopg2(cur, import_run_id, tenant_id, researcher_id, paper_
         )
 
 
-def close_import_run_with_aggregate_counts_psycopg2(db_connect, import_run_id, status, error_summary=None):
+def close_import_run_with_aggregate_counts_psycopg2(db_connect, import_run_id, status, error_summary=None,
+                                                      had_run_level_errors=False):
     """Closes a scraper-style ImportRun. Counts are computed via an
     aggregate query over PaperImportRecord -- never incremented manually
     during the run, per the explicit Phase 3.2 Slice 2 decision. Used for
@@ -335,16 +379,24 @@ def close_import_run_with_aggregate_counts_psycopg2(db_connect, import_run_id, s
     If `status='COMPLETED'` but the aggregate FailedRecords count is > 0,
     this downgrades the final status to 'PARTIALLY_COMPLETED' -- a run
     that actually had failures is never reported as a clean COMPLETED,
-    whether this is the normal end-of-run call or a crash close."""
+    whether this is the normal end-of-run call or a crash close.
+
+    `had_run_level_errors` (Phase 3.2, Slice 3 addition) does the same
+    COMPLETED -> PARTIALLY_COMPLETED downgrade for a run-level condition
+    that never produced a FAILED PaperImportRecord at all -- e.g. a
+    researcher skipped for a NULL TenantID, or the SerpAPI budget running
+    out mid-batch. Defaults to False, so Slice 2 callers (which never
+    pass it) behave identically to before."""
     conn = db_connect()
     try:
         cur = conn.cursor()
+        cur.execute("SET lock_timeout = '5s'")  # Phase 3.2, Slice 3 fix -- see module docstring
         cur.execute(
             'SELECT COUNT(*) FROM "PaperImportRecord" WHERE "ImportRunID" = %s AND "OperationType" = \'FAILED\'',
             (import_run_id,),
         )
         failed_count = cur.fetchone()[0]
-        if status == 'COMPLETED' and failed_count > 0:
+        if status == 'COMPLETED' and (failed_count > 0 or had_run_level_errors):
             status = 'PARTIALLY_COMPLETED'
         cur.execute(
             '''
