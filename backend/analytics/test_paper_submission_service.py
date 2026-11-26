@@ -257,6 +257,16 @@ class ApproveSubmissionTests(unittest.TestCase):
         # journal is None in the snapshot, so _find_journal_id() returns
         # None WITHOUT calling cur.execute() at all -- the script below has
         # no step for it.
+        #
+        # Phase 3.2, Slice 4: this fixture never configures an ImportRun
+        # for submission_id=900 (steps 7's empty fetchall simulates
+        # find_doi_submission_import_run() finding none), so
+        # approve_submission() falls into the legacy-ImportRun-creation
+        # path -- steps 8/9 script its two INSERT...RETURNING calls. The
+        # four PaperFieldProvenance INSERTs that follow (Title/Abstract/
+        # PubYear/DOI, all falling back to snapshot["source"]="CrossRef"
+        # since field_sources={}) need no scripted step: they only
+        # execute(), never fetch.
         cur = _FakeCursor([
             {"fetchone": self._submission_row()},  # 0: lock SELECT ... FOR UPDATE
             {},                                      # 1: SAVEPOINT
@@ -265,6 +275,9 @@ class ApproveSubmissionTests(unittest.TestCase):
             {},                                      # 4: INSERT Authors (one author in snapshot)
             {"rowcount": 1},                        # 5: UPDATE PaperSubmission SET Status=APPROVED
             {},                                      # 6: INSERT PaperSubmissionReview
+            {"fetchall": []},                       # 7: find_doi_submission_import_run -> none found
+            {"fetchone": (7001,)},                  # 8: create_legacy_import_run_and_record -- ImportRunID
+            {"fetchone": (8001,)},                  # 9: create_legacy_import_run_and_record -- RecordID
         ])
         paper_id = svc.approve_submission(cur, _user(77, 101), submission_id=900)
         self.assertEqual(paper_id, 5000)

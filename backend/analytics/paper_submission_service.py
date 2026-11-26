@@ -36,6 +36,7 @@ import dedup_papers as dp  # noqa: E402  (protected file -- read-only reuse of n
 
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 
+from . import import_provenance
 from . import paper_metadata_job_queue as job_queue
 
 # ---------------------------------------------------------------------------
@@ -406,7 +407,12 @@ def _create_paper_from_snapshot(cur, tenant_id, doi, snapshot):
     exact SAVEPOINT + `except django.db.IntegrityError` pattern for the
     DOI-uniqueness race (uq_paper_doi_normalized) -- never
     psycopg2.errors.UniqueViolation, for the same confirmed reason (Django's
-    connection.cursor() always re-wraps the driver exception first)."""
+    connection.cursor() always re-wraps the driver exception first).
+
+    Returns (paper_id, journal_id) -- journal_id (possibly None, if the
+    snapshot's journal name matched nothing in "Journals") is returned
+    too so the caller can attribute PaperFieldProvenance for it without
+    re-deriving it a second time (Phase 3.2, Slice 4)."""
     title = (snapshot.get("paper_title") or "").strip()
     if not title:
         raise SubmissionError("invalid_metadata", "metadata snapshot has no title")
@@ -459,7 +465,7 @@ def _create_paper_from_snapshot(cur, tenant_id, doi, snapshot):
             ) VALUES (%s, %s, FALSE, 0.0, 'doi_submission', %s, FALSE)''',
             (paper_id, order, name),
         )
-    return paper_id
+    return paper_id, journal_id
 
 
 def approve_submission(cur, user, submission_id):
@@ -490,7 +496,7 @@ def approve_submission(cur, user, submission_id):
         raise SubmissionError("illegal_transition", f"cannot approve from status {status}")
 
     snapshot = snapshot_json if isinstance(snapshot_json, dict) else json.loads(snapshot_json)
-    paper_id = _create_paper_from_snapshot(cur, tenant_id, doi, snapshot)
+    paper_id, journal_id = _create_paper_from_snapshot(cur, tenant_id, doi, snapshot)
 
     cur.execute(
         'UPDATE "PaperSubmission" SET "Status" = %s, "CreatedPaperID" = %s, '
@@ -512,6 +518,52 @@ def approve_submission(cur, user, submission_id):
         'VALUES (%s, %s, %s, %s)',
         (submission_id, user.user_id, "APPROVED", reviewer_scope),
     )
+
+    # Phase 3.2, Slice 4: resolve the ImportRun/PaperImportRecord created
+    # at submission time (NEVER by DOI -- see find_doi_submission_import_run()),
+    # transition it to CREATED/RESOLVED in this SAME atomic block, and
+    # attribute each applied field to its real provider from the frozen
+    # snapshot's own field_sources. A submission that predates this
+    # wiring (no ImportRun found, or one found with no PENDING_APPROVAL
+    # record on it) gets a retroactive "legacy" ImportRun + record
+    # instead, written in this same transaction.
+    title = (snapshot.get("paper_title") or "").strip()
+    field_sources = snapshot.get("field_sources") or {}
+    fallback_source = snapshot.get("source")
+    field_values_and_sources = {
+        "Title": (title, field_sources.get("paper_title")),
+        "Abstract": (snapshot.get("abstract"), field_sources.get("abstract")),
+        "PubYear": (snapshot.get("year"), field_sources.get("year")),
+        "DOI": (doi, field_sources.get("doi")),
+        "JournalID": (journal_id, field_sources.get("journal")),
+    }
+    source_record_id = f"doi:{doi}"
+
+    import_run_id = import_provenance.find_doi_submission_import_run(cur, submission_id)
+    pending = import_provenance.find_pending_approval_record(cur, import_run_id) if import_run_id else None
+
+    if pending is not None:
+        record_id, _pir_tenant_id, _pir_researcher_id = pending
+        import_provenance.mark_pending_approval_resolved(cur, record_id, paper_id)
+        missing_source_fields = import_provenance.write_doi_submission_provenance(
+            cur, import_run_id, record_id, paper_id, field_values_and_sources, fallback_source)
+        import_provenance.recompute_import_run_counts(cur, import_run_id)
+    else:
+        import_run_id, record_id = import_provenance.create_legacy_import_run_and_record(
+            cur, tenant_id, researcher_id, paper_id, submission_id, source_record_id)
+        missing_source_fields = import_provenance.write_doi_submission_provenance(
+            cur, import_run_id, record_id, paper_id, field_values_and_sources, fallback_source)
+
+    if missing_source_fields:
+        # Never silently guess a provider -- logged so it's visible, not
+        # propagated through this function's return value (which stays
+        # paper_id-only, same as before this Slice, since
+        # paper_submission_views.py and the existing test suite both
+        # depend on that exact shape).
+        print(f"WARNING: DOI Submission {submission_id} approval: no resolvable "
+              f"SourceProvider for field(s) {missing_source_fields} -- no "
+              f"PaperFieldProvenance row written for them.", file=sys.stderr)
+
     return paper_id
 
 
@@ -546,3 +598,14 @@ def reject_submission(cur, user, submission_id, reason):
         'VALUES (%s, %s, %s, %s, %s)',
         (submission_id, user.user_id, "REJECTED", str(reason).strip(), reviewer_scope),
     )
+
+    # Phase 3.2, Slice 4: transition the PENDING_APPROVAL/PENDING
+    # PaperImportRecord (found via its ImportRun, NEVER by DOI) to
+    # REJECTED/RESOLVED. No paper, no provenance. A legacy submission
+    # (no record found) gets nothing extra -- there is nothing to
+    # transition.
+    import_run_id = import_provenance.find_doi_submission_import_run(cur, submission_id)
+    pending = import_provenance.find_pending_approval_record(cur, import_run_id) if import_run_id else None
+    if pending is not None:
+        record_id, _pir_tenant_id, _pir_researcher_id = pending
+        import_provenance.mark_pending_approval_rejected(cur, record_id)

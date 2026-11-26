@@ -25,6 +25,8 @@ server-resolved ReviewerUserID check, never by a permission code. Any
 authenticated researcher may submit; only the one person the server itself
 resolved as the reviewer may ever approve or reject.
 """
+import logging
+
 from django.db import connection, transaction
 from rest_framework import status as http
 from rest_framework.decorators import api_view, permission_classes
@@ -33,8 +35,11 @@ from rest_framework.response import Response
 
 from accounts.views import audit
 
+from . import import_provenance
 from . import paper_submission_service as svc
 from .paper_submission_serializers import CreateSubmissionSerializer, RejectSubmissionSerializer
+
+logger = logging.getLogger(__name__)
 
 # SubmissionError.code -> HTTP status. Every code here is a safe, caller-
 # controlled string -- never a raw exception message or stack trace
@@ -81,14 +86,63 @@ def _create_submission(request):
                          status=http.HTTP_400_BAD_REQUEST)
     job_id = serializer.validated_data['jobId']
 
+    # Phase 3.2, Slice 4: never insert a NULL TenantID into ImportRun/
+    # PaperImportRecord. Same rule as Slice 1's manual_paper_views.create_paper().
+    if request.user.tenant_id is None:
+        import_run_id = import_provenance.create_and_commit_import_run(
+            tenant_id=None, initiated_by_user_id=request.user.user_id,
+            import_type='DOI_SUBMISSION',
+        )
+        import_provenance.record_tenant_resolution_failure(
+            import_run_id, request.user.user_id, "request.user.tenant_id is None",
+        )
+        return Response({'error': 'tenant_resolution_failed'}, status=http.HTTP_400_BAD_REQUEST)
+
+    # Created and committed in its OWN, independent transaction, before
+    # the main write below even starts -- same pattern as Slice 1.
+    import_run_id = import_provenance.create_and_commit_import_run(
+        tenant_id=request.user.tenant_id, initiated_by_user_id=request.user.user_id,
+        import_type='DOI_SUBMISSION',
+    )
+
     try:
         with transaction.atomic():
             with connection.cursor() as cur:
                 submission_id, status_, resolution = svc.create_submission_from_job(
                     cur, request.user, job_id,
                 )
+                # Same cursor/transaction as the PaperSubmission insert
+                # that just succeeded -- read back its own normalized DOI
+                # rather than re-deriving it, so the SourceRecordID is
+                # guaranteed to match exactly.
+                cur.execute('SELECT "Doi" FROM "PaperSubmission" WHERE "SubmissionID" = %s', (submission_id,))
+                normalized_doi = cur.fetchone()[0]
+                import_provenance.record_doi_submission_pending_and_close(
+                    cur, import_run_id, request.user.tenant_id, request.user.user_id,
+                    source_record_id=f"doi:{normalized_doi}",
+                    config_snapshot={"submission_id": submission_id},
+                )
     except svc.SubmissionError as exc:
+        import_provenance.record_submission_validation_failure(import_run_id, exc.code)
         return _error_response(exc)
+    except Exception as exc:
+        # Any OTHER exception: transaction.atomic() has already rolled
+        # back whatever create_submission_from_job partially attempted,
+        # so there is no paper/submission-level outcome to attach a
+        # PaperImportRecord to -- record at the ImportRun level only,
+        # then re-raise so the real error still surfaces/logs normally
+        # (never swallowed). Same guard as Slice 1/2/3's own crash
+        # handlers: the recording call itself must never replace or hide
+        # the ORIGINAL exception.
+        try:
+            import_provenance.record_unexpected_failure(import_run_id, exc)
+        except Exception:
+            logger.exception(
+                "Failed to record ImportRun %s as FAILED after an unexpected "
+                "exception in create_submission_from_job -- original exception "
+                "is still the one being re-raised.", import_run_id,
+            )
+        raise
 
     audit(
         user_id=request.user.user_id, tenant_id=request.user.tenant_id,
