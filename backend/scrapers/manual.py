@@ -96,6 +96,7 @@ RESEARCHERS = {
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
+from analytics import import_provenance
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
@@ -104,6 +105,25 @@ from openalex_client import OpenAlexClient
 # researchers (RESEARCHERS dict above), a handful of papers each -- the
 # original had no cap either, and there is no batch-loop lockout risk here.
 _oa_client = OpenAlexClient(contact_email=CONTACT_EMAIL, api_key=OPENALEX_API_KEY)
+
+
+class TenantResolutionError(Exception):
+    """Raised by upsert_paper() when a user's TenantID cannot be resolved --
+    never silently inserts a NULL TenantID into ResearchPaper. Phase 3.2,
+    Slice 6 (self-contained copy of orcid.py's own Slice 5 class -- Slice
+    6's rules keep manual.py independent of orcid.py, same as before this
+    slice)."""
+
+
+# Phase 3.2, Slice 6: per-process cache, same reasoning as orcid.py's own
+# _tenant_cache (Slice 5) -- keyed by user_id, a None result cached too.
+_tenant_cache = {}
+
+
+def _resolve_tenant_cached(cur, user_id):
+    if user_id not in _tenant_cache:
+        _tenant_cache[user_id] = import_provenance.resolve_tenant_for_user_psycopg2(cur, user_id)
+    return _tenant_cache[user_id]
 
 
 def normalize_title(t):
@@ -188,9 +208,49 @@ def find_journal_id(cur, issn, journal_name):
     return None
 
 
-def upsert_paper(cur, p_meta, oa=None):
+def upsert_paper(cur, p_meta, user_id, oa=None, *, tenant_id=None, import_run_id=None,
+                  source_record_id=None):
+    """Insert-or-enrich one paper from RESEARCHERS' hardcoded config,
+    optionally enriched by an OpenAlex match (oa).
+
+    Phase 3.2, Slice 6: tenant_id/import_run_id/source_record_id are
+    OPTIONAL keyword-only args, same hybrid pattern as orcid.py's Slice 5
+    upsert_work(). TenantID correctness is unconditional: if tenant_id
+    isn't given, it's resolved here from Users.TenantID (cached per
+    user_id) and, if still None, this raises TenantResolutionError --
+    never inserts a NULL TenantID. Provenance is written ONLY when
+    import_run_id is given. (Verified, Slice 6 report: no caller of this
+    function exists outside manual.py itself, so there is no out-of-
+    scope-caller concern here the way Slice 5 had for orcid.py.)
+
+    Per-field SourceProvider mapping (Slice 6 decision):
+      Title     -> always 'Manual' (always from the RESEARCHERS config,
+                   even when oa matched -- the config's title string is
+                   literally what's inserted/looked-up, never oa's own
+                   title text)
+      PubYear   -> 'OpenAlex' if oa had a publication_year, else 'Manual'
+                   (the config's own year)
+      DOI       -> 'OpenAlex' if oa had a doi, else 'Manual' (the
+                   config's own doi, when present -- Slice 6 ADDS this
+                   fallback: before this slice, DOI only ever came from
+                   oa whenever oa was truthy, silently dropping a
+                   config-supplied doi hint when oa matched but had no
+                   DOI of its own -- see this slice's report)
+      JournalID -> 'OpenAlex' if oa's own source resolved a journal
+                   name, else 'Manual' (the config's own journal, when
+                   present)
+    --manual mode (oa is always None) -> every field 'Manual', unchanged.
+    """
     title = p_meta["title"].strip()
     norm = normalize_title(title)
+
+    if tenant_id is None:
+        tenant_id = _resolve_tenant_cached(cur, user_id)
+    if tenant_id is None:
+        raise TenantResolutionError(
+            f"UserID {user_id}: TenantID could not be resolved -- refusing "
+            f"to insert/update ResearchPaper with a NULL tenant."
+        )
 
     cur.execute(
         'SELECT "PaperID", "DOI", "JournalID" FROM "ResearchPaper" '
@@ -199,18 +259,40 @@ def upsert_paper(cur, p_meta, oa=None):
     )
     row = cur.fetchone()
 
+    pub_year_source = doi_source = journal_source = 'Manual'
     if oa:
-        doi = (oa.get("doi") or "").replace("https://doi.org/", "").lower() or None
-        pub_year = oa.get("publication_year") or p_meta.get("year")
+        oa_doi = (oa.get("doi") or "").replace("https://doi.org/", "").lower() or None
+        oa_pub_year = oa.get("publication_year")
         cited = oa.get("cited_by_count") or 0
         primary_loc = oa.get("primary_location") or {}
         source = primary_loc.get("source") or {}
         issn = source.get("issn_l")
-        journal_name = source.get("display_name") or p_meta.get("journal")
+        oa_journal_name = source.get("display_name")
         authors_str = ", ".join(
             (a.get("author", {}).get("display_name") or "")
             for a in (oa.get("authorships") or [])
         )
+
+        if oa_doi:
+            doi = oa_doi
+            doi_source = 'OpenAlex'
+        else:
+            doi = p_meta.get("doi")
+            doi_source = 'Manual'
+
+        if oa_pub_year:
+            pub_year = oa_pub_year
+            pub_year_source = 'OpenAlex'
+        else:
+            pub_year = p_meta.get("year")
+            pub_year_source = 'Manual'
+
+        if oa_journal_name:
+            journal_name = oa_journal_name
+            journal_source = 'OpenAlex'
+        else:
+            journal_name = p_meta.get("journal")
+            journal_source = 'Manual'
     else:
         doi = p_meta.get("doi")
         pub_year = p_meta.get("year")
@@ -219,11 +301,43 @@ def upsert_paper(cur, p_meta, oa=None):
         journal_name = p_meta.get("journal")
         authors_str = ""
 
+    # Phase 3.2, Slice 6 fix: DOI ownership guard -- before using ANY doi
+    # (oa's own, or the config fallback), check whether another
+    # ResearchPaper already owns it, same query scholar.py's own
+    # enrichment path uses (Slice 2) to avoid a UniqueViolation on
+    # uq_paper_doi_normalized. `row` is already known at this point (the
+    # lookup above), so this one check covers BOTH the existing-row
+    # (UPDATE) case -- excluding the row's own PaperID, so a paper never
+    # conflicts with its own already-stored doi -- and the new-paper
+    # (INSERT) case, where no PaperID exists yet to exclude. If owned
+    # elsewhere: drop it (doi = None) -- the paper itself is still
+    # inserted/linked, just without a DOI, and no DOI provenance row is
+    # written (gated by `if doi:` below either way).
+    if doi:
+        existing_paper_id = row[0] if row else None
+        if existing_paper_id is not None:
+            cur.execute(
+                'SELECT "PaperID" FROM "ResearchPaper" WHERE LOWER("DOI") = %s AND "PaperID" <> %s',
+                (doi.lower(), existing_paper_id),
+            )
+        else:
+            cur.execute('SELECT "PaperID" FROM "ResearchPaper" WHERE LOWER("DOI") = %s', (doi.lower(),))
+        owner = cur.fetchone()
+        if owner:
+            print(f"    DOI {doi} already belongs to PaperID {owner[0]} -- dropping it for this paper.")
+            doi = None
+
     raw_log = {
         "title": title, "authors": authors_str,
         "publication": journal_name, "year": pub_year,
         "doi": doi, "issn_l": issn,
         "cited_by_count": cited,
+    }
+    provider_by_field = {
+        'Title': 'Manual',
+        'PubYear': pub_year_source,
+        'DOI': doi_source,
+        'JournalID': journal_source,
     }
 
     if row:
@@ -239,31 +353,89 @@ def upsert_paper(cur, p_meta, oa=None):
                 )
             WHERE "PaperID" = %s
         ''', (doi, jid, cited, paper_id))
-        return paper_id, 'enriched' if (doi or jid) else 'existing'
+
+        # Phase 3.2, Slice 6 fix: "actually filled" rule -- same as
+        # Slice 5 -- UPDATED only when a field was empty BEFORE and a
+        # real value is supplied NOW. Replaces the old 'enriched' flag,
+        # which fired on (doi or jid) being merely truthy even when
+        # COALESCE kept the EXISTING value unchanged.
+        operation_type = 'SKIPPED'
+        provenance_fields = {}
+        if not existing_doi and doi:
+            provenance_fields['DOI'] = doi
+            operation_type = 'UPDATED'
+        if not existing_journal and jid:
+            provenance_fields['JournalID'] = jid
+            operation_type = 'UPDATED'
+
+        if import_run_id is not None:
+            import_provenance.record_outcome_psycopg2(
+                cur, import_run_id, tenant_id, user_id, paper_id,
+                source_record_id, operation_type, provenance_fields,
+                source_provider='Manual', provider_by_field=provider_by_field,
+            )
+        status = 'existing' if operation_type == 'SKIPPED' else 'enriched'
+        return paper_id, status
 
     jid = find_journal_id(cur, issn, journal_name)
+    # Legacy "Source" column -- semantics unchanged by Slice 6.
     src = 'OpenAlex' if oa else 'Manual'
     try:
         cur.execute('SAVEPOINT sp_paper')
         cur.execute('''
             INSERT INTO "ResearchPaper" (
-                "Title", "NormalizedTitle", "PubYear", "DOI", "JournalID",
+                "TenantID", "Title", "NormalizedTitle", "PubYear", "DOI", "JournalID",
                 "Source", "RawData_Log", "ScrapedAt", "IsVerified"
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, NOW(), TRUE)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE)
             RETURNING "PaperID"
-        ''', (title, norm, pub_year, doi, jid, src, Json(raw_log)))
+        ''', (tenant_id, title, norm, pub_year, doi, jid, src, Json(raw_log)))
         paper_id = cur.fetchone()[0]
         cur.execute('RELEASE SAVEPOINT sp_paper')
-        return paper_id, 'new'
-    except psycopg2.errors.UniqueViolation:
+    except psycopg2.errors.UniqueViolation as e:
         cur.execute('ROLLBACK TO SAVEPOINT sp_paper')
         cur.execute(
             'SELECT "PaperID" FROM "ResearchPaper" WHERE LOWER("Title") = LOWER(%s) LIMIT 1',
             (title,),
         )
         r = cur.fetchone()
-        return (r[0] if r else None), 'existing'
+        if not r:
+            # Phase 3.2, Slice 6 decision: raise instead of silently
+            # returning (None, 'existing') -- same reasoning as Slice 5's
+            # identical fallback. The caller's own SAVEPOINT/except
+            # wrapper rolls back, records FAILED, and continues.
+            raise RuntimeError(
+                f"UniqueViolation on insert, no existing row found by title: {e}")
+        paper_id = r[0]
+        if import_run_id is not None:
+            import_provenance.record_outcome_psycopg2(
+                cur, import_run_id, tenant_id, user_id, paper_id,
+                source_record_id, 'SKIPPED', {}, source_provider='Manual',
+            )
+        return paper_id, 'existing'
+    else:
+        # Phase 3.2, Slice 6 fix: the CREATED provenance write lives in
+        # this try/except's `else` clause -- same reasoning as Slice 5's
+        # fix 2 (reached only on genuine INSERT success, outside the
+        # `except psycopg2.errors.UniqueViolation` handler's scope, so a
+        # failure while recording can never be misread as a duplicate
+        # paper or attempt ROLLBACK TO an already-released savepoint).
+        if import_run_id is not None:
+            provenance_fields = {}
+            if title:
+                provenance_fields['Title'] = title
+            if pub_year:
+                provenance_fields['PubYear'] = pub_year
+            if doi:
+                provenance_fields['DOI'] = doi
+            if jid:
+                provenance_fields['JournalID'] = jid
+            import_provenance.record_outcome_psycopg2(
+                cur, import_run_id, tenant_id, user_id, paper_id,
+                source_record_id, 'CREATED', provenance_fields,
+                source_provider='Manual', provider_by_field=provider_by_field,
+            )
+        return paper_id, 'new'
 
 
 def link_author(cur, user_id, paper_id, name_raw):
@@ -278,75 +450,250 @@ def link_author(cur, user_id, paper_id, name_raw):
     ''', (user_id, paper_id, name_raw or ''))
 
 
-def process_researcher(conn, uid, info, manual=False):
+def process_researcher(conn, uid, info, manual=False, tenant_id=None, import_run_id=None,
+                        seen_source_record_ids=None):
+    """Phase 3.2, Slice 6: tenant_id/import_run_id wire this into
+    ImportRun/PaperImportRecord/PaperFieldProvenance. seen_source_record_ids
+    is the WHOLE RUN's in-run dedup set (shared across every researcher a
+    batch invocation processes), not just this one researcher's -- same
+    reasoning as Slices 2/3/5's own seen_source_record_ids.
+
+    Per-paper SAVEPOINT sp_article now wraps the OpenAlex lookup itself
+    too, not just the DB write: on ANY exception (including the lookup
+    raising), ROLLBACK TO SAVEPOINT undoes whatever this one paper did,
+    a FAILED record is written independently, and the loop continues to
+    the next paper -- fixes the pre-Slice-6 bug where a single OpenAlex
+    hiccup crashed the whole script and lost every paper already
+    upserted for the CURRENT researcher (nothing had been committed yet;
+    the per-researcher commit only happens once, at the end). Only
+    BaseException (e.g. KeyboardInterrupt) escapes this and propagates to
+    the caller's own outer try/except, which closes the WHOLE run FAILED
+    -- consistent with "keep the per-researcher commit": a crash mid-
+    researcher loses that researcher's not-yet-committed papers too (none
+    of them were committed yet either), but any EARLIER, already-
+    committed researchers in a batch run keep their own work.
+    """
+    if seen_source_record_ids is None:
+        seen_source_record_ids = set()
     cur = conn.cursor()
     cur.execute('SELECT "FullName_Ar" FROM "Users" WHERE "UserID" = %s', (uid,))
     row = cur.fetchone()
     if not row:
         print(f"  UID {uid} not found")
-        return
+        cur.close()
+        # Phase 3.2, Slice 6: raise instead of a silent return -- same
+        # reasoning as orcid.py's Slice 5 mode_sync fix. In practice this
+        # is now unreachable via main()'s two call sites (both pre-
+        # resolve/validate the tenant, which already requires the user to
+        # exist, before ever calling this function) -- kept as a
+        # defensive guard against a race/deletion between that check and
+        # here, same spirit as scholar.py's analogous "resolved earlier,
+        # now missing" RuntimeError.
+        raise RuntimeError(f"UID {uid} not found at process_researcher stage "
+                            f"(resolved earlier, now missing -- race or deletion)")
     print(f"\n{'='*60}")
     print(f"UID={uid}  {row[0]}  ({info['name']})")
     print(f"{'='*60}")
 
-    n_oa = n_manual = n_existing = 0
+    n_oa = n_manual = n_existing = n_failed = n_duplicate_in_run = 0
     for p in info["papers"]:
         title = p["title"]
+        norm = normalize_title(title)
         print(f"\n  • {title[:75]}")
 
-        if manual:
-            oa = None
-            print(f"    manual mode")
-        else:
-            time.sleep(0.3)
-            if p.get("doi"):
-                oa = openalex_by_doi(p["doi"])
+        cur.execute('SAVEPOINT sp_article')
+        source_record_id = None
+        try:
+            if manual:
+                oa = None
+                print(f"    manual mode")
             else:
-                oa = openalex_search_paper(title, p.get("year"), info["lastname_validators"])
-            if oa:
-                doi = (oa.get('doi') or '').replace('https://doi.org/', '')
-                print(f"    OpenAlex: DOI={doi}, cites={oa.get('cited_by_count') or 0}")
+                time.sleep(0.3)
+                if p.get("doi"):
+                    oa = openalex_by_doi(p["doi"])
+                else:
+                    oa = openalex_search_paper(title, p.get("year"), info["lastname_validators"])
+                if oa:
+                    doi_preview = (oa.get('doi') or '').replace('https://doi.org/', '')
+                    print(f"    OpenAlex: DOI={doi_preview}, cites={oa.get('cited_by_count') or 0}")
+                else:
+                    print(f"    no match — using manual metadata")
+
+            # SourceRecordID (Slice 6 decision): doi:<doi> -> openalex:<work_id>
+            # -> manual:<uid>:<normalized title>. The doi tier uses
+            # whichever doi upsert_paper() will actually end up using --
+            # oa's own doi when it has one, else the config's own "doi"
+            # key (same fallback upsert_paper() applies) -- not JUST
+            # oa's doi, so a config-supplied doi hint (e.g. UID 61's
+            # papers) still gets a stable, precise SourceRecordID even
+            # when oa is None or has no doi of its own.
+            effective_doi = (oa.get('doi') or '').replace('https://doi.org/', '').lower() if oa else ''
+            if not effective_doi:
+                effective_doi = (p.get('doi') or '').lower()
+            oa_work_id = ((oa.get('id') or '').replace('https://openalex.org/', '')
+                          if oa else None) or None
+            if effective_doi:
+                source_record_id = f"doi:{effective_doi}"
+            elif oa_work_id:
+                source_record_id = f"openalex:{oa_work_id}"
             else:
-                print(f"    no match — using manual metadata")
+                source_record_id = f"manual:{uid}:{norm}"
 
-        paper_id, status = upsert_paper(cur, p, oa)
-        if not paper_id:
-            print(f"    insert failed")
-            continue
+            if source_record_id in seen_source_record_ids:
+                n_duplicate_in_run += 1
+                print(f"    duplicate in run, skipped (no record): {source_record_id}")
+                cur.execute('ROLLBACK TO SAVEPOINT sp_article')
+                continue
+            seen_source_record_ids.add(source_record_id)
 
-        link_author(cur, uid, paper_id, info["name"])
+            paper_id, status = upsert_paper(
+                cur, p, uid, oa, tenant_id=tenant_id,
+                import_run_id=import_run_id, source_record_id=source_record_id,
+            )
+            if not paper_id:
+                print(f"    insert failed")
+                cur.execute('ROLLBACK TO SAVEPOINT sp_article')
+                continue
 
-        if status == 'new':
-            if oa: n_oa += 1
-            else:  n_manual += 1
-            print(f"    + PaperID={paper_id}  ({'OpenAlex' if oa else 'Manual'})")
-        else:
-            n_existing += 1
-            print(f"    ↺ PaperID={paper_id}  ({status})")
+            link_author(cur, uid, paper_id, info["name"])
+            cur.execute('RELEASE SAVEPOINT sp_article')
+
+            if status == 'new':
+                if oa: n_oa += 1
+                else:  n_manual += 1
+                print(f"    + PaperID={paper_id}  ({'OpenAlex' if oa else 'Manual'})")
+            else:
+                n_existing += 1
+                print(f"    ↺ PaperID={paper_id}  ({status})")
+        except Exception as e:
+            try:
+                cur.execute('ROLLBACK TO SAVEPOINT sp_article')
+            except psycopg2.Error:
+                raise e
+            n_failed += 1
+            print(f"    error: {e}")
+            if import_run_id is not None:
+                try:
+                    import_provenance.record_failure_independently_psycopg2(
+                        db, import_run_id, tenant_id, uid,
+                        source_record_id or f"manual:{uid}:{norm}",
+                        'FAILED', f"{type(e).__name__}: {e}"[:500],
+                    )
+                except Exception as record_exc:
+                    print(f"    WARNING: failed to record FAILED for {source_record_id}: "
+                          f"{type(record_exc).__name__}: {record_exc}", file=sys.stderr)
 
     conn.commit()
     cur.close()
-    print(f"\n  Summary: {n_oa} new (OpenAlex), {n_manual} new (manual), {n_existing} existing")
+    print(f"\n  Summary: {n_oa} new (OpenAlex), {n_manual} new (manual), {n_existing} existing, "
+          f"{n_failed} failed, {n_duplicate_in_run} duplicate in run")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--uid", type=int, default=None)
     ap.add_argument("--manual", action="store_true")
+    # Phase 3.2, Slice 6 fix: documented no-op -- manual.py has no
+    # cooldown gate to bypass (unlike scholar.py/orcid.py), but
+    # sync_views.py's trigger_sync() always appends --force when the
+    # caller requests a forced sync, for ANY source including 'manual'.
+    # Without this, argparse rejected it as unrecognized and exited 2,
+    # so a forced manual-source sync from the production UI always
+    # crashed. Accepted and ignored.
+    ap.add_argument("--force", action="store_true",
+                    help="No-op -- manual.py has no cooldown gate. Accepted "
+                         "so the sync UI's force-sync doesn't crash.")
     args = ap.parse_args()
 
+    if args.uid is not None and args.uid not in RESEARCHERS:
+        print(f"UID {args.uid} not in config. Available: {list(RESEARCHERS.keys())}")
+        # Phase 3.2, Slice 6: behavior change -- this used to be a plain
+        # `return` (exit 0), which made the production sync button
+        # (trigger_sync, source='manual', args=['--uid', <id>]) report
+        # SUCCESS for a run that did nothing at all. No ImportRun is
+        # created for this case either (nothing was attempted).
+        sys.exit(1)
+
+    import_type = 'MANUAL_SCRAPE'
+
+    # Phase 3.2, Slice 6: resolve TenantID FIRST for --uid mode, before
+    # any OpenAlex call -- NULL tenant or missing user -> ImportRun
+    # FAILED, exit 1 (same as orcid.py's single-subject rule). Batch mode
+    # (no --uid) resolves/validates per researcher INSIDE the loop
+    # instead -- one bad researcher must not abort the rest.
+    run_tenant_id = None
+    if args.uid is not None:
+        tenant_conn = db()
+        tenant_cur = tenant_conn.cursor()
+        run_tenant_id = import_provenance.resolve_tenant_for_user_psycopg2(tenant_cur, args.uid)
+        tenant_conn.close()
+        if run_tenant_id is None:
+            failed_run_id = import_provenance.create_and_commit_import_run_psycopg2(
+                db, tenant_id=None, initiated_by_user_id=None, import_type=import_type)
+            import_provenance.record_tenant_resolution_failure_psycopg2(
+                db, failed_run_id, args.uid, "Users.TenantID is NULL or UserID not found")
+            print(f"UID {args.uid}: TenantID could not be resolved -- aborting.")
+            sys.exit(1)
+
+    config_snapshot = {
+        "script": "manual",
+        "uid": args.uid,
+        "manual_mode": bool(args.manual),
+    }
+    import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
+        db, tenant_id=run_tenant_id, initiated_by_user_id=None,
+        import_type=import_type, config_snapshot=config_snapshot)
+
     conn = db()
+    # Run-level error list (NULL-tenant skips in batch mode) -- joined
+    # into ImportRun.ErrorSummary at close. Separate from per-paper
+    # FAILED PaperImportRecord rows.
+    errors = []
+    # In-run dedup across the WHOLE run (all researchers in batch mode) --
+    # same reasoning as Slices 2/3/5's own seen_source_record_ids.
+    seen_source_record_ids = set()
 
-    if args.uid:
-        if args.uid not in RESEARCHERS:
-            print(f"UID {args.uid} not in config. Available: {list(RESEARCHERS.keys())}")
-            return
-        process_researcher(conn, args.uid, RESEARCHERS[args.uid], args.manual)
-    else:
-        for uid, info in RESEARCHERS.items():
-            process_researcher(conn, uid, info, args.manual)
+    try:
+        if args.uid is not None:
+            process_researcher(conn, args.uid, RESEARCHERS[args.uid], args.manual,
+                                tenant_id=run_tenant_id, import_run_id=import_run_id,
+                                seen_source_record_ids=seen_source_record_ids)
+        else:
+            for uid, info in RESEARCHERS.items():
+                tcur = conn.cursor()
+                researcher_tenant = import_provenance.resolve_tenant_for_user_psycopg2(tcur, uid)
+                tcur.close()
+                if researcher_tenant is None:
+                    # Phase 3.2, Slice 6: never insert a NULL TenantID --
+                    # skip BEFORE any OpenAlex call for them.
+                    errors.append(f"UID {uid}: TenantID is NULL or user not found")
+                    print(f"[skip] UID {uid} ({info['name']}) — TenantID is NULL")
+                    continue
+                process_researcher(conn, uid, info, args.manual,
+                                    tenant_id=researcher_tenant, import_run_id=import_run_id,
+                                    seen_source_record_ids=seen_source_record_ids)
 
-    conn.close()
+        import_provenance.close_import_run_with_aggregate_counts_psycopg2(
+            db, import_run_id, 'COMPLETED',
+            error_summary=('; '.join(errors) if errors else None),
+            had_run_level_errors=bool(errors),
+        )
+    except BaseException as exc:
+        summary = f"{type(exc).__name__}: {exc}"[:500]
+        if errors:
+            summary = '; '.join(errors) + ' | ' + summary
+        try:
+            import_provenance.close_import_run_with_aggregate_counts_psycopg2(
+                db, import_run_id, 'FAILED', error_summary=summary,
+                had_run_level_errors=bool(errors),
+            )
+        except Exception as close_exc:
+            print(f"  WARNING: failed to close ImportRun {import_run_id} "
+                  f"as FAILED: {type(close_exc).__name__}: {close_exc}", file=sys.stderr)
+        raise
+    finally:
+        conn.close()
+
     print("\nDone")
 
 

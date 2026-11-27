@@ -569,7 +569,8 @@ def record_failure_independently_psycopg2(db_connect, import_run_id, tenant_id, 
 
 
 def record_outcome_psycopg2(cur, import_run_id, tenant_id, researcher_id, paper_id,
-                             source_record_id, operation_type, field_values, source_provider):
+                             source_record_id, operation_type, field_values, source_provider,
+                             provider_by_field=None):
     """Writes one PaperImportRecord (CREATED/UPDATED/SKIPPED) + one
     PaperFieldProvenance row per non-None item in field_values, using the
     CALLER's own cursor/connection -- commits together with whatever else
@@ -577,7 +578,19 @@ def record_outcome_psycopg2(cur, import_run_id, tenant_id, researcher_id, paper_
     every-50-articles commit). Unlike record_success() above, this does
     NOT close the ImportRun -- a scraper run spans many articles; closure
     happens once, at the very end of the whole run, via
-    close_import_run_with_aggregate_counts_psycopg2()."""
+    close_import_run_with_aggregate_counts_psycopg2().
+
+    `provider_by_field` (Phase 3.2, Slice 6 addition -- PURE addition,
+    optional, defaults to None) is an optional {field_name: provider}
+    dict for a caller whose fields come from DIFFERENT sources within
+    ONE paper -- manual.py's own case: Title always from its hardcoded
+    config ('Manual'), but PubYear/DOI/JournalID each independently
+    'OpenAlex' or 'Manual' depending on whether that specific field's
+    value came from an OpenAlex match or fell back to the config. A
+    field name not present in `provider_by_field` (or the dict itself
+    being None, i.e. omitted entirely) falls back to the single,
+    uniform `source_provider` -- so every existing Slice 2/3/5 call site
+    (which never passes this) behaves identically to before."""
     assert operation_type in ('CREATED', 'UPDATED', 'SKIPPED'), operation_type
     cur.execute(
         '''
@@ -593,6 +606,7 @@ def record_outcome_psycopg2(cur, import_run_id, tenant_id, researcher_id, paper_
     for field_name, value in field_values.items():
         if value is None:
             continue
+        provider = (provider_by_field or {}).get(field_name, source_provider)
         cur.execute(
             '''
             INSERT INTO "PaperFieldProvenance"
@@ -600,7 +614,7 @@ def record_outcome_psycopg2(cur, import_run_id, tenant_id, researcher_id, paper_
                  "SourceProvider", "AppliedValue", "Decision")
             VALUES (%s, %s, %s, %s, %s, %s, 'APPLIED_EMPTY')
             ''',
-            (paper_id, import_run_id, record_id, field_name, source_provider, str(value)),
+            (paper_id, import_run_id, record_id, field_name, provider, str(value)),
         )
 
 
