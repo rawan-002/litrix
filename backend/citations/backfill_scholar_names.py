@@ -13,7 +13,6 @@ import time
 import io
 import argparse
 from dotenv import load_dotenv
-from serpapi import GoogleSearch
 
 try:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
@@ -25,6 +24,9 @@ SERP_KEY = os.getenv("SERP_API_KEY")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
+from serpapi_client import SerpApiClient
+
+_serp_client = SerpApiClient(SERP_KEY)
 
 
 def fetch_scholar_name(scholar_id):
@@ -34,10 +36,9 @@ def fetch_scholar_name(scholar_id):
         params = {
             "engine": "google_scholar_author",
             "author_id": scholar_id,
-            "api_key": SERP_KEY,
             "num": 1,
         }
-        result = GoogleSearch(params).get_dict()
+        result = _serp_client.execute(params)
         name = ((result.get("author") or {}).get("name") or "").strip()
         return name or None
     except Exception:
