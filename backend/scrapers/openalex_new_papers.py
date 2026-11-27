@@ -52,9 +52,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from orcid import (  # noqa: E402
     db, openalex_get, normalize_title,
     upsert_work, link_author, determine_author_order,
+    source_record_id_for_work,
 )
+# orcid's own import above already put backend/ on sys.path (its
+# sys.path.insert runs as a module-level side effect), so this resolves
+# the same way scholar.py's own `from analytics import import_provenance`
+# does -- Phase 3.2, Slice 5.
+from analytics import import_provenance  # noqa: E402
 
 INTER_RESEARCHER_SLEEP = 0.6  # be gentle with OpenAlex's free/polite pool
+
+# Phase 3.2, Slice 5 fix: a module-level constant (rather than inlining the
+# Path computation inside main()) so tests can monkeypatch
+# openalex_new_papers.REPORTS_DIR to a temp directory instead of writing
+# real run-report JSON into the repo's own backend/reports/.
+REPORTS_DIR = Path(__file__).resolve().parent.parent / 'reports'
 
 # -----------------------------------------------------------------------------
 # Pagination-status-aware works fetch
@@ -123,7 +135,7 @@ def _eligible_researchers(cur, only_user=None):
         where += ' AND u."UserID" = %s'
         params.append(only_user)
     cur.execute(f'''
-        SELECT u."UserID", u."FullName_Ar", r."OpenAlex_AuthorID"
+        SELECT u."UserID", u."FullName_Ar", r."OpenAlex_AuthorID", u."TenantID"
         FROM "Users" u JOIN "Researcher" r ON r."UserID" = u."UserID"
         WHERE u."UserType" = 'Researcher' AND {where}
         ORDER BY u."UserID"
@@ -157,9 +169,18 @@ def _would_be_new(cur, w):
     return cur.fetchone() is None
 
 
-def process_researcher(cur, user_id, name, openalex_id, apply_mode):
+def process_researcher(cur, user_id, name, openalex_id, apply_mode,
+                        tenant_id=None, import_run_id=None, seen_source_record_ids=None):
     """Returns a run-report dict for this one researcher. Never raises -
-    any failure is captured into the dict's error/status fields instead."""
+    any failure is captured into the dict's error/status fields instead.
+
+    Phase 3.2, Slice 5: tenant_id/import_run_id wire this into ImportRun/
+    PaperImportRecord/PaperFieldProvenance, same batch pattern as
+    scholar_new_papers.py (Slice 3). seen_source_record_ids is the WHOLE
+    RUN's in-run dedup set (shared across every researcher this
+    invocation processes), not just this one researcher's."""
+    if seen_source_record_ids is None:
+        seen_source_record_ids = set()
     started_at = datetime.now(timezone.utc).isoformat()
     record = {
         'researcher_id': user_id, 'name': name, 'identifier_used': openalex_id,
@@ -220,9 +241,20 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode):
                 else:
                     record['papers_updated'] += 1
                 continue
+            title = (w.get('title') or '').strip()
+            norm = normalize_title(title) if title else ''
+            source_record_id = source_record_id_for_work(w, norm)
+            if source_record_id in seen_source_record_ids:
+                print(f'    duplicate in run, skipped (no record): {source_record_id}')
+                continue
+            seen_source_record_ids.add(source_record_id)
+
             try:
                 cur.execute('SAVEPOINT sp_researcher_paper')
-                paper_id, was_new = upsert_work(cur, w, user_id)
+                paper_id, was_new = upsert_work(
+                    cur, w, user_id, tenant_id=tenant_id,
+                    import_run_id=import_run_id, source_record_id=source_record_id,
+                )
                 if not paper_id:
                     cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
                     continue
@@ -234,6 +266,15 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode):
                 cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
                 record['papers_failed'] += 1
                 print(f'    [error] one paper for {name}: {e}')
+                if import_run_id is not None:
+                    try:
+                        import_provenance.record_failure_independently_psycopg2(
+                            db, import_run_id, tenant_id, user_id, source_record_id,
+                            'FAILED', f"{type(e).__name__}: {e}"[:500],
+                        )
+                    except Exception as record_exc:
+                        print(f'    WARNING: failed to record FAILED for {source_record_id}: '
+                              f'{type(record_exc).__name__}: {record_exc}', file=sys.stderr)
 
         if apply_mode:
             cur.execute('UPDATE "Researcher" SET "LastSyncedAt" = NOW() WHERE "UserID" = %s', [user_id])
@@ -263,45 +304,123 @@ def main():
     print(f"Mode: {'APPLY' if args.apply else 'DRY-RUN'} | "
           f"OpenAlex-only eligible researchers: {len(researchers)}\n")
 
+    # Phase 3.2, Slice 5: --user mode targets exactly ONE researcher -- a
+    # NULL tenant for THAT researcher means this run could never do
+    # anything, so it fails immediately (same as orcid.py's single-subject
+    # rule). Batch mode (no --user) instead SKIPS just that one researcher
+    # in the loop below and keeps going with the others. Deliberately
+    # OUTSIDE the try/except BaseException below, so the crash handler
+    # there never re-closes this same run. --dry-run never reaches here
+    # (no writes, no ImportRun, per the explicit "dry-run writes nothing"
+    # decision).
+    run_tenant_id = None
+    if args.apply and args.user:
+        run_tenant_id = import_provenance.resolve_tenant_for_user_psycopg2(cur, args.user)
+        if run_tenant_id is None:
+            failed_run_id = import_provenance.create_and_commit_import_run_psycopg2(
+                db, tenant_id=None, initiated_by_user_id=None, import_type='OPENALEX')
+            import_provenance.record_tenant_resolution_failure_psycopg2(
+                db, failed_run_id, args.user, "TenantID is NULL")
+            print(f"UserID {args.user}: TenantID could not be resolved -- aborting.")
+            cur.close()
+            conn.close()
+            sys.exit(1)
+
     run_log = []
-    for i, (user_id, name, openalex_id) in enumerate(researchers):
-        if i:
-            time.sleep(INTER_RESEARCHER_SLEEP)
-        record = process_researcher(cur, user_id, name, openalex_id, args.apply)
+    # Run-level error list (NULL-tenant skips) -- joined into
+    # ImportRun.ErrorSummary at close. Separate from per-paper FAILED
+    # PaperImportRecord rows.
+    errors = []
+    import_run_id = None
+    # In-run dedup across the WHOLE batch run, all researchers -- same
+    # reasoning as scholar_new_papers.py's own seen_source_record_ids.
+    seen_source_record_ids = set()
+
+    try:
         if args.apply:
-            conn.commit()  # per-researcher commit -> safe to interrupt/resume
-        run_log.append(record)
+            # Phase 3.2, Slice 5: one ImportRun per invocation, created
+            # BEFORE any write. --dry-run never reaches this branch at
+            # all -- no ImportRun, no records, no papers.
+            config_snapshot = {
+                "script": "openalex_new_papers",
+                "mode": "batch",
+                "user": args.user,
+            }
+            import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
+                db, tenant_id=run_tenant_id, initiated_by_user_id=None,
+                import_type='OPENALEX', config_snapshot=config_snapshot)
 
-        label = record['status']
-        print(f"[{label}] {name} (UID {user_id}, {openalex_id}): "
-              f"found={record['papers_found']} new={record['papers_new']} "
-              f"updated={record['papers_updated']} failed={record['papers_failed']}"
-              + (f" -- {record['error']}" if record['error'] else ''))
+        for i, (user_id, name, openalex_id, tenant_id) in enumerate(researchers):
+            if i:
+                time.sleep(INTER_RESEARCHER_SLEEP)
 
-    today = date.today().isoformat()
-    out_path = Path(__file__).resolve().parent.parent / 'reports' / (
-        f"openalex_new_papers_{today}{'_apply' if args.apply else '_dryrun'}.json"
-    )
-    out_path.parent.mkdir(exist_ok=True)
-    with open(out_path, 'w', encoding='utf-8') as f:
-        json.dump({'mode': 'apply' if args.apply else 'dry_run', 'runs': run_log}, f,
-                   ensure_ascii=False, indent=2)
+            if args.apply and tenant_id is None:
+                # Phase 3.2, Slice 5: never insert a NULL TenantID into
+                # ResearchPaper -- skip BEFORE any OpenAlex call for them.
+                errors.append(f"UID {user_id}: TenantID is NULL")
+                print(f"[skip] {name} (UID {user_id}) — TenantID is NULL")
+                continue
 
-    n_ok = sum(1 for r in run_log if r['status'] in ('dry_run', 'applied'))
-    n_suspect = sum(1 for r in run_log if r['status'] == 'suspected_fetch_failure')
-    n_err = sum(1 for r in run_log if r['status'] == 'error')
-    total_new = sum(r['papers_new'] for r in run_log)
-    total_updated = sum(r['papers_updated'] for r in run_log)
-    total_failed_papers = sum(r['papers_failed'] for r in run_log)
-    print(f"\nWrote {out_path}")
-    print(f"{n_ok} ok, {n_suspect} suspected fetch failures (not retried automatically "
-          f"until next run), {n_err} errored")
-    print(f"Papers: {total_new} new, {total_updated} enriched, {total_failed_papers} failed")
-    if not args.apply:
-        print('This was a DRY RUN - no database writes happened. Pass --apply to write.')
+            record = process_researcher(
+                cur, user_id, name, openalex_id, args.apply,
+                tenant_id=tenant_id, import_run_id=import_run_id,
+                seen_source_record_ids=seen_source_record_ids,
+            )
+            if args.apply:
+                conn.commit()  # per-researcher commit -> safe to interrupt/resume
+            run_log.append(record)
 
-    cur.close()
-    conn.close()
+            label = record['status']
+            print(f"[{label}] {name} (UID {user_id}, {openalex_id}): "
+                  f"found={record['papers_found']} new={record['papers_new']} "
+                  f"updated={record['papers_updated']} failed={record['papers_failed']}"
+                  + (f" -- {record['error']}" if record['error'] else ''))
+
+        today = date.today().isoformat()
+        out_path = REPORTS_DIR / (
+            f"openalex_new_papers_{today}{'_apply' if args.apply else '_dryrun'}.json"
+        )
+        out_path.parent.mkdir(exist_ok=True)
+        with open(out_path, 'w', encoding='utf-8') as f:
+            json.dump({'mode': 'apply' if args.apply else 'dry_run', 'runs': run_log}, f,
+                       ensure_ascii=False, indent=2)
+
+        n_ok = sum(1 for r in run_log if r['status'] in ('dry_run', 'applied'))
+        n_suspect = sum(1 for r in run_log if r['status'] == 'suspected_fetch_failure')
+        n_err = sum(1 for r in run_log if r['status'] == 'error')
+        total_new = sum(r['papers_new'] for r in run_log)
+        total_updated = sum(r['papers_updated'] for r in run_log)
+        total_failed_papers = sum(r['papers_failed'] for r in run_log)
+        print(f"\nWrote {out_path}")
+        print(f"{n_ok} ok, {n_suspect} suspected fetch failures (not retried automatically "
+              f"until next run), {n_err} errored")
+        print(f"Papers: {total_new} new, {total_updated} enriched, {total_failed_papers} failed")
+        if not args.apply:
+            print('This was a DRY RUN - no database writes happened. Pass --apply to write.')
+
+        if args.apply:
+            import_provenance.close_import_run_with_aggregate_counts_psycopg2(
+                db, import_run_id, 'COMPLETED',
+                error_summary=('; '.join(errors) if errors else None),
+                had_run_level_errors=bool(errors),
+            )
+    except BaseException as exc:
+        if args.apply and import_run_id is not None:
+            summary = f"{type(exc).__name__}: {exc}"[:500]
+            if errors:
+                summary = '; '.join(errors) + ' | ' + summary
+            try:
+                import_provenance.close_import_run_with_aggregate_counts_psycopg2(
+                    db, import_run_id, 'FAILED', error_summary=summary,
+                    had_run_level_errors=bool(errors),
+                )
+            except Exception as close_exc:
+                print(f"  WARNING: failed to close ImportRun {import_run_id} "
+                      f"as FAILED: {type(close_exc).__name__}: {close_exc}", file=sys.stderr)
+        raise
+    finally:
+        cur.close()
+        conn.close()
 
 
 if __name__ == '__main__':
