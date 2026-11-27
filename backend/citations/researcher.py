@@ -6,7 +6,6 @@ import argparse
 from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import Json
-from serpapi import GoogleSearch
 
 try:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
@@ -19,6 +18,9 @@ SERP_KEY = os.getenv("SERP_API_KEY")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
+from serpapi_client import SerpApiClient
+
+_serp_client = SerpApiClient(SERP_KEY)
 
 
 def fetch_cited_by_graph(scholar_id):
@@ -31,10 +33,9 @@ def fetch_cited_by_graph(scholar_id):
         params = {
             "engine": "google_scholar_author",
             "author_id": scholar_id,
-            "api_key": SERP_KEY,
             "num": 1,
         }
-        result = GoogleSearch(params).get_dict()
+        result = _serp_client.execute(params)
         cb = result.get("cited_by") or {}
         graph = {
             str(g.get("year")): int(g.get("citations") or 0)

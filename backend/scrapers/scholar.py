@@ -6,7 +6,6 @@ import re
 from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import Json
-from serpapi import GoogleSearch
 
 try:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
@@ -28,6 +27,7 @@ from litrix_db import db
 from analytics import import_provenance
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
+from serpapi_client import SerpApiClient
 
 # One client, reused for the whole run (one researcher's articles) --
 # search_by_title() is paid (OpenAlex title SEARCH), capped here the same
@@ -35,6 +35,7 @@ from openalex_client import OpenAlexClient
 # can never silently burn an unbounded chunk of the $1/day OpenAlex budget.
 # DOI lookups elsewhere in the pipeline (not used by this script) stay free.
 _oa_client = OpenAlexClient(contact_email=CONTACT_EMAIL, api_key=OPENALEX_API_KEY, search_budget=300)
+_serp_client = SerpApiClient(SERP_KEY)
 
 
 def normalize_title(t):
@@ -67,13 +68,12 @@ def serp_page(scholar_id, start, sort=None):
             params = {
                 "engine": "google_scholar_author",
                 "author_id": scholar_id,
-                "api_key": SERP_KEY,
                 "num": 100,
                 "start": start,
             }
             if sort:
                 params["sort"] = sort
-            r = GoogleSearch(params).get_dict()
+            r = _serp_client.execute(params)
         except Exception:
             time.sleep(2)
             continue

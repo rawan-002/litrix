@@ -47,6 +47,7 @@ import psycopg2
 from psycopg2.extras import Json
 
 from openalex_client import OpenAlexClient
+from serpapi_client import SerpApiClient
 
 try:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
@@ -65,6 +66,8 @@ AUDIT_DIR = PROJECT_ROOT / "data" / "citation_audit"
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
+
+_serp_client = SerpApiClient(SERP_KEY)
 
 
 def normalize_title(t):
@@ -165,16 +168,14 @@ def openalex_fetch_one(paper_row, oa_client, strict=False):
 def serp_scholar_search(title, retries=5):
     # organic_results for a Scholar title query, [] on failure. Retry/backoff
     # mirrors scrapers/scholar.py serp_page().
-    from serpapi import GoogleSearch
     for attempt in range(retries):
         try:
-            result = GoogleSearch({
+            result = _serp_client.execute({
                 "engine": "google_scholar",
                 "q": title,
                 "num": 5,
                 "hl": "en",
-                "api_key": SERP_KEY,
-            }).get_dict()
+            })
             if result.get("search_metadata", {}).get("status") == "Error":
                 return []
             if "error" in result:
