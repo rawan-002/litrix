@@ -15,11 +15,23 @@ except Exception:
     pass
 
 load_dotenv()
-OPENALEX_MAILTO = "ra20awn@gmail.com"
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "noreply@example.com")
+OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
+from openalex_client import OpenAlexClient
+
+# No search_budget: this module's batch paths (fetch_works_by_orcid,
+# openalex_works_by_author_id) only ever use free filter/single-entity
+# lookups. openalex_search_authors/openalex_resolve_institution_id are the
+# only paid works?search=-style calls here, and both are single-shot,
+# human-triggered (--search/--affiliation CLI), never looped -- so there is
+# no lockout risk to cap against, unlike scholar.py/refresh_hybrid.py.
+_oa_client = OpenAlexClient(contact_email=CONTACT_EMAIL, api_key=OPENALEX_API_KEY)
 
 
 def normalize_title(t):
@@ -43,36 +55,16 @@ def normalize_orcid(orcid):
 
 
 def openalex_get(path, params=None, retries=3):
-    """Same contract as before (returns the parsed JSON dict, or None on
-    failure) - callers that already handle a None return are unaffected.
-    The only change is that giving up is no longer SILENT: a failure here
-    used to be indistinguishable from "the query genuinely has zero
-    results" everywhere downstream (openalex_works_by_author_id turns a
-    None into an empty list identically either way) - print the real
-    reason so a human reading a script's stdout, or a run-report file, can
-    tell "API failed" apart from "really zero" instead of quietly
-    misreporting the latter."""
-    p = dict(params or {})
-    p["mailto"] = OPENALEX_MAILTO
-    last_reason = None
-    for attempt in range(retries):
-        try:
-            r = httpx.get(f"https://api.openalex.org/{path}", params=p, timeout=25)
-            r.raise_for_status()
-            return r.json()
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 429:
-                last_reason = 'rate_limited (429)'
-                time.sleep(2 + attempt * 2)
-                continue
-            last_reason = f'HTTP {e.response.status_code}'
-            print(f"  [openalex_get] giving up on {path!r}: {last_reason}")
-            return None
-        except Exception as e:
-            last_reason = f'{type(e).__name__}: {e}'
-            time.sleep(1)
-    print(f"  [openalex_get] giving up on {path!r} after {retries} attempts: {last_reason}")
-    return None
+    """Back-compat shim (Phase 2A OpenAlex consolidation) -- the real retry/
+    backoff logic now lives in citations/openalex_client.py's OpenAlexClient,
+    shared with scholar.py/refresh_hybrid.py/manual.py. `retries` is forwarded
+    to the shared client's request() unchanged (same semantics as before:
+    retries=3 means at most 3 attempts). Same contract as before (parsed
+    JSON dict, or None on failure/404) -- scrapers/openalex_new_papers.py,
+    scrapers/scopus.py, tools/backfill_abstracts.py, and
+    tools/classify_publication_type.py import this name directly and are
+    unaffected by the internal swap."""
+    return _oa_client.request(path, params, retries=retries)
 
 
 def openalex_resolve_institution_id(name):

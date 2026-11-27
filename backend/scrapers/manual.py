@@ -7,7 +7,6 @@ import argparse
 from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import Json
-import httpx
 
 try:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
@@ -15,6 +14,8 @@ except Exception:
     pass
 
 load_dotenv()
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "noreply@example.com")
+OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 
 
 RESEARCHERS = {
@@ -96,6 +97,14 @@ RESEARCHERS = {
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
+from openalex_client import OpenAlexClient
+
+# No search_budget: this is a tiny one-off manual backfill for ~6 named
+# researchers (RESEARCHERS dict above), a handful of papers each -- the
+# original had no cap either, and there is no batch-loop lockout risk here.
+_oa_client = OpenAlexClient(contact_email=CONTACT_EMAIL, api_key=OPENALEX_API_KEY)
+
 
 def normalize_title(t):
     return ''.join(c for c in (t or '').lower() if c.isalnum() or c.isspace()).strip()
@@ -124,39 +133,17 @@ def has_lastname_match(authorships, lastnames):
     return any(ln.lower() in text for ln in lastnames)
 
 
-def openalex_get(url, params=None, retries=3):
-    p = dict(params or {})
-    p["mailto"] = "ra20awn@gmail.com"
-    backoff = [10, 30, 60]
-    for attempt in range(retries):
-        try:
-            r = httpx.get(url, params=p, timeout=25)
-            r.raise_for_status()
-            return r.json()
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 429:
-                time.sleep(backoff[min(attempt, len(backoff)-1)])
-                continue
-            return None
-        except Exception:
-            time.sleep(2)
-    return None
-
-
 def openalex_by_doi(doi):
     if not doi:
         return None
-    return openalex_get(f"https://api.openalex.org/works/doi:{doi.lower()}")
+    return _oa_client.lookup_by_doi(doi)
 
 
 def openalex_search_paper(title, expected_year, lastnames):
     n_target = normalize_title(title)
     if len(n_target) < 15:
         return None
-    data = openalex_get(
-        "https://api.openalex.org/works",
-        {"search": title, "per-page": 10},
-    )
+    data = _oa_client.search_by_title(title, per_page=10)
     if not data:
         return None
     best = None
