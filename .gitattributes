@@ -1,0 +1,7 @@
+* text=auto eol=lf
+
+# Binary asset types confirmed present in this repo (frontend/public/) --
+# never line-ending-normalized.
+*.png binary
+*.ico binary
+*.svg binary
