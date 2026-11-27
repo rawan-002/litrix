@@ -64,8 +64,35 @@ class Command(BaseCommand):
         parser.add_argument('--use-proxy', action='store_true',
                             help='Rotate through FreeProxies to dodge Scholar rate '
                                  'limits. Slower but survives heavy use.')
+        parser.add_argument('--tenant-id', type=int, default=None,
+                            help='Only process researchers in this TenantID. '
+                                 'Mutually exclusive with --all-tenants; one of '
+                                 'the two is required.')
+        parser.add_argument('--all-tenants', action='store_true',
+                            help='Process researchers across every tenant. '
+                                 'Mutually exclusive with --tenant-id; one of '
+                                 'the two is required.')
 
     def handle(self, *args, **opts):
+        tenant_id = opts['tenant_id']
+        all_tenants = opts['all_tenants']
+
+        if tenant_id is None and not all_tenants:
+            self.stderr.write(self.style.ERROR(
+                "Either --tenant-id <id> or --all-tenants is required."
+            ))
+            return
+        if tenant_id is not None and all_tenants:
+            self.stderr.write(self.style.ERROR(
+                "--tenant-id and --all-tenants are mutually exclusive."
+            ))
+            return
+        if tenant_id is not None and tenant_id <= 0:
+            self.stderr.write(self.style.ERROR(
+                f"--tenant-id must be a positive integer, got {tenant_id}."
+            ))
+            return
+
         try:
             from scholarly import scholarly  # type: ignore
         except ImportError:
@@ -104,6 +131,9 @@ class Command(BaseCommand):
             WHERE u."Scholar_ID" IS NOT NULL
               AND TRIM(u."Scholar_ID") <> ''
         '''
+        if tenant_id is not None:
+            sql += ' AND u."TenantID" = %s'
+            params.append(tenant_id)
         if opts['scholar_id']:
             sql += ' AND u."Scholar_ID" = %s'
             params.append(opts['scholar_id'])
