@@ -1,0 +1,141 @@
+<div class="max-w-3xl mx-auto">
+  <div class="mb-8 flex items-center justify-between">
+    <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Approval Detail</h1>
+    <a routerLink="/admin/duplicate-papers/approvals"
+       class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition text-xs">
+      &larr; All approvals
+    </a>
+  </div>
+
+  @if (loading()) {
+    <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
+  } @else if (notFound()) {
+    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
+      <h3 class="text-base font-medium text-ink-700 mb-1">This approval doesn't exist or isn't yours</h3>
+    </div>
+  } @else if (loadFailed()) {
+    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
+      <h3 class="text-base font-medium text-ink-700 mb-1">Couldn't load this approval</h3>
+      <button (click)="retry()"
+              class="mt-4 px-4 py-2 rounded-lg bg-ink-900 text-white text-xs font-medium hover:bg-ink-700 transition">
+        Retry
+      </button>
+    </div>
+  } @else if (approval()) {
+    <div class="bg-white rounded-2xl shadow-card p-6 space-y-5">
+      <div class="flex items-center justify-between">
+        <div class="text-sm text-ink-900">
+          #{{ approval()!.approvalId }} &mdash; Paper {{ approval()!.survivorPaperId }} keeps,
+          Paper {{ approval()!.loserPaperId }} merged away
+        </div>
+        <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-ink-100 text-ink-700">
+          {{ approval()!.status }}
+        </span>
+      </div>
+
+      <dl class="grid grid-cols-2 gap-3 text-xs text-ink-500">
+        <div><dt class="text-ink-400">Plan ID</dt><dd class="font-mono text-ink-700">{{ approval()!.planId }}</dd></div>
+        <div><dt class="text-ink-400">Created</dt><dd>{{ approval()!.createdAt }}</dd></div>
+        @if (approval()!.reviewedAt) {
+          <div><dt class="text-ink-400">Reviewed</dt><dd>{{ approval()!.reviewedAt }}</dd></div>
+        }
+        @if (approval()!.reviewerNotes) {
+          <div><dt class="text-ink-400">Notes</dt><dd>{{ approval()!.reviewerNotes }}</dd></div>
+        }
+        @if (approval()!.executedAt) {
+          <div><dt class="text-ink-400">Executed</dt><dd>{{ approval()!.executedAt }}</dd></div>
+        }
+        @if (approval()!.executionAuditLogId) {
+          <div><dt class="text-ink-400">Audit Log ID</dt><dd class="font-mono">{{ approval()!.executionAuditLogId }}</dd></div>
+        }
+      </dl>
+
+      @if (executeBlockedReason) {
+        <div class="bg-amber-50 border border-amber-100 rounded-xl p-4 text-xs text-amber-700">
+          Execution blocked: <span class="font-mono">{{ executeBlockedReason }}</span>
+        </div>
+      }
+      @if (executeAuditLogId) {
+        <div class="bg-green-50 border border-green-100 rounded-xl p-4 text-xs text-green-700">
+          Merge completed. Audit Log ID {{ executeAuditLogId }}.
+        </div>
+      }
+      @if (actionError()) {
+        <div class="text-xs text-red-600">
+          {{ actionError()!.message }}
+          @if (actionError()!.code) {
+            <span class="text-red-300">({{ actionError()!.code }})</span>
+          }
+        </div>
+      }
+
+      <!-- Only actions the backend's own state machine actually permits are
+           ever shown. No "Revoke" button -- there is no backend endpoint
+           for it yet (see the implementation report). -->
+      @if (canApproveOrReject(approval()!) && pendingAction() === null) {
+        <div class="flex items-center gap-2 pt-2 border-t border-ink-100">
+          <button (click)="openConfirm('approve')"
+                  class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium hover:bg-ink-700 transition">
+            Approve
+          </button>
+          <button (click)="openConfirm('reject')"
+                  class="px-4 py-2 rounded-lg border border-ink-200 text-ink-500 text-sm hover:bg-ink-50 transition">
+            Reject
+          </button>
+        </div>
+      }
+      @if (canExecute(approval()!) && pendingAction() === null) {
+        <div class="flex items-center gap-2 pt-2 border-t border-ink-100">
+          <button (click)="openConfirm('execute')"
+                  class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium hover:bg-ink-700 transition">
+            Execute Merge
+          </button>
+        </div>
+      }
+
+      @if (pendingAction() === 'approve') {
+        <div class="pt-4 border-t border-ink-100">
+          <p class="text-sm text-ink-700 mb-3">Approve this merge? This cannot be undone through this screen.</p>
+          <div class="flex gap-2">
+            <button (click)="confirmApprove()" [disabled]="isSubmitting()"
+                    class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium hover:bg-ink-700 transition disabled:opacity-50">
+              {{ isSubmitting() ? 'Approving...' : 'Confirm Approve' }}
+            </button>
+            <button (click)="cancelConfirm()" class="px-4 py-1.5 rounded-lg text-ink-500 text-xs hover:bg-ink-50">Cancel</button>
+          </div>
+        </div>
+      }
+
+      @if (pendingAction() === 'reject') {
+        <div class="pt-4 border-t border-ink-100">
+          <label class="block text-xs text-ink-500 mb-1.5">Rejection reason (optional)</label>
+          <textarea rows="2" [value]="rejectNotes()" (input)="rejectNotes.set($any($event.target).value)"
+                    class="w-full px-3 py-2 rounded-lg border border-ink-200 text-sm focus:border-accent outline-none resize-none"></textarea>
+          <div class="flex gap-2 mt-2">
+            <button (click)="confirmReject()" [disabled]="isSubmitting()"
+                    class="px-4 py-1.5 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 transition disabled:opacity-50">
+              {{ isSubmitting() ? 'Rejecting...' : 'Confirm Reject' }}
+            </button>
+            <button (click)="cancelConfirm()" class="px-4 py-1.5 rounded-lg text-ink-500 text-xs hover:bg-ink-50">Cancel</button>
+          </div>
+        </div>
+      }
+
+      @if (pendingAction() === 'execute') {
+        <div class="pt-4 border-t border-ink-100">
+          <p class="text-sm text-ink-700 mb-3">
+            Execute this merge now? Paper {{ approval()!.loserPaperId }} will be merged into
+            Paper {{ approval()!.survivorPaperId }} and cannot be reversed through this screen.
+          </p>
+          <div class="flex gap-2">
+            <button (click)="confirmExecute()" [disabled]="isSubmitting()"
+                    class="px-4 py-1.5 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 transition disabled:opacity-50">
+              {{ isSubmitting() ? 'Executing...' : 'Confirm Execute' }}
+            </button>
+            <button (click)="cancelConfirm()" class="px-4 py-1.5 rounded-lg text-ink-500 text-xs hover:bg-ink-50">Cancel</button>
+          </div>
+        </div>
+      }
+    </div>
+  }
+</div>
