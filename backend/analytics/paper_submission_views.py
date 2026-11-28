@@ -21,9 +21,14 @@ paper entry (which creates a real, permanent ResearchPaper immediately and
 therefore reuses the broader trigger_sync permission), a submission here
 creates NOTHING by itself -- it only starts a review. The actual
 ResearchPaper write happens only in approve_submission(), gated by the
-server-resolved ReviewerUserID check, never by a permission code. Any
-authenticated researcher may submit; only the one person the server itself
-resolved as the reviewer may ever approve or reject.
+server-resolved ReviewerUserID check OR the approve_paper_submissions
+permission code (Phase 3.3) -- never by IsAuthenticated alone. Any
+authenticated researcher may submit; approve/reject is limited to the one
+person the server itself resolved as the reviewer, PLUS any holder of
+approve_paper_submissions in the same tenant (the only way to resolve a
+REVIEWER_UNASSIGNED submission). Self-approval AND self-rejection are both
+blocked unconditionally, even for a permission holder -- see
+approve_submission()'s and reject_submission()'s own checks.
 """
 import logging
 

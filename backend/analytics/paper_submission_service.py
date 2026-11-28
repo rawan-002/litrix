@@ -54,15 +54,18 @@ STATUS_REJECTED = "REJECTED"
 STATUS_REVIEWER_UNASSIGNED = "REVIEWER_UNASSIGNED"
 ALL_STATUSES = {STATUS_PENDING_REVIEW, STATUS_APPROVED, STATUS_REJECTED, STATUS_REVIEWER_UNASSIGNED}
 
-# PENDING_REVIEW -> APPROVED/REJECTED is the only automated path. REVIEWER_
-# UNASSIGNED has no automated exit in this phase (brief: "document the
-# operational procedure needed to assign or resolve a reviewer" -- not
-# "implement a reassignment endpoint", and not "invent a global admin
-# permission" to do so) -- resolving it today is a manual DB fix to the
-# researcher's Works_In data followed by a fresh submission, documented in
-# this module's own REVIEWER_UNASSIGNED_OPERATIONAL_PROCEDURE string below.
-# APPROVED/REJECTED are terminal, same as merge_approval.py's own REJECTED/
-# REVOKED/EXECUTED.
+# PENDING_REVIEW -> APPROVED/REJECTED is the only automated path for a
+# plain resolved reviewer. REVIEWER_UNASSIGNED has NO automated exit for
+# one (is_legal_transition() correctly maps it to no legal transitions
+# below) -- but as of Phase 3.3, a holder of the approve_paper_submissions
+# permission CAN approve/reject a REVIEWER_UNASSIGNED submission; that
+# bypass is implemented directly in approve_submission()/reject_submission()
+# (checked ahead of is_legal_transition(), not as an entry in this table,
+# since it depends on `user`, which this table has no way to express).
+# Without that permission, resolving REVIEWER_UNASSIGNED is still the
+# manual-fix-then-resubmit procedure documented in
+# REVIEWER_UNASSIGNED_OPERATIONAL_PROCEDURE below. APPROVED/REJECTED are
+# terminal, same as merge_approval.py's own REJECTED/REVOKED/EXECUTED.
 LEGAL_TRANSITIONS = {
     STATUS_PENDING_REVIEW: {STATUS_APPROVED, STATUS_REJECTED},
     STATUS_REVIEWER_UNASSIGNED: set(),
@@ -71,7 +74,8 @@ LEGAL_TRANSITIONS = {
 }
 
 REVIEWER_UNASSIGNED_OPERATIONAL_PROCEDURE = (
-    "No automated path exists out of REVIEWER_UNASSIGNED in this phase. "
+    "For a user WITHOUT the approve_paper_submissions permission, no path "
+    "exists out of REVIEWER_UNASSIGNED other than this manual procedure. "
     "An operator must first correct the researcher's Works_In row(s) (make "
     "exactly one current-position row point at a Department whose HeadID, "
     "or whose College.DeanID, resolves to a real Users row in the same "
@@ -84,7 +88,10 @@ REVIEWER_UNASSIGNED_OPERATIONAL_PROCEDURE = (
     "same DOI can be created; this phase does not implement that transition "
     "either, so today a second REVIEWER_UNASSIGNED row for the same DOI "
     "is -- correctly -- blocked by the same unique index until an operator "
-    "intervenes at the database level.)"
+    "intervenes at the database level.) As of Phase 3.3, a holder of "
+    "approve_paper_submissions can instead resolve it directly via the "
+    "normal approve/reject endpoints -- see approve_submission()/"
+    "reject_submission()."
 )
 
 
@@ -485,17 +492,34 @@ def approve_submission(cur, user, submission_id):
     (sid, tenant_id, researcher_id, doi, snapshot_json, status,
      reviewer_id, reviewer_scope) = row
 
-    if reviewer_id != user.user_id:
-        raise SubmissionError("permission_denied")
+    # Self-approval is checked FIRST and unconditionally -- the
+    # approve_paper_submissions permission never overrides this, matching
+    # resolve_reviewer()'s own self-exclusion (defense-in-depth, same
+    # pattern as before this Slice: two independent checks agreeing on
+    # purpose, e.g. validate_against_plan()'s own reversed check).
     if researcher_id == user.user_id:
-        # Should be unreachable given resolve_reviewer()'s own self-exclusion,
-        # but checked again here as defense-in-depth, matching this
-        # project's repeated "two independent checks agreeing on purpose"
-        # pattern (e.g. validate_against_plan()'s own reversed check).
         raise SubmissionError("self_approval_rejected")
-    if not is_legal_transition(status, STATUS_APPROVED):
-        # Covers both "already APPROVED/REJECTED" (duplicate-approval
-        # protection) and "REVIEWER_UNASSIGNED" (never auto-approvable).
+
+    # Phase 3.3: a holder of approve_paper_submissions may act on ANY
+    # submission in their own tenant, not only the one they were resolved
+    # as the reviewer for -- this is the only permission-code check in this
+    # module, and it is deliberately evaluated AFTER tenant scoping
+    # (_lock_submission_for_tenant already filtered on user.tenant_id) so it
+    # can never be used to reach across tenants.
+    is_permission_holder = user.has_litrix_perm('approve_paper_submissions')
+    if reviewer_id != user.user_id and not is_permission_holder:
+        raise SubmissionError("permission_denied")
+
+    if status == STATUS_REVIEWER_UNASSIGNED:
+        # The ONLY way out of REVIEWER_UNASSIGNED: there is no resolved
+        # reviewer to match by definition, so this is gated strictly on the
+        # permission rather than on is_legal_transition() (which still
+        # correctly maps this status to no legal transitions for a plain
+        # reviewer-shaped actor).
+        if not is_permission_holder:
+            raise SubmissionError("illegal_transition", f"cannot approve from status {status}")
+    elif not is_legal_transition(status, STATUS_APPROVED):
+        # Covers "already APPROVED/REJECTED" (duplicate-approval protection).
         raise SubmissionError("illegal_transition", f"cannot approve from status {status}")
 
     snapshot = snapshot_json if isinstance(snapshot_json, dict) else json.loads(snapshot_json)
@@ -515,11 +539,12 @@ def approve_submission(cur, user, submission_id):
         # final UPDATE.
         raise SubmissionError("illegal_transition", "submission status changed concurrently")
 
+    decision_capacity = "REVIEWER" if reviewer_id == user.user_id else "PERMISSION"
     cur.execute(
         'INSERT INTO "PaperSubmissionReview" '
-        '("SubmissionID", "ReviewerUserID", "Decision", "ReviewerScope") '
-        'VALUES (%s, %s, %s, %s)',
-        (submission_id, user.user_id, "APPROVED", reviewer_scope),
+        '("SubmissionID", "ReviewerUserID", "Decision", "ReviewerScope", "DecisionCapacity") '
+        'VALUES (%s, %s, %s, %s, %s)',
+        (submission_id, user.user_id, "APPROVED", reviewer_scope, decision_capacity),
     )
 
     # Phase 3.2, Slice 4: resolve the ImportRun/PaperImportRecord created
@@ -584,9 +609,24 @@ def reject_submission(cur, user, submission_id, reason):
     (sid, tenant_id, researcher_id, doi, snapshot_json, status,
      reviewer_id, reviewer_scope) = row
 
-    if reviewer_id != user.user_id:
+    # Self-rejection is blocked unconditionally too, same placement and
+    # reasoning as approve_submission()'s own check: a self-rejection would
+    # still be recorded as DecisionCapacity='PERMISSION', which misrepresents
+    # a withdrawal as a review decision. A proper "withdraw my own
+    # submission" action belongs as its own status in a later phase, not as
+    # a self-reject through this reviewer-facing endpoint.
+    if researcher_id == user.user_id:
+        raise SubmissionError("self_approval_rejected")
+
+    # Phase 3.3: same approve_paper_submissions check as approve_submission().
+    is_permission_holder = user.has_litrix_perm('approve_paper_submissions')
+    if reviewer_id != user.user_id and not is_permission_holder:
         raise SubmissionError("permission_denied")
-    if not is_legal_transition(status, STATUS_REJECTED):
+
+    if status == STATUS_REVIEWER_UNASSIGNED:
+        if not is_permission_holder:
+            raise SubmissionError("illegal_transition", f"cannot reject from status {status}")
+    elif not is_legal_transition(status, STATUS_REJECTED):
         raise SubmissionError("illegal_transition", f"cannot reject from status {status}")
 
     cur.execute(
@@ -597,11 +637,12 @@ def reject_submission(cur, user, submission_id, reason):
     if cur.rowcount != 1:
         raise SubmissionError("illegal_transition", "submission status changed concurrently")
 
+    decision_capacity = "REVIEWER" if reviewer_id == user.user_id else "PERMISSION"
     cur.execute(
         'INSERT INTO "PaperSubmissionReview" '
-        '("SubmissionID", "ReviewerUserID", "Decision", "Reason", "ReviewerScope") '
-        'VALUES (%s, %s, %s, %s, %s)',
-        (submission_id, user.user_id, "REJECTED", str(reason).strip(), reviewer_scope),
+        '("SubmissionID", "ReviewerUserID", "Decision", "Reason", "ReviewerScope", "DecisionCapacity") '
+        'VALUES (%s, %s, %s, %s, %s, %s)',
+        (submission_id, user.user_id, "REJECTED", str(reason).strip(), reviewer_scope, decision_capacity),
     )
 
     # Phase 3.2, Slice 4: transition the PENDING_APPROVAL/PENDING
