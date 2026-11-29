@@ -1224,6 +1224,8 @@ def fetch_pending_papers(
     attributed_only: bool = False,
     all_years: bool = False,
     only_status: Optional[str] = None,
+    include_manual_review: bool = False,
+    skip_current_revision: bool = False,
 ) -> list[dict]:
     """
     Selects papers needing verification.
@@ -1246,9 +1248,34 @@ def fetch_pending_papers(
         mechanism or VERIFIER_VERSION. None (the default — never passed by
         the sync chain, accounts/sync_views.py) leaves the WHERE clause
         completely unchanged from before this slice.
+      - include_manual_review: Phase 3.4 Slice 1b — default False ALWAYS
+        excludes rows whose VerificationSource = 'manual-review' (a human
+        reviewer's decision), ANDed with every other clause. This is the
+        only new clause added to the default selection used by the sync
+        chain (accounts/sync_views.py never sets VerificationSource to
+        'manual-review', so this exclusion never changes its effective
+        behavior). Pass True only for a deliberate, explicit re-run over
+        human-reviewed rows.
+      - skip_current_revision: Phase 3.4 Slice 1b — when True, also
+        excludes rows already stamped with the CURRENT LOGIC_REVISION
+        (VerificationDetails->>'logic_revision' = LOGIC_REVISION), so an
+        interrupted targeted run (e.g. `--re-verify --only-status false`)
+        can be restarted without reprocessing rows the new logic already
+        handled. Independent of resume/VERIFIER_VERSION. Default False
+        leaves the WHERE clause unchanged.
     """
     where = ['1=1']
     params: list[Any] = []
+
+    # Phase 3.4 Slice 1b: protect human decisions. A row a human reviewer
+    # already classified (VerificationSource = 'manual-review') must never
+    # be silently reprocessed/overwritten by an automated run. This is
+    # ANDed in unconditionally (unless explicitly opted out), so it is the
+    # ONLY change to the sync chain's default selection — see
+    # include_manual_review above for why that's a no-op for the chain.
+    if not include_manual_review:
+        where.append('''COALESCE(rp."VerificationSource", '') <> %s''')
+        params.append('manual-review')
 
     if source_filter:
         where.append('rp."Source" = %s')
@@ -1301,6 +1328,13 @@ def fetch_pending_papers(
         )
         params.extend(['verifier_version', '', VERIFIER_VERSION])
 
+    if skip_current_revision:
+        # Phase 3.4 Slice 1b: makes a targeted run resumable without
+        # touching VERIFIER_VERSION/resume above — independent of
+        # --re-verify (which deliberately ignores resume/version).
+        where.append('''COALESCE(rp."VerificationDetails"->>%s, %s) <> %s''')
+        params.extend(['logic_revision', '', LOGIC_REVISION])
+
     # Year scope. This is a MAINTENANCE tool, so the default is EVERY paper
     # (all years + NULL-PubYear) — the whole DB is kept on one verifier version.
     # Narrowing happens ONLY when the user explicitly passes --years (which is
@@ -1341,13 +1375,37 @@ def update_paper_verification(
     paper_id: int,
     result: dict[str, Any],
     existing_verified: Optional[bool] = None,
+    include_manual_review: bool = False,
 ):
     """Writes the verification decision. MANDATORY guard: an inconclusive re-run
     (verified is None) must NEVER overwrite an existing True/False verdict — that
     would silently destroy good data (and undo manual fixes) whenever the
     official source is temporarily blocked. In that case we keep the verdict and
     only stamp `verifier_version` (so version-aware resume won't re-process it
-    forever). Run inside a transaction."""
+    forever). Run inside a transaction.
+
+    Phase 3.4 Slice 1b — defense in depth: fetch_pending_papers() already
+    excludes VerificationSource = 'manual-review' rows by default, but a
+    caller might still reach this function with a stale in-memory row (e.g.
+    a human relabeled it as manual-review after it was fetched, while this
+    run was still in flight). Re-read the CURRENT VerificationSource under
+    FOR UPDATE, in THIS SAME transaction/connection (the caller commits right
+    after this call returns), so a concurrent relabel can never race past
+    this guard. Skipped entirely when include_manual_review=True."""
+    if not include_manual_review:
+        with conn.cursor() as cur:
+            cur.execute(
+                'SELECT "VerificationSource" FROM "ResearchPaper" '
+                'WHERE "PaperID" = %s FOR UPDATE',
+                [paper_id],
+            )
+            row = cur.fetchone()
+        current_source = row[0] if row else None
+        if current_source == 'manual-review':
+            log.warning(f'Paper #{paper_id}: VerificationSource=manual-review — '
+                        f'skipping write (pass --include-manual-review to override)')
+            return
+
     if result['verified'] is None and existing_verified is not None:
         with conn.cursor() as cur:
             cur.execute(
@@ -1471,6 +1529,8 @@ def cmd_verify(conn, args):
         attributed_only=getattr(args, 'attributed', False),
         all_years=getattr(args, 'all_years', False),
         only_status=getattr(args, 'only_status', None),
+        include_manual_review=getattr(args, 'include_manual_review', False),
+        skip_current_revision=getattr(args, 'skip_current_revision', False),
     )
     log.info(f'Fetched {len(papers)} pending papers')
     if not papers:
@@ -1546,7 +1606,8 @@ def cmd_verify(conn, args):
         if args.apply:
             try:
                 update_paper_verification(conn, paper['PaperID'], result,
-                                          existing_verified=paper.get('AffiliationVerified'))
+                                          existing_verified=paper.get('AffiliationVerified'),
+                                          include_manual_review=getattr(args, 'include_manual_review', False))
                 conn.commit()
             except Exception as e:
                 conn.rollback()
@@ -1620,6 +1681,21 @@ def main():
                              'exactly today\'s known-bad backlog without touching resume. '
                              'Default (omitted) leaves selection unchanged — the sync chain '
                              '(accounts/sync_views.py) never passes this flag.')
+    parser.add_argument('--include-manual-review', action='store_true', default=False,
+                        help='Phase 3.4 Slice 1b: allow this run to select/overwrite '
+                             'papers whose VerificationSource is "manual-review" (a '
+                             'human reviewer\'s decision). Default OFF — those rows are '
+                             'always excluded (fetch) and their writes always skipped '
+                             '(defense in depth), unless this flag is passed.')
+    parser.add_argument('--skip-current-revision', action='store_true', default=False,
+                        help='Phase 3.4 Slice 1b: exclude papers already stamped with '
+                             'the CURRENT logic_revision '
+                             '(VerificationDetails->>\'logic_revision\' = LOGIC_REVISION). '
+                             'Lets an interrupted targeted run (e.g. --re-verify '
+                             '--only-status false) resume without reprocessing rows the '
+                             'new logic already handled. Independent of --resume (keyed '
+                             'only on verifier_version). Default OFF leaves the WHERE '
+                             'clause unchanged.')
     # Year scope: --years and --all-years are mutually exclusive so a
     # contradictory `--all-years --years 2025` FAILS LOUDLY instead of one
     # silently winning. Omitting BOTH = the maintenance default (every paper).

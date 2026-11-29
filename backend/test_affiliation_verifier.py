@@ -378,5 +378,101 @@ class OnlyStatusFilterTests(unittest.TestCase):
         self.assertIn('Scholar', params)
 
 
+class ManualReviewProtectionTests(unittest.TestCase):
+    """Phase 3.4 Slice 1b, change 1 -- manual-review rows are protected from
+    automated selection (fetch_pending_papers) and automated overwrite
+    (update_paper_verification), both by default."""
+
+    def _captured_sql(self, **kwargs):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchall.return_value = []
+        av.fetch_pending_papers(mock_conn, source_filter='Scholar', limit=None, **kwargs)
+        sql, params = mock_cur.execute.call_args[0]
+        return sql, params
+
+    def test_excluded_by_default(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False)
+        self.assertIn('VerificationSource', sql)
+        self.assertIn('<> %s', sql)
+        self.assertIn('manual-review', params)
+
+    def test_included_with_flag(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False,
+                                         include_manual_review=True)
+        self.assertNotIn('manual-review', params)
+
+    def test_default_sql_unchanged_except_manual_review_exclusion(self):
+        # Everything else about the default (resume=True, re_verify=False,
+        # only_status omitted) selection is untouched by this slice.
+        sql, params = self._captured_sql(resume=True, re_verify=False)
+        self.assertIn('rp."AffiliationVerified" IS NULL', sql)  # resume clause present
+        self.assertIn('verifier_version', params)
+        self.assertNotIn('"AffiliationVerified" = FALSE', sql)  # no only_status clause
+        self.assertNotIn('logic_revision', params)  # skip_current_revision off by default
+
+    def test_update_guard_skips_manual_review_row(self):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchone.return_value = ('manual-review',)
+        result = {'verified': False, 'verification_source': 'publisher_html',
+                   'details': {'reason': 'structured_affiliation_no_albaha'}}
+        av.update_paper_verification(mock_conn, paper_id=99, result=result,
+                                     existing_verified=None)
+        # Only the guard's own SELECT ... FOR UPDATE ran; the write never did.
+        self.assertEqual(mock_cur.execute.call_count, 1)
+        select_sql = mock_cur.execute.call_args[0][0]
+        self.assertIn('FOR UPDATE', select_sql)
+
+    def test_update_guard_bypassed_with_include_manual_review(self):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchone.return_value = ('manual-review',)
+        result = {'verified': False, 'verification_source': 'publisher_html',
+                   'details': {'reason': 'structured_affiliation_no_albaha'}}
+        av.update_paper_verification(mock_conn, paper_id=99, result=result,
+                                     existing_verified=None, include_manual_review=True)
+        # No guard SELECT at all -- straight to the write.
+        self.assertEqual(mock_cur.execute.call_count, 1)
+        write_sql = mock_cur.execute.call_args[0][0]
+        self.assertIn('UPDATE "ResearchPaper"', write_sql)
+
+
+class SkipCurrentRevisionTests(unittest.TestCase):
+    """Phase 3.4 Slice 1b, change 2 -- --skip-current-revision filter."""
+
+    def _captured_sql(self, **kwargs):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchall.return_value = []
+        av.fetch_pending_papers(mock_conn, source_filter='Scholar', limit=None, **kwargs)
+        sql, params = mock_cur.execute.call_args[0]
+        return sql, params
+
+    def test_flag_absent_no_clause(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False)
+        self.assertNotIn('logic_revision', sql)
+        self.assertNotIn('logic_revision', params)
+
+    def test_flag_present_adds_clause(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False,
+                                         skip_current_revision=True)
+        self.assertIn('logic_revision', params)
+        self.assertIn(av.LOGIC_REVISION, params)
+
+    def test_combined_with_re_verify_and_only_status_false(self):
+        sql, params = self._captured_sql(
+            resume=True, re_verify=True, only_status='false',
+            skip_current_revision=True,
+        )
+        self.assertIn('"AffiliationVerified" = FALSE', sql)
+        self.assertIn('logic_revision', params)
+        self.assertIn(av.LOGIC_REVISION, params)
+        # re_verify=True still skips the resume/verifier_version clause.
+        self.assertNotIn('verifier_version', params)
+        # manual-review exclusion still applies (default on).
+        self.assertIn('manual-review', params)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
