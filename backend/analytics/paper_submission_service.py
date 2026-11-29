@@ -54,6 +54,16 @@ STATUS_REJECTED = "REJECTED"
 STATUS_REVIEWER_UNASSIGNED = "REVIEWER_UNASSIGNED"
 ALL_STATUSES = {STATUS_PENDING_REVIEW, STATUS_APPROVED, STATUS_REJECTED, STATUS_REVIEWER_UNASSIGNED}
 
+# Phase 3.3: a submission is either NEW (the DOI resolves to no existing
+# ResearchPaper -- approval creates one) or CLAIM (the DOI already belongs
+# to a ResearchPaper somewhere -- global, not tenant-scoped, matching
+# uq_paper_doi_normalized's own global uniqueness -- approval only links
+# the researcher into that paper's Authors, creating nothing). Mirrors the
+# DB CHECK constraint added in 20261202_paper_submission_claim_and_author_order.sql.
+SUBMISSION_TYPE_NEW = "NEW"
+SUBMISSION_TYPE_CLAIM = "CLAIM"
+ALL_SUBMISSION_TYPES = {SUBMISSION_TYPE_NEW, SUBMISSION_TYPE_CLAIM}
+
 # PENDING_REVIEW -> APPROVED/REJECTED is the only automated path for a
 # plain resolved reviewer. REVIEWER_UNASSIGNED has NO automated exit for
 # one (is_legal_transition() correctly maps it to no legal transitions
@@ -193,33 +203,237 @@ def resolve_reviewer(cur, tenant_id, researcher_user_id) -> ReviewerResolution:
 
 def find_active_submission_for_doi(cur, tenant_id, normalized_doi):
     """Read-only. Returns the SubmissionID of an existing active
-    (PENDING_REVIEW/REVIEWER_UNASSIGNED) submission for this tenant+DOI, or
-    None. Backed by uq_paper_submission_active_doi as the authoritative,
-    race-safe guard (see create_submission_from_job())."""
+    (PENDING_REVIEW/REVIEWER_UNASSIGNED) NEW submission for this tenant+DOI,
+    or None. Backed by uq_paper_submission_active_doi as the authoritative,
+    race-safe guard (see create_submission_from_job()).
+
+    Phase 3.3: scoped to SubmissionType='NEW' ONLY, matching that index's
+    own predicate after this phase's migration re-scoped it the same way --
+    a CLAIM submission for the same DOI/paper is governed by a SEPARATE
+    index (uq_paper_submission_active_claim, see find_active_claim_for_paper()
+    below), specifically so two different co-authors in the same tenant can
+    each have an active CLAIM on the same paper at the same time, and so a
+    CLAIM never collides with (or blocks) a genuinely new submission for a
+    DOI that coincidentally matches."""
     cur.execute(
         'SELECT "SubmissionID" FROM "PaperSubmission" '
-        'WHERE "TenantID" = %s AND "Doi" = %s '
+        'WHERE "TenantID" = %s AND "Doi" = %s AND "SubmissionType" = %s '
         f'AND "Status" IN (\'{STATUS_PENDING_REVIEW}\', \'{STATUS_REVIEWER_UNASSIGNED}\') LIMIT 1',
-        (tenant_id, normalized_doi),
+        (tenant_id, normalized_doi, SUBMISSION_TYPE_NEW),
     )
     row = cur.fetchone()
     return row[0] if row else None
 
 
-def create_submission_from_job(cur, user, job_id):
+def find_active_claim_for_paper(cur, tenant_id, existing_paper_id, researcher_user_id):
+    """Read-only. Returns the SubmissionID of an existing active CLAIM
+    submission by THIS researcher on THIS paper, or None. Backed by
+    uq_paper_submission_active_claim as the authoritative, race-safe guard
+    -- deliberately scoped by ResearcherUserID (not just paper+tenant) so
+    two different co-authors claiming the same paper never collide with
+    each other, only with themselves re-claiming the same paper twice."""
+    cur.execute(
+        'SELECT "SubmissionID" FROM "PaperSubmission" '
+        'WHERE "TenantID" = %s AND "ExistingPaperID" = %s AND "ResearcherUserID" = %s '
+        'AND "SubmissionType" = %s '
+        f'AND "Status" IN (\'{STATUS_PENDING_REVIEW}\', \'{STATUS_REVIEWER_UNASSIGNED}\') LIMIT 1',
+        (tenant_id, existing_paper_id, researcher_user_id, SUBMISSION_TYPE_CLAIM),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def find_existing_paper_by_doi_global(cur, normalized_doi):
+    """Read-only, deliberately GLOBAL -- NO TenantID filter. The
+    shared-paper policy (uq_paper_doi_normalized) is itself a global
+    constraint, not a per-tenant one, so "does this DOI already exist"
+    must be answered the same way; scoping this to a tenant would let a
+    researcher create a duplicate ResearchPaper for a DOI another tenant
+    already owns. Used both to decide NEW vs CLAIM at submission-creation
+    time and to RE-VERIFY at approval time (Phase 3.3 correction: never
+    trust a client-supplied existingPaperId or a snapshot taken earlier)."""
+    cur.execute('SELECT "PaperID" FROM "ResearchPaper" WHERE LOWER("DOI") = LOWER(%s)', (normalized_doi,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def list_claimable_authors(cur, paper_id):
+    """Every Authors row for a paper, in AuthorOrder, as plain dicts --
+    `hasUser` is True for a row that already has a UserID. Phase 3.3
+    correction: "only rows with hasUser=false are selectable" for a CLAIM
+    -- enforced by the caller (the UPDATE in approve_submission()'s CLAIM
+    branch re-checks "UserID" IS NULL atomically; this function itself is
+    read-only and returns the FULL list, unfiltered, so a preview UI can
+    still show already-claimed names for context)."""
+    cur.execute(
+        'SELECT "AuthorLinkID", "AuthorOrder", "AuthorNameRaw", "UserID" '
+        'FROM "Authors" WHERE "PaperID" = %s ORDER BY "AuthorOrder" ASC',
+        (paper_id,),
+    )
+    return [
+        {"authorId": r[0], "authorOrder": r[1], "name": r[2], "hasUser": r[3] is not None}
+        for r in cur.fetchall()
+    ]
+
+
+def find_existing_paper_for_claim_preview(cur, raw_doi):
+    """Read-only. Normalizes `raw_doi` and returns (normalized_doi,
+    existing_paper_or_None), where existing_paper is
+    {paperId, title, authors: [...]} from list_claimable_authors() above,
+    or None if no ResearchPaper exists for this DOI anywhere (NEW case).
+    normalized_doi is None if `raw_doi` doesn't normalize to anything --
+    the caller (check_doi() view) treats that as invalid_doi."""
+    normalized_doi = normalize_doi(raw_doi)
+    if not normalized_doi:
+        return None, None
+    paper_id = find_existing_paper_by_doi_global(cur, normalized_doi)
+    if paper_id is None:
+        return normalized_doi, None
+    cur.execute('SELECT "Title" FROM "ResearchPaper" WHERE "PaperID" = %s', (paper_id,))
+    title_row = cur.fetchone()
+    existing_paper = {
+        "paperId": paper_id,
+        "title": title_row[0] if title_row else None,
+        "authors": list_claimable_authors(cur, paper_id),
+    }
+    return normalized_doi, existing_paper
+
+
+def _author_is_claimable(cur, paper_id, author_id):
+    """Read-only helper used only to validate a client-supplied
+    claimedAuthorId at SUBMISSION-creation time (a soft, early check --
+    the AUTHORITATIVE re-check happens again at approval time, atomically,
+    via the UPDATE ... WHERE "UserID" IS NULL in approve_submission()'s
+    CLAIM branch, since time passes between submission and approval and
+    another researcher could claim the same row in the meantime)."""
+    cur.execute(
+        'SELECT 1 FROM "Authors" WHERE "AuthorLinkID" = %s AND "PaperID" = %s AND "UserID" IS NULL',
+        (author_id, paper_id),
+    )
+    return cur.fetchone() is not None
+
+
+def _researcher_already_linked_to_paper(cur, paper_id, researcher_id) -> bool:
+    """Read-only. True if `researcher_id` already has an Authors row on
+    `paper_id` -- via ANY AuthorLinkID, not just the one a CLAIM names.
+    uq_authors_user_paper UNIQUE ("UserID","PaperID") guarantees at most
+    one such row, so this is a plain existence check (Phase 3.3
+    correction, real bug fix): without it, approving a CLAIM whose
+    researcher is already linked to the SAME paper via a different
+    Authors row would hit that unique index as an IntegrityError --
+    surfaced as a bare 500, with the submission left stuck PENDING_REVIEW
+    forever (approve_submission()'s transaction.atomic() rolls back the
+    whole attempt, so nothing is corrupted, but the client gets no
+    actionable error and the submission can never be retried into a
+    different outcome). Checked at BOTH submission-creation time (an
+    early, soft rejection) and again at approval time (the authoritative
+    re-check -- the researcher could become linked, via some other path,
+    in the time between submission and approval)."""
+    cur.execute(
+        'SELECT 1 FROM "Authors" WHERE "PaperID" = %s AND "UserID" = %s',
+        (paper_id, researcher_id),
+    )
+    return cur.fetchone() is not None
+
+
+def _normalize_orcid(value):
+    """Strips a leading orcid.org URL (any of the 3 schemes/forms
+    lookups/core.py's own _strip_orcid_url() strips -- kept as an
+    independent, byte-for-byte-equivalent copy here rather than importing
+    that module, same "protected file, read for pattern only" posture as
+    dedup_papers.py's own reuse elsewhere in this file) and upper-cases
+    the result so a trailing checksum 'x'/'X' compares equal regardless
+    of how either side stored it. Returns None for a blank/None input."""
+    if not value:
+        return None
+    v = str(value).strip()
+    for prefix in ("https://orcid.org/", "http://orcid.org/", "orcid.org/"):
+        if v.lower().startswith(prefix):
+            v = v[len(prefix):]
+            break
+    v = v.strip().upper()
+    return v or None
+
+
+def compute_suggested_author_order(result_payload, user_orcid):
+    """Phase 3.3 correction 2, NEW-path advisory only: if the metadata
+    snapshot's own author list contains an author whose ORCID matches
+    `user_orcid` (both normalized via _normalize_orcid() above), returns
+    that author's 1-based AuthorOrder position for the metadata-job GET
+    response to suggest as researcherAuthorOrder. Returns None if
+    `user_orcid` is blank, `result_payload` has no authors, or none of
+    them match -- a suggestion only, NEVER enforced or written anywhere;
+    the researcher still freely picks (or overrides) the actual
+    researcherAuthorOrder at submission time. Accepts result_payload as
+    either a dict or a JSON string (the same str-from-a-raw-cursor
+    possibility documented in create_submission_from_job() above)."""
+    normalized_user_orcid = _normalize_orcid(user_orcid)
+    if not normalized_user_orcid:
+        return None
+    payload = result_payload
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    for order, author in enumerate((payload or {}).get("authors") or [], start=1):
+        if not isinstance(author, dict):
+            continue
+        if _normalize_orcid(author.get("orcid")) == normalized_user_orcid:
+            return order
+    return None
+
+
+def _researcher_display_name(cur, user_id):
+    """Plain FirstName/LastName concatenation for a freshly-appended
+    Authors.AuthorNameRaw (the "I'm not in the list" case for both NEW and
+    CLAIM) -- NOT accounts.User.get_display_name()'s own richer fallback
+    chain (ScholarDisplayName, Arabic-short-form guard, etc.), since that
+    method lives on the ORM model and this module deliberately stays
+    plain-cursor/no-ORM throughout (see module docstring). A blank result
+    is possible (both names empty) and is accepted as-is -- AuthorNameRaw
+    is NOT NULL but allows an empty string elsewhere in this project's
+    Authors rows (e.g. manual_paper_service._link_author())."""
+    cur.execute('SELECT "FirstName", "LastName" FROM "Users" WHERE "UserID" = %s', (user_id,))
+    row = cur.fetchone()
+    if row is None:
+        return ""
+    first, last = row
+    return f"{first or ''} {last or ''}".strip()
+
+
+def create_submission_from_job(cur, user, job_id, *, submission_type=SUBMISSION_TYPE_NEW,
+                                researcher_author_order=None, claimed_author_id=None,
+                                existing_paper_id=None):
     """Caller MUST already be inside transaction.atomic(). Returns
     (submission_id, status, reviewer_resolution) on success; raises
     SubmissionError(code) on any validation failure -- never creates a
     partial row.
 
-    Race-safety: find_active_submission_for_doi() is re-checked here,
-    immediately before the INSERT, inside the same transaction -- and
-    backed by uq_paper_submission_active_doi as the final, authoritative
-    guard against two concurrent requests for the same DOI (caught as
-    django.db.IntegrityError, the same fix already applied to
-    manual_paper_service.create_manual_paper() for the identical
-    psycopg2-vs-Django exception-wrapping mismatch -- never
-    psycopg2.errors.UniqueViolation here either)."""
+    `submission_type` is the client's STATED intent (set from whatever a
+    prior check_doi() call told them), never trusted blindly: this
+    function always RE-DERIVES existence from find_existing_paper_by_doi_global()
+    itself (Phase 3.3 correction: "recompute the global DOI lookup, don't
+    trust the job payload") and raises if the client's intent no longer
+    matches reality -- "paper_now_exists" if they said NEW but a paper now
+    exists, "paper_not_found_for_claim" if they said CLAIM but none does,
+    "existing_paper_mismatch" if they said CLAIM but named the wrong
+    PaperID (stale preview -- someone else's paper may now occupy that
+    DOI, or it may have been deleted/merged since).
+
+    For CLAIM, `existing_paper_id` is NEVER itself the source of truth --
+    it is only compared against the freshly-derived PaperID as a
+    staleness check, same "accept client intent, never client identity"
+    posture as resolve_reviewer()'s own docstring.
+
+    Race-safety: find_active_submission_for_doi()/find_active_claim_for_paper()
+    are re-checked here, immediately before the INSERT, inside the same
+    transaction -- and backed by uq_paper_submission_active_doi/
+    uq_paper_submission_active_claim as the final, authoritative guard
+    against two concurrent requests (caught as django.db.IntegrityError,
+    the same fix already applied to manual_paper_service.create_manual_paper()
+    for the identical psycopg2-vs-Django exception-wrapping mismatch --
+    never psycopg2.errors.UniqueViolation here either)."""
+    if submission_type not in ALL_SUBMISSION_TYPES:
+        raise SubmissionError("invalid_submission_type", f"unknown submissionType {submission_type!r}")
+
     job = job_queue.get_job_for_tenant(cur, user.tenant_id, job_id)
     if job is None:
         raise SubmissionError("job_not_found")
@@ -252,11 +466,49 @@ def create_submission_from_job(cur, user, job_id):
     if not normalized_doi:
         raise SubmissionError("invalid_doi")
 
-    if find_active_submission_for_doi(cur, user.tenant_id, normalized_doi):
-        raise SubmissionError("duplicate_active_submission")
+    # Phase 3.3: re-derive existence NOW, server-side, regardless of what
+    # the client believes -- never the job's own stored payload (which has
+    # no opinion on this at all) and never the client's claimed existing
+    # PaperID taken on faith.
+    actual_existing_paper_id = find_existing_paper_by_doi_global(cur, normalized_doi)
+
+    if submission_type == SUBMISSION_TYPE_NEW:
+        if actual_existing_paper_id is not None:
+            raise SubmissionError("paper_now_exists",
+                                   f"DOI {normalized_doi} now belongs to PaperID {actual_existing_paper_id}")
+        if researcher_author_order is not None:
+            authors = result_payload.get("authors") or []
+            if not (1 <= researcher_author_order <= len(authors)):
+                raise SubmissionError("invalid_author_order",
+                                       f"researcherAuthorOrder {researcher_author_order} out of range "
+                                       f"for {len(authors)} author(s)")
+        if find_active_submission_for_doi(cur, user.tenant_id, normalized_doi):
+            raise SubmissionError("duplicate_active_submission")
+    else:  # SUBMISSION_TYPE_CLAIM
+        if actual_existing_paper_id is None:
+            raise SubmissionError("paper_not_found_for_claim",
+                                   f"no ResearchPaper exists for DOI {normalized_doi}")
+        if existing_paper_id != actual_existing_paper_id:
+            raise SubmissionError("existing_paper_mismatch",
+                                   f"client named PaperID {existing_paper_id}, "
+                                   f"server found {actual_existing_paper_id}")
+        if _researcher_already_linked_to_paper(cur, actual_existing_paper_id, user.user_id):
+            # Phase 3.3 correction, real bug fix: reject NOW, before a
+            # second active claim can even be created for a researcher
+            # who is already an author on this paper -- see
+            # _researcher_already_linked_to_paper()'s own docstring.
+            raise SubmissionError("already_linked")
+        if claimed_author_id is not None and not _author_is_claimable(cur, actual_existing_paper_id, claimed_author_id):
+            raise SubmissionError("invalid_claimed_author")
+        if find_active_claim_for_paper(cur, user.tenant_id, actual_existing_paper_id, user.user_id):
+            raise SubmissionError("duplicate_active_claim")
 
     resolution = resolve_reviewer(cur, user.tenant_id, user.user_id)
     status = STATUS_PENDING_REVIEW if resolution.reviewer_user_id else STATUS_REVIEWER_UNASSIGNED
+
+    insert_existing_paper_id = actual_existing_paper_id if submission_type == SUBMISSION_TYPE_CLAIM else None
+    insert_author_order = researcher_author_order if submission_type == SUBMISSION_TYPE_NEW else None
+    insert_claimed_author_id = claimed_author_id if submission_type == SUBMISSION_TYPE_CLAIM else None
 
     try:
         cur.execute('SAVEPOINT sp_paper_submission')
@@ -264,19 +516,23 @@ def create_submission_from_job(cur, user, job_id):
             '''INSERT INTO "PaperSubmission" (
                 "TenantID", "ResearcherUserID", "MetadataJobID", "Doi",
                 "MetadataSnapshot", "Status", "ReviewerUserID", "ReviewerScope",
-                "ReviewerDepartmentID"
-            ) VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+                "ReviewerDepartmentID", "SubmissionType", "ExistingPaperID",
+                "ResearcherAuthorOrder", "ClaimedAuthorID"
+            ) VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING "SubmissionID"''',
             (
                 user.tenant_id, user.user_id, job.job_id, normalized_doi,
                 json.dumps(result_payload), status,
                 resolution.reviewer_user_id, resolution.scope, resolution.department_id,
+                submission_type, insert_existing_paper_id, insert_author_order, insert_claimed_author_id,
             ),
         )
         submission_id = cur.fetchone()[0]
         cur.execute('RELEASE SAVEPOINT sp_paper_submission')
     except IntegrityError:
         cur.execute('ROLLBACK TO SAVEPOINT sp_paper_submission')
+        if submission_type == SUBMISSION_TYPE_CLAIM:
+            raise SubmissionError("duplicate_active_claim")
         raise SubmissionError("duplicate_active_submission")
 
     return submission_id, status, resolution
@@ -290,6 +546,9 @@ _SUBMISSION_COLS = [
     "SubmissionID", "TenantID", "ResearcherUserID", "MetadataJobID", "Doi",
     "MetadataSnapshot", "Status", "ReviewerUserID", "ReviewerScope",
     "ReviewerDepartmentID", "CreatedAt", "UpdatedAt", "DecidedAt", "CreatedPaperID",
+    # Phase 3.3 -- appended at the END so the 0-based index 5 used by
+    # _row_to_submission() below (MetadataSnapshot) never shifts.
+    "SubmissionType", "ExistingPaperID", "ResearcherAuthorOrder", "ClaimedAuthorID",
 ]
 _SUBMISSION_COLS_SQL = ', '.join(f'"{c}"' for c in _SUBMISSION_COLS)
 
@@ -310,6 +569,10 @@ class Submission:
     updated_at: object
     decided_at: object
     created_paper_id: Optional[int]
+    submission_type: str
+    existing_paper_id: Optional[int]
+    researcher_author_order: Optional[int]
+    claimed_author_id: Optional[int]
 
     def to_dict(self, *, include_snapshot: bool = True) -> dict:
         d = {
@@ -322,6 +585,21 @@ class Submission:
             "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
             "decidedAt": self.decided_at.isoformat() if self.decided_at else None,
             "createdPaperId": self.created_paper_id,
+            "submissionType": self.submission_type,
+            "existingPaperId": self.existing_paper_id,
+            "researcherAuthorOrder": self.researcher_author_order,
+            "claimedAuthorId": self.claimed_author_id,
+            # Phase 3.3 review fix: derived, not stored -- NULL in the
+            # type's own selector field (ResearcherAuthorOrder for NEW,
+            # ClaimedAuthorID for CLAIM) always means "I'm not in the
+            # list" (see create_submission_from_job()'s own docstring),
+            # exposed here as one unambiguous boolean instead of making
+            # every caller re-derive it from submissionType + the right
+            # one of two differently-named fields.
+            "researcherNotInAuthorList": (
+                self.researcher_author_order is None if self.submission_type == SUBMISSION_TYPE_NEW
+                else self.claimed_author_id is None
+            ),
         }
         if include_snapshot:
             d["metadataSnapshot"] = self.metadata_snapshot
@@ -389,7 +667,8 @@ def _lock_submission_for_tenant(cur, tenant_id, submission_id):
     same mutual-exclusion shape as merge_approval.py's own _transition()."""
     cur.execute(
         'SELECT "SubmissionID", "TenantID", "ResearcherUserID", "Doi", '
-        '"MetadataSnapshot", "Status", "ReviewerUserID", "ReviewerScope" '
+        '"MetadataSnapshot", "Status", "ReviewerUserID", "ReviewerScope", '
+        '"SubmissionType", "ExistingPaperID", "ResearcherAuthorOrder", "ClaimedAuthorID" '
         'FROM "PaperSubmission" WHERE "SubmissionID" = %s AND "TenantID" = %s FOR UPDATE',
         (submission_id, tenant_id),
     )
@@ -478,6 +757,87 @@ def _create_paper_from_snapshot(cur, tenant_id, doi, snapshot):
     return paper_id, journal_id
 
 
+def _apply_researcher_author_position(cur, paper_id, researcher_id, researcher_author_order):
+    """NEW-path author self-identification (Phase 3.3, correction 2): if
+    `researcher_author_order` is given, UPDATE the Authors row freshly
+    inserted by _create_paper_from_snapshot() at that AuthorOrder; if None
+    ("I'm not in the list"), APPEND a new Authors row for the researcher
+    instead. Either way MappingConfidence becomes 1.0, matching
+    manual_paper_service._link_author()'s own convention for a row with a
+    real UserID, and Is_Verified becomes TRUE (Phase 3.3 review fix): the
+    reviewer's approval of this exact submission IS the verification."""
+    if researcher_author_order is not None:
+        cur.execute(
+            'UPDATE "Authors" SET "UserID" = %s, "MappingCriteria" = \'doi_submission_self_identified\', '
+            '"MappingConfidence" = 1.0, "Is_Verified" = TRUE '
+            'WHERE "PaperID" = %s AND "AuthorOrder" = %s',
+            (researcher_id, paper_id, researcher_author_order),
+        )
+        if cur.rowcount != 1:
+            # Should be unreachable -- create_submission_from_job() already
+            # validated researcher_author_order against the snapshot's own
+            # author count at submission time, and _create_paper_from_snapshot()
+            # just inserted exactly that many rows -- checked anyway, same
+            # defensive posture as the rest of this module.
+            raise SubmissionError("invalid_author_order",
+                                   f"no Authors row at AuthorOrder {researcher_author_order} for PaperID {paper_id}")
+        return
+
+    name = _researcher_display_name(cur, researcher_id)
+    cur.execute(
+        '''INSERT INTO "Authors" (
+            "UserID", "PaperID", "AuthorOrder", "IsCorrespondingAuthor",
+            "MappingConfidence", "MappingCriteria", "AuthorNameRaw", "Is_Verified"
+        )
+        SELECT %s, %s, COALESCE(MAX("AuthorOrder"), 0) + 1, FALSE, 1.0, 'doi_submission_self_added', %s, TRUE
+        FROM "Authors" WHERE "PaperID" = %s
+        ON CONFLICT ("UserID", "PaperID") DO NOTHING''',
+        (researcher_id, paper_id, name, paper_id),
+    )
+
+
+def _approve_claim(cur, researcher_id, existing_paper_id, claimed_author_id):
+    """CLAIM-path approval: NEVER creates a ResearchPaper. Either links the
+    researcher into an EXISTING Authors row (`claimed_author_id` given --
+    the UPDATE's "UserID" IS NULL clause IS the authoritative, race-safe
+    re-validation, since time has passed since submission and another
+    researcher could have claimed the same row meanwhile), or appends a
+    brand-new row ("I'm not in the list", `claimed_author_id` is None) --
+    same shape as _apply_researcher_author_position()'s own "not in the
+    list" branch above, but targeting the EXISTING paper rather than one
+    just created. Both branches set Is_Verified = TRUE (Phase 3.3 review
+    fix) -- the reviewer's approval of this exact submission IS the
+    verification. The caller (approve_submission()) has ALREADY re-checked
+    _researcher_already_linked_to_paper() immediately before calling this
+    function, so the claimed_author_id UPDATE's "UserID" IS NULL clause
+    here is purely the race-safe re-validation of THAT row's own
+    claimability, not a second already-linked guard."""
+    if claimed_author_id is not None:
+        cur.execute(
+            'UPDATE "Authors" SET "UserID" = %s, "MappingCriteria" = \'doi_submission_claim\', '
+            '"MappingConfidence" = 1.0, "Is_Verified" = TRUE '
+            'WHERE "AuthorLinkID" = %s AND "PaperID" = %s AND "UserID" IS NULL',
+            (researcher_id, claimed_author_id, existing_paper_id),
+        )
+        if cur.rowcount != 1:
+            raise SubmissionError("author_already_claimed",
+                                   f"AuthorID {claimed_author_id} on PaperID {existing_paper_id} "
+                                   f"is no longer claimable")
+        return
+
+    name = _researcher_display_name(cur, researcher_id)
+    cur.execute(
+        '''INSERT INTO "Authors" (
+            "UserID", "PaperID", "AuthorOrder", "IsCorrespondingAuthor",
+            "MappingConfidence", "MappingCriteria", "AuthorNameRaw", "Is_Verified"
+        )
+        SELECT %s, %s, COALESCE(MAX("AuthorOrder"), 0) + 1, FALSE, 1.0, 'doi_submission_self_added', %s, TRUE
+        FROM "Authors" WHERE "PaperID" = %s
+        ON CONFLICT ("UserID", "PaperID") DO NOTHING''',
+        (researcher_id, existing_paper_id, name, existing_paper_id),
+    )
+
+
 def approve_submission(cur, user, submission_id):
     """Caller MUST already be inside transaction.atomic(). Raises
     SubmissionError(code) with ZERO write SQL issued beyond this point if
@@ -490,7 +850,8 @@ def approve_submission(cur, user, submission_id):
     if row is None:
         raise SubmissionError("not_found")
     (sid, tenant_id, researcher_id, doi, snapshot_json, status,
-     reviewer_id, reviewer_scope) = row
+     reviewer_id, reviewer_scope, submission_type, existing_paper_id,
+     researcher_author_order, claimed_author_id) = row
 
     # Self-approval is checked FIRST and unconditionally -- the
     # approve_paper_submissions permission never overrides this, matching
@@ -523,7 +884,48 @@ def approve_submission(cur, user, submission_id):
         raise SubmissionError("illegal_transition", f"cannot approve from status {status}")
 
     snapshot = snapshot_json if isinstance(snapshot_json, dict) else json.loads(snapshot_json)
-    paper_id, journal_id = _create_paper_from_snapshot(cur, tenant_id, doi, snapshot)
+
+    if submission_type == SUBMISSION_TYPE_CLAIM:
+        # Phase 3.3: CLAIM never creates a ResearchPaper -- it only links
+        # the researcher into the ALREADY-existing paper's Authors. No
+        # re-verification-against-the-snapshot is needed here the way NEW
+        # needs one below: existing_paper_id is read fresh from the LOCKED
+        # PaperSubmission row (not from client input, not from a stale
+        # snapshot), and _approve_claim()'s own UPDATE re-validates
+        # claimability atomically at the exact moment of approval.
+        #
+        # Review fix (real bug): re-check already-linked HERE too, before
+        # any write -- the researcher could have become linked to this
+        # SAME paper via a different Authors row (a different submission,
+        # or manual entry) in the time between submission and approval.
+        # Without this, _approve_claim()'s own UPDATE/INSERT would hit
+        # uq_authors_user_paper and raise a raw IntegrityError (-> bare
+        # 500, submission stuck PENDING_REVIEW forever) instead of this
+        # clean, specific, retryable-by-the-client code. Checked BEFORE
+        # the "UPDATE PaperSubmission SET Status" below too, so a raise
+        # here leaves genuinely zero writes for transaction.atomic() to
+        # roll back.
+        if _researcher_already_linked_to_paper(cur, existing_paper_id, researcher_id):
+            raise SubmissionError("already_linked")
+        paper_id = existing_paper_id
+        journal_id = None
+        _approve_claim(cur, researcher_id, existing_paper_id, claimed_author_id)
+    else:
+        # Phase 3.3 correction 5: re-verify global DOI existence AGAIN,
+        # here, at approval time -- not just at submission-creation time.
+        # Between submission and approval, someone else could have
+        # created (or claimed-and-approved) a ResearchPaper for this same
+        # DOI; _create_paper_from_snapshot()'s own IntegrityError catch
+        # would otherwise surface this as a generic "doi_conflict" 409,
+        # which doesn't tell the researcher what to do next. Caught here
+        # first, it returns a specific code so the client knows to offer
+        # "resubmit as a claim" instead of just "try again."
+        now_existing_paper_id = find_existing_paper_by_doi_global(cur, doi)
+        if now_existing_paper_id is not None:
+            raise SubmissionError("paper_now_exists",
+                                   f"DOI {doi} now belongs to PaperID {now_existing_paper_id}")
+        paper_id, journal_id = _create_paper_from_snapshot(cur, tenant_id, doi, snapshot)
+        _apply_researcher_author_position(cur, paper_id, researcher_id, researcher_author_order)
 
     cur.execute(
         'UPDATE "PaperSubmission" SET "Status" = %s, "CreatedPaperID" = %s, '
@@ -547,14 +949,35 @@ def approve_submission(cur, user, submission_id):
         (submission_id, user.user_id, "APPROVED", reviewer_scope, decision_capacity),
     )
 
-    # Phase 3.2, Slice 4: resolve the ImportRun/PaperImportRecord created
-    # at submission time (NEVER by DOI -- see find_doi_submission_import_run()),
-    # transition it to CREATED/RESOLVED in this SAME atomic block, and
-    # attribute each applied field to its real provider from the frozen
-    # snapshot's own field_sources. A submission that predates this
-    # wiring (no ImportRun found, or one found with no PENDING_APPROVAL
-    # record on it) gets a retroactive "legacy" ImportRun + record
-    # instead, written in this same transaction.
+    source_record_id = f"doi:{doi}"
+    import_run_id = import_provenance.find_doi_submission_import_run(cur, submission_id)
+    pending = import_provenance.find_pending_approval_record(cur, import_run_id) if import_run_id else None
+
+    if submission_type == SUBMISSION_TYPE_CLAIM:
+        # Phase 3.3: a CLAIM changes no ResearchPaper field -- only an
+        # Authors linkage -- so its PaperImportRecord resolves to SKIPPED
+        # with NO PaperFieldProvenance rows at all (never
+        # write_doi_submission_provenance(), which would have nothing
+        # non-empty to write anyway).
+        if pending is not None:
+            record_id, _pir_tenant_id, _pir_researcher_id = pending
+            import_provenance.mark_pending_approval_claimed(cur, record_id, paper_id)
+            import_provenance.recompute_import_run_counts(cur, import_run_id)
+        else:
+            import_provenance.create_legacy_import_run_and_record(
+                cur, tenant_id, researcher_id, paper_id, submission_id, source_record_id,
+                operation_type='SKIPPED')
+        return paper_id
+
+    # Phase 3.2, Slice 4 (NEW path, unchanged): resolve the ImportRun/
+    # PaperImportRecord created at submission time (NEVER by DOI -- see
+    # find_doi_submission_import_run()), transition it to CREATED/RESOLVED
+    # in this SAME atomic block, and attribute each applied field to its
+    # real provider from the frozen snapshot's own field_sources. A
+    # submission that predates this wiring (no ImportRun found, or one
+    # found with no PENDING_APPROVAL record on it) gets a retroactive
+    # "legacy" ImportRun + record instead, written in this same
+    # transaction.
     title = (snapshot.get("paper_title") or "").strip()
     field_sources = snapshot.get("field_sources") or {}
     fallback_source = snapshot.get("source")
@@ -565,10 +988,6 @@ def approve_submission(cur, user, submission_id):
         "DOI": (doi, field_sources.get("doi")),
         "JournalID": (journal_id, field_sources.get("journal")),
     }
-    source_record_id = f"doi:{doi}"
-
-    import_run_id = import_provenance.find_doi_submission_import_run(cur, submission_id)
-    pending = import_provenance.find_pending_approval_record(cur, import_run_id) if import_run_id else None
 
     if pending is not None:
         record_id, _pir_tenant_id, _pir_researcher_id = pending
@@ -607,7 +1026,13 @@ def reject_submission(cur, user, submission_id, reason):
     if row is None:
         raise SubmissionError("not_found")
     (sid, tenant_id, researcher_id, doi, snapshot_json, status,
-     reviewer_id, reviewer_scope) = row
+     reviewer_id, reviewer_scope, submission_type, existing_paper_id,
+     researcher_author_order, claimed_author_id) = row
+    # submission_type/existing_paper_id/researcher_author_order/claimed_author_id
+    # are unused here -- a rejection never touches ResearchPaper/Authors
+    # regardless of SubmissionType -- unpacked only because
+    # _lock_submission_for_tenant()'s SELECT shape is shared with
+    # approve_submission() above.
 
     # Self-rejection is blocked unconditionally too, same placement and
     # reasoning as approve_submission()'s own check: a self-rejection would

@@ -35,6 +35,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from . import paper_metadata_service as svc
+from . import paper_submission_service as submission_svc
 from .paper_metadata_serializers import CreateMetadataJobSerializer
 
 
@@ -68,4 +69,16 @@ def get_job(request, job_id: int):
 
     if job is None:
         return Response({'error': 'not_found'}, status=http.HTTP_404_NOT_FOUND)
-    return Response(job.to_dict())
+
+    data = job.to_dict()
+    # Phase 3.3 review fix 2: advisory-only, NEW-path author-position
+    # suggestion for the REQUESTING user (request.user, not necessarily
+    # job.requested_by_user_id -- get_job_for_tenant() scopes this job to
+    # the tenant, not to its original requester, so any teammate viewing
+    # it gets the suggestion computed against their OWN Orcid_ID) -- see
+    # paper_submission_service.compute_suggested_author_order()'s own
+    # docstring. Never enforced here or anywhere else; the client still
+    # freely sets (or omits) researcherAuthorOrder at submission time.
+    data['suggestedAuthorOrder'] = submission_svc.compute_suggested_author_order(
+        job.result_payload, getattr(request.user, 'orcid_id', None))
+    return Response(data)

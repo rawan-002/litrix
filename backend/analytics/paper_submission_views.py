@@ -6,6 +6,17 @@ Phase 3 -- Paper Submission & Approval HTTP API.
     GET  /api/paper-submissions/<id>/              -> retrieve one (researcher OR assigned reviewer only)
     POST /api/paper-submissions/<id>/approve/      -> PENDING_REVIEW -> APPROVED, creates ResearchPaper+Authors
     POST /api/paper-submissions/<id>/reject/       -> PENDING_REVIEW -> REJECTED
+    GET  /api/paper-submissions/check-doi/?doi=    -> Phase 3.3: does a ResearchPaper already exist for this
+                                                       DOI (GLOBAL, not tenant-scoped)? Drives NEW vs CLAIM.
+
+Phase 3.3 adds the CLAIM submission type: if check-doi says a ResearchPaper
+already exists for a DOI, the client submits SubmissionType='CLAIM' (with
+existingPaperId + an optional claimedAuthorId) instead of 'NEW' -- approval
+then links the researcher into that EXISTING paper's Authors and creates
+NOTHING new, rather than creating a duplicate ResearchPaper. Every existence
+check this module does is re-derived server-side at BOTH submission-creation
+time AND approval time (see paper_submission_service.find_existing_paper_by_doi_global())
+-- a client's stated submissionType/existingPaperId is intent, never fact.
 
 Pattern mirrors manual_paper_views.py/duplicate_merge_views.py exactly:
 @api_view + permission_classes([IsAuthenticated]), raw django.db.connection
@@ -61,6 +72,16 @@ _ERROR_STATUS = {
     "reason_required": http.HTTP_400_BAD_REQUEST,
     "invalid_metadata": http.HTTP_409_CONFLICT,
     "doi_conflict": http.HTTP_409_CONFLICT,
+    # Phase 3.3 -- CLAIM flow.
+    "invalid_submission_type": http.HTTP_400_BAD_REQUEST,
+    "paper_now_exists": http.HTTP_409_CONFLICT,
+    "paper_not_found_for_claim": http.HTTP_404_NOT_FOUND,
+    "existing_paper_mismatch": http.HTTP_409_CONFLICT,
+    "invalid_claimed_author": http.HTTP_400_BAD_REQUEST,
+    "invalid_author_order": http.HTTP_400_BAD_REQUEST,
+    "duplicate_active_claim": http.HTTP_409_CONFLICT,
+    "author_already_claimed": http.HTTP_409_CONFLICT,
+    "already_linked": http.HTTP_409_CONFLICT,
 }
 
 
@@ -69,6 +90,26 @@ def _error_response(exc: "svc.SubmissionError"):
         {"error": exc.code},
         status=_ERROR_STATUS.get(exc.code, http.HTTP_400_BAD_REQUEST),
     )
+
+
+# GET /api/paper-submissions/check-doi/?doi=
+# Phase 3.3. Read-only, GLOBAL existence check (never tenant-scoped -- see
+# paper_submission_service.find_existing_paper_by_doi_global()'s own
+# docstring) that the client calls BEFORE deciding whether to submit
+# SubmissionType='NEW' or 'CLAIM'. Returns the full existing-paper +
+# claimable-authors shape so the client can render an author picker
+# without a second round trip. This is advisory only -- the actual
+# submission-creation and approval calls both re-derive this same fact
+# themselves and never trust what this endpoint returned earlier.
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def check_doi(request):
+    raw_doi = request.GET.get('doi', '')
+    with connection.cursor() as cur:
+        normalized_doi, existing_paper = svc.find_existing_paper_for_claim_preview(cur, raw_doi)
+    if normalized_doi is None:
+        return Response({'error': 'invalid_doi'}, status=http.HTTP_400_BAD_REQUEST)
+    return Response({'doi': normalized_doi, 'existingPaper': existing_paper})
 
 
 # GET  /api/paper-submissions/?role=researcher|reviewer&limit=&offset=  -> list
@@ -90,6 +131,10 @@ def _create_submission(request):
         return Response({'error': 'invalid_request', 'details': serializer.errors},
                          status=http.HTTP_400_BAD_REQUEST)
     job_id = serializer.validated_data['jobId']
+    submission_type = serializer.validated_data['submissionType']
+    researcher_author_order = serializer.validated_data['researcherAuthorOrder']
+    claimed_author_id = serializer.validated_data['claimedAuthorId']
+    existing_paper_id = serializer.validated_data['existingPaperId']
 
     # Phase 3.2, Slice 4: never insert a NULL TenantID into ImportRun/
     # PaperImportRecord. Same rule as Slice 1's manual_paper_views.create_paper().
@@ -115,6 +160,10 @@ def _create_submission(request):
             with connection.cursor() as cur:
                 submission_id, status_, resolution = svc.create_submission_from_job(
                     cur, request.user, job_id,
+                    submission_type=submission_type,
+                    researcher_author_order=researcher_author_order,
+                    claimed_author_id=claimed_author_id,
+                    existing_paper_id=existing_paper_id,
                 )
                 # Same cursor/transaction as the PaperSubmission insert
                 # that just succeeded -- read back its own normalized DOI

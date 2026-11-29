@@ -334,6 +334,25 @@ def mark_pending_approval_rejected(cur, record_id):
     )
 
 
+def mark_pending_approval_claimed(cur, record_id, existing_paper_id):
+    """Phase 3.3. Transitions a PENDING_APPROVAL/PENDING PaperImportRecord
+    to SKIPPED/RESOLVED, in ONE UPDATE statement (same
+    chk_pir_pending_iff_approval reasoning as mark_pending_approval_resolved()
+    above). Used for a CLAIM approval, which never creates or changes a
+    ResearchPaper field -- only an Authors linkage -- so PaperID is set to
+    the EXISTING paper being claimed (not a newly-created one) and the
+    caller writes NO PaperFieldProvenance rows at all (there is nothing to
+    attribute: no field was applied, empty or otherwise)."""
+    cur.execute(
+        '''
+        UPDATE "PaperImportRecord"
+        SET "OperationType" = 'SKIPPED', "Status" = 'RESOLVED', "PaperID" = %s
+        WHERE "RecordID" = %s
+        ''',
+        (existing_paper_id, record_id),
+    )
+
+
 def write_doi_submission_provenance(cur, import_run_id, record_id, paper_id,
                                      field_values_and_sources, fallback_source_provider=None):
     """Writes one PaperFieldProvenance row (Decision='APPLIED_EMPTY') per
@@ -365,13 +384,21 @@ def write_doi_submission_provenance(cur, import_run_id, record_id, paper_id,
 
 
 def create_legacy_import_run_and_record(cur, tenant_id, researcher_id, paper_id,
-                                         submission_id, source_record_id):
+                                         submission_id, source_record_id, operation_type='CREATED'):
     """For a submission approved with NO existing ImportRun found (one
     predating this wiring, or otherwise not found by
     find_doi_submission_import_run()). Creates a NEW ImportRun + a single
-    CREATED/RESOLVED PaperImportRecord retroactively documenting this
-    approval, using the CALLER's own cursor/transaction -- the SAME
-    atomic block as the paper creation this approval just did.
+    RESOLVED PaperImportRecord retroactively documenting this approval,
+    using the CALLER's own cursor/transaction -- the SAME atomic block as
+    the paper creation (or, for a CLAIM, the Authors linkage) this
+    approval just did.
+
+    `operation_type` defaults to 'CREATED' (NEW-path approval, this
+    function's original and only behavior through Phase 3.2) -- Phase
+    3.3 adds 'SKIPPED' as a pure addition for a legacy CLAIM approval
+    (no ResearchPaper was created, only an Authors row linked/appended).
+    Every Phase 3.2/Slice 4 call site keeps passing nothing, so its
+    behavior is byte-for-byte unchanged.
 
     Deliberately NOT independently committed like
     create_and_commit_import_run(): if the approval as a whole rolls back
@@ -394,10 +421,10 @@ def create_legacy_import_run_and_record(cur, tenant_id, researcher_id, paper_id,
         INSERT INTO "PaperImportRecord"
             ("ImportRunID", "TenantID", "ResearcherID", "PaperID", "SourceRecordID",
              "OperationType", "Status")
-        VALUES (%s, %s, %s, %s, %s, 'CREATED', 'RESOLVED')
+        VALUES (%s, %s, %s, %s, %s, %s, 'RESOLVED')
         RETURNING "RecordID"
         ''',
-        (import_run_id, tenant_id, researcher_id, paper_id, source_record_id),
+        (import_run_id, tenant_id, researcher_id, paper_id, source_record_id, operation_type),
     )
     record_id = cur.fetchone()[0]
     return import_run_id, record_id
