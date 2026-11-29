@@ -132,9 +132,16 @@ class Command(BaseCommand):
                         error_code, error_message,
                     )
                 elif result is None:
+                    # Phase 3.3 correction: a clean "no provider has
+                    # anything for this DOI" is NEVER retried, regardless
+                    # of attempts remaining -- unlike a transient failure
+                    # (paper_metadata_by_doi() raising, caught above as
+                    # LOOKUP_EXCEPTION, which keeps the existing
+                    # retry-with-backoff semantics).
                     queue.complete_job_failure(
                         cur, job.job_id, job.attempts, job.max_attempts,
                         'NOT_FOUND', 'No metadata found for this DOI from any provider',
+                        retryable=False,
                     )
                 else:
                     queue.complete_job_success(

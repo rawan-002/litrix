@@ -68,8 +68,12 @@ OPENALEX_FULL = {
 
 def _fake_request_json(responses):
     """responses: dict url-substring -> json dict. Returns a function
-    suitable for patching core._request_json."""
-    def _fn(url, params=None):
+    suitable for patching core._request_json. Accepts (and ignores) the
+    Phase 3.3 `timeout`/`raise_on_transient` kwargs --
+    _paper_from_crossref()/_paper_from_openalex() now always pass both
+    explicitly, even when the caller (and therefore these tests) never
+    overrides either default."""
+    def _fn(url, params=None, timeout=None, raise_on_transient=None):
         for key, value in responses.items():
             if key in url:
                 return value

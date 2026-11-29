@@ -82,6 +82,7 @@ _ERROR_STATUS = {
     "duplicate_active_claim": http.HTTP_409_CONFLICT,
     "author_already_claimed": http.HTTP_409_CONFLICT,
     "already_linked": http.HTTP_409_CONFLICT,
+    "invalid_status": http.HTTP_400_BAD_REQUEST,
 }
 
 
@@ -216,6 +217,19 @@ def _create_submission(request):
     )
 
 
+def _hide_reviewer_identity(d: dict) -> dict:
+    """Phase 3.3, Backend Slice 3: the submitting researcher must never
+    learn WHO their reviewer is -- only that the submission has (or has
+    not yet) been reviewed, which `status`/`decision` already convey.
+    `reviewerUserId` (the server-RESOLVED reviewer, a pre-existing field,
+    unrelated to the new `decision` sub-dict which never carried a
+    reviewer identity in the first place) is nulled out, never merely
+    omitted, so the key's presence/shape in the response stays constant
+    regardless of viewer."""
+    d['reviewerUserId'] = None
+    return d
+
+
 def _list_submissions(request):
     role = request.GET.get('role', 'researcher')
     if role not in ('researcher', 'reviewer'):
@@ -227,13 +241,27 @@ def _list_submissions(request):
     except ValueError:
         return Response({'error': 'invalid_pagination'}, status=http.HTTP_400_BAD_REQUEST)
 
-    with connection.cursor() as cur:
-        if role == 'reviewer':
-            rows = svc.list_submissions_for_reviewer(cur, request.user.tenant_id, request.user.user_id, limit, offset)
-        else:
-            rows = svc.list_submissions_for_researcher(cur, request.user.tenant_id, request.user.user_id, limit, offset)
+    raw_status = request.GET.get('status')
+    status_list = [s.strip().upper() for s in raw_status.split(',') if s.strip()] if raw_status else None
 
-    return Response({'results': [r.to_dict(include_snapshot=False) for r in rows]})
+    try:
+        with connection.cursor() as cur:
+            if role == 'reviewer':
+                rows = svc.list_submissions_for_reviewer(cur, request.user, limit, offset, status=status_list)
+            else:
+                rows = svc.list_submissions_for_researcher(cur, request.user.tenant_id, request.user.user_id,
+                                                             limit, offset)
+    except svc.SubmissionError as exc:
+        return _error_response(exc)
+
+    results = [r.to_dict(include_snapshot=False) for r in rows]
+    if role == 'researcher':
+        # The researcher's own list -- every row's ResearcherUserID is
+        # this same user by construction (list_submissions_for_researcher()'s
+        # own WHERE clause), so every row is researcher-side.
+        results = [_hide_reviewer_identity(d) for d in results]
+
+    return Response({'results': results})
 
 
 # GET /api/paper-submissions/<id>/
@@ -241,10 +269,22 @@ def _list_submissions(request):
 @permission_classes([IsAuthenticated])
 def get_submission(request, submission_id: int):
     with connection.cursor() as cur:
-        submission = svc.get_submission_for_user(cur, request.user.tenant_id, submission_id, request.user.user_id)
-    if submission is None:
-        return Response({'error': 'not_found'}, status=http.HTTP_404_NOT_FOUND)
-    return Response(submission.to_dict())
+        submission = svc.get_submission_for_user(cur, request.user, submission_id)
+        if submission is None:
+            return Response({'error': 'not_found'}, status=http.HTTP_404_NOT_FOUND)
+        decision = svc.get_decision_info(cur, submission_id)
+
+    data = submission.to_dict()
+    data['decision'] = decision
+    if request.user.user_id == submission.researcher_user_id:
+        # The submitting researcher viewing their own submission --
+        # never the reviewer's identity, only that it was (or wasn't yet)
+        # reviewed. Everyone else reaching this point is, by
+        # get_submission_for_user()'s own WHERE clause, either the
+        # server-resolved reviewer or a tenant-wide approve_paper_submissions
+        # holder -- both legitimately reviewer-side.
+        data = _hide_reviewer_identity(data)
+    return Response(data)
 
 
 # POST /api/paper-submissions/<id>/approve/

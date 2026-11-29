@@ -58,6 +58,32 @@ _JOB_ROW = (
 )
 
 
+class _NoInlineProcessingMixin:
+    """Phase 3.3: create_job()/get_job() now call
+    svc.process_job_inline() whenever the job they just enqueued/read
+    comes back QUEUED -- which every pre-existing test below's scripted
+    job row (_JOB_ROW, Status=QUEUED) now would, triggering a REAL
+    external HTTP call unless something intervenes. Patched to a no-op
+    returning False (meaning "nothing claimed/processed") here so every
+    pre-existing test's original scripted_results sequence and
+    assertions -- written before this phase, with no inline processing
+    in mind -- stay valid unchanged. Dedicated inline-processing
+    behavior has its own real-DB test file instead
+    (tests/test_paper_metadata_inline_processing.py), run in this
+    phase's sandbox; this file's own tests are NOT run here at all (see
+    module docstring) -- this patch is a correctness update for whoever
+    runs this file outside the sandbox, not something verified by this
+    phase."""
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(views.svc, 'process_job_inline', return_value=False)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+        recovery_patcher = patch.object(views.svc, 'recover_stale_jobs_for_tenant', return_value=0)
+        self.addCleanup(recovery_patcher.stop)
+        recovery_patcher.start()
+
+
 class AuthenticationTests(unittest.TestCase):
     def test_anonymous_create_rejected_without_touching_the_db(self):
         request = _req('POST', '/api/paper-metadata/jobs/', data={'doi': '10.1/x'})
@@ -72,7 +98,7 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 403)
 
 
-class CreateJobTests(unittest.TestCase):
+class CreateJobTests(_NoInlineProcessingMixin, unittest.TestCase):
     def test_rejects_blank_doi(self):
         user = make_user(user_id=7, tenant_id=TENANT_A)
         request = _req('POST', '/api/paper-metadata/jobs/', data={'doi': '   '}, user=user)
@@ -119,7 +145,7 @@ class CreateJobTests(unittest.TestCase):
         self.assertEqual(insert_params[0], TENANT_A)
 
 
-class GetJobTests(unittest.TestCase):
+class GetJobTests(_NoInlineProcessingMixin, unittest.TestCase):
     def test_returns_404_for_missing_job(self):
         user = make_user(user_id=7, tenant_id=TENANT_A)
         request = _req('GET', '/api/paper-metadata/jobs/999/', user=user)

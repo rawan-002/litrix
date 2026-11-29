@@ -627,31 +627,128 @@ def list_submissions_for_researcher(cur, tenant_id, researcher_user_id, limit=50
     return [_row_to_submission(r) for r in cur.fetchall()]
 
 
-def list_submissions_for_reviewer(cur, tenant_id, reviewer_user_id, limit=50, offset=0):
+def list_submissions_for_reviewer(cur, user, limit=50, offset=0, status=None):
+    """Phase 3.3, Backend Slice 3: the reviewer-facing queue.
+
+    A holder of approve_paper_submissions sees EVERY active submission
+    in their own tenant (PENDING_REVIEW or REVIEWER_UNASSIGNED, oldest
+    first -- a work queue, processed in arrival order) -- not just the
+    ones they happen to be the server-resolved reviewer for, since the
+    whole point of the permission is to act as a backstop/escalation
+    path across the tenant, most critically for REVIEWER_UNASSIGNED rows
+    that have no resolved reviewer at all. A single, un-UNIONed SELECT
+    scoped by TenantID alone (never also filtered by ReviewerUserID) is
+    what makes "no duplicates" automatic here -- a holder who ALSO
+    happens to be the resolved reviewer for some rows still sees each
+    submission exactly once, because this is one scan of the table, not
+    "all active" unioned with "my own resolved rows".
+
+    A non-holder sees exactly the pre-Slice-3 "resolved-reviewer" list
+    (every submission where they are the server-resolved ReviewerUserID,
+    any status, newest first) -- UNCHANGED.
+
+    `status` (optional, pure addition): a list of PaperSubmission.Status
+    values to filter by INSTEAD of the active-only default above --
+    e.g. ["APPROVED", "REJECTED"] for decided history. Applies on top of
+    the same role-based visibility rule (tenant-wide for a holder, own-
+    resolved-only for a non-holder); ordered newest-first, since a
+    history view is naturally read most-recent-first, unlike the active
+    queue above. Raises SubmissionError("invalid_status") for any value
+    outside ALL_STATUSES -- never silently ignored."""
+    tenant_id = user.tenant_id
+    is_permission_holder = user.has_litrix_perm('approve_paper_submissions')
+
+    if status:
+        status_list = list(status) if isinstance(status, (list, tuple, set)) else [status]
+        invalid = [s for s in status_list if s not in ALL_STATUSES]
+        if invalid:
+            raise SubmissionError("invalid_status", f"unknown status value(s): {invalid}")
+        if is_permission_holder:
+            where_sql = '"TenantID" = %s AND "Status" = ANY(%s)'
+            params = (tenant_id, status_list)
+        else:
+            where_sql = '"TenantID" = %s AND "ReviewerUserID" = %s AND "Status" = ANY(%s)'
+            params = (tenant_id, user.user_id, status_list)
+        order_sql = 'ORDER BY "CreatedAt" DESC'
+    elif is_permission_holder:
+        where_sql = '"TenantID" = %s AND "Status" = ANY(%s)'
+        params = (tenant_id, [STATUS_PENDING_REVIEW, STATUS_REVIEWER_UNASSIGNED])
+        order_sql = 'ORDER BY "CreatedAt" ASC'  # oldest first -- a work queue
+    else:
+        where_sql = '"TenantID" = %s AND "ReviewerUserID" = %s'
+        params = (tenant_id, user.user_id)
+        order_sql = 'ORDER BY "CreatedAt" DESC'  # unchanged pre-Slice-3 order
+
     cur.execute(
         f'SELECT {_SUBMISSION_COLS_SQL} FROM "PaperSubmission" '
-        'WHERE "TenantID" = %s AND "ReviewerUserID" = %s '
-        'ORDER BY "CreatedAt" DESC LIMIT %s OFFSET %s',
-        (tenant_id, reviewer_user_id, limit, offset),
+        f'WHERE {where_sql} {order_sql} LIMIT %s OFFSET %s',
+        params + (limit, offset),
     )
     return [_row_to_submission(r) for r in cur.fetchall()]
 
 
-def get_submission_for_user(cur, tenant_id, submission_id, user_id):
+def get_submission_for_user(cur, user, submission_id):
     """Tenant-scoped, and scoped to users who are either the submitting
-    researcher OR the assigned reviewer -- enforced in this WHERE clause,
-    not by fetching the row and checking afterward (brief Section 6.B).
+    researcher, the server-resolved reviewer, OR (Phase 3.3) a holder of
+    approve_paper_submissions anywhere in their own tenant -- enforced in
+    this WHERE clause, not by fetching the row and checking afterward
+    (brief Section 6.B). Without the permission-holder branch, a holder
+    who can see a submission in their own list_submissions_for_reviewer()
+    queue (ANY active submission in the tenant) could get a 404 opening
+    its own detail -- a real, now-closed gap this phase's own reviewer-
+    queue feature would otherwise have introduced.
+
     Returns None for "doesn't exist", "wrong tenant", and "exists but
-    neither your submission nor your review" alike -- deliberately
-    indistinguishable, same convention as every other tenant-scoped lookup
-    in this project."""
-    cur.execute(
-        f'SELECT {_SUBMISSION_COLS_SQL} FROM "PaperSubmission" '
-        'WHERE "SubmissionID" = %s AND "TenantID" = %s '
-        'AND ("ResearcherUserID" = %s OR "ReviewerUserID" = %s)',
-        (submission_id, tenant_id, user_id, user_id),
-    )
+    you have no legitimate reason to see it" alike -- deliberately
+    indistinguishable, same convention as every other tenant-scoped
+    lookup in this project."""
+    if user.has_litrix_perm('approve_paper_submissions'):
+        cur.execute(
+            f'SELECT {_SUBMISSION_COLS_SQL} FROM "PaperSubmission" '
+            'WHERE "SubmissionID" = %s AND "TenantID" = %s',
+            (submission_id, user.tenant_id),
+        )
+    else:
+        cur.execute(
+            f'SELECT {_SUBMISSION_COLS_SQL} FROM "PaperSubmission" '
+            'WHERE "SubmissionID" = %s AND "TenantID" = %s '
+            'AND ("ResearcherUserID" = %s OR "ReviewerUserID" = %s)',
+            (submission_id, user.tenant_id, user.user_id, user.user_id),
+        )
     return _row_to_submission(cur.fetchone())
+
+
+def get_decision_info(cur, submission_id):
+    """Phase 3.3, Backend Slice 3: the latest PaperSubmissionReview row
+    for `submission_id`, as {"decision", "reason", "decidedAt",
+    "decisionCapacity"}, or None if no decision has been recorded yet
+    (PENDING_REVIEW/REVIEWER_UNASSIGNED). ORDER BY DecidedAt DESC LIMIT 1
+    rather than assuming exactly one row -- the table is documented as
+    append-only specifically so a future reassignment/correction-request
+    phase can add further rows without a schema change (see its own
+    migration comment); today's state machine still only ever produces
+    one terminal decision per submission, but this reads defensively
+    either way.
+
+    Deliberately NEVER includes ReviewerUserID -- see
+    paper_submission_views.get_submission()'s own handling of "do not
+    expose the reviewer's identity to the researcher beyond 'reviewed'"."""
+    cur.execute(
+        'SELECT "Decision", "Reason", "DecidedAt", "DecisionCapacity" '
+        'FROM "PaperSubmissionReview" WHERE "SubmissionID" = %s '
+        'ORDER BY "DecidedAt" DESC LIMIT 1',
+        (submission_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return None
+    decision, reason, decided_at, decision_capacity = row
+    return {
+        "decision": decision,
+        "reason": reason,
+        "decidedAt": decided_at.isoformat() if decided_at else None,
+        "decisionCapacity": decision_capacity,
+    }
 
 
 # ---------------------------------------------------------------------------
