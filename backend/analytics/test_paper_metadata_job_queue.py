@@ -510,6 +510,39 @@ class RetryableParamTests(unittest.TestCase):
         self.assertEqual(row["Status"], queue.STATUS_QUEUED)
         self.assertEqual(row["NextRetryAt"], now + datetime.timedelta(seconds=30))
 
+    def test_retry_after_within_range_passed_through_unchanged(self):
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        cur = _FakeCursor(now=now)
+        queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        job = queue.claim_next_job(cur, "worker-1")
+        queue.complete_job_failure(cur, job.job_id, attempts=1, max_attempts=5,
+                                    error_code="LOOKUP_EXCEPTION", error_message="rate limited",
+                                    retry_after_seconds=45)
+        row = cur.rows[job.job_id]
+        self.assertEqual(row["NextRetryAt"], now + datetime.timedelta(seconds=45))
+
+    def test_retry_after_zero_clamped_up_to_one(self):
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        cur = _FakeCursor(now=now)
+        queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        job = queue.claim_next_job(cur, "worker-1")
+        queue.complete_job_failure(cur, job.job_id, attempts=1, max_attempts=5,
+                                    error_code="LOOKUP_EXCEPTION", error_message="rate limited",
+                                    retry_after_seconds=0)
+        row = cur.rows[job.job_id]
+        self.assertEqual(row["NextRetryAt"], now + datetime.timedelta(seconds=1))
+
+    def test_retry_after_huge_value_clamped_down_to_900(self):
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        cur = _FakeCursor(now=now)
+        queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        job = queue.claim_next_job(cur, "worker-1")
+        queue.complete_job_failure(cur, job.job_id, attempts=1, max_attempts=5,
+                                    error_code="LOOKUP_EXCEPTION", error_message="rate limited",
+                                    retry_after_seconds=999_999)
+        row = cur.rows[job.job_id]
+        self.assertEqual(row["NextRetryAt"], now + datetime.timedelta(seconds=900))
+
     def test_failure_truncates_long_error_message(self):
         cur = _FakeCursor()
         queue.enqueue_job(cur, 1, 10, "10.1/abc")

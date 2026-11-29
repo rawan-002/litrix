@@ -285,7 +285,14 @@ def complete_job_failure(cur, job_id: int, attempts: int, max_attempts: int,
     and every pre-existing caller omits it, so compute_backoff_seconds()'s
     own bounded-exponential delay is unaffected by default) lets a caller
     honor a 429 response's own Retry-After hint instead of the generic
-    backoff -- see lookups.core.ProviderTransientError.retry_after."""
+    backoff -- see lookups.core.ProviderTransientError.retry_after.
+    Clamped to [1, 900] seconds -- the same upper bound
+    compute_backoff_seconds() itself is capped at, and a floor of 1 so a
+    provider's own `Retry-After: 0` (or _parse_retry_after_seconds()
+    letting 0 through as "present and parseable") can never schedule an
+    effectively-immediate re-claim. A value already in range is passed
+    through unchanged -- this is a safety clamp, not a replacement for
+    the provider's own hint."""
     safe_message = (error_message or "")[:500]
     if not retryable or attempts >= max_attempts:
         cur.execute(
@@ -297,7 +304,10 @@ def complete_job_failure(cur, job_id: int, attempts: int, max_attempts: int,
             (error_code, safe_message, job_id),
         )
     else:
-        delay = retry_after_seconds if retry_after_seconds is not None else compute_backoff_seconds(attempts)
+        if retry_after_seconds is not None:
+            delay = max(1, min(retry_after_seconds, 900))
+        else:
+            delay = compute_backoff_seconds(attempts)
         cur.execute(
             f'''UPDATE "PaperMetadataJob"
                 SET "Status" = '{STATUS_QUEUED}',

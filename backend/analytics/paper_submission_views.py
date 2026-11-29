@@ -40,6 +40,15 @@ approve_paper_submissions in the same tenant (the only way to resolve a
 REVIEWER_UNASSIGNED submission). Self-approval AND self-rejection are both
 blocked unconditionally, even for a permission holder -- see
 approve_submission()'s and reject_submission()'s own checks.
+
+Phase 3.3, Backend Slice 4 adds in-app Notification writes on submission
+creation and on approve/reject -- see paper_submission_notifications.py's
+own module docstring for the research behind this (no worker/cron
+needed; no email). Every write is scheduled via `transaction.on_commit()`
+from INSIDE the same `with transaction.atomic():` block as the real
+write it follows, so it only ever fires after that write has actually
+committed, and is simply never registered/fired at all if that block
+rolls back instead.
 """
 import logging
 
@@ -52,6 +61,7 @@ from rest_framework.response import Response
 from accounts.views import audit
 
 from . import import_provenance
+from . import paper_submission_notifications as notifications
 from . import paper_submission_service as svc
 from .paper_submission_serializers import CreateSubmissionSerializer, RejectSubmissionSerializer
 
@@ -177,6 +187,14 @@ def _create_submission(request):
                     source_record_id=f"doi:{normalized_doi}",
                     config_snapshot={"submission_id": submission_id},
                 )
+                # Phase 3.3, Backend Slice 4: scheduled for AFTER this
+                # transaction actually commits -- on_commit() is a no-op
+                # (never even registered as pending) if anything above
+                # raises and the whole block rolls back instead. See
+                # paper_submission_notifications.py's own module docstring
+                # for why the notification function itself ALSO never
+                # lets an exception escape.
+                transaction.on_commit(lambda: notifications.notify_new_submission(submission_id))
     except svc.SubmissionError as exc:
         import_provenance.record_submission_validation_failure(import_run_id, exc.code)
         return _error_response(exc)
@@ -295,6 +313,7 @@ def approve_submission(request, submission_id: int):
         with transaction.atomic():
             with connection.cursor() as cur:
                 paper_id = svc.approve_submission(cur, request.user, submission_id)
+                transaction.on_commit(lambda: notifications.notify_decision(submission_id, "APPROVED"))
     except svc.SubmissionError as exc:
         return _error_response(exc)
     except Exception:
@@ -330,6 +349,7 @@ def reject_submission(request, submission_id: int):
         with transaction.atomic():
             with connection.cursor() as cur:
                 svc.reject_submission(cur, request.user, submission_id, reason)
+                transaction.on_commit(lambda: notifications.notify_decision(submission_id, "REJECTED", reason=reason))
     except svc.SubmissionError as exc:
         return _error_response(exc)
 
