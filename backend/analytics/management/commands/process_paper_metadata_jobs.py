@@ -112,16 +112,23 @@ class Command(BaseCommand):
         # open transaction -- this is the whole point of this phase.
         error_code = None
         error_message = None
+        retry_after = None
         result = None
         try:
             result = paper_metadata_by_doi(job.doi)
-        except Exception:
+        except Exception as exc:
             # Never let the real exception text reach the stored
             # ErrorMessage (which the GET endpoint exposes to the
             # client) -- log the full exception server-side only.
             logger.exception('paper_metadata_by_doi raised for JobID %s', job.job_id)
             error_code = 'LOOKUP_EXCEPTION'
             error_message = 'Metadata provider lookup raised an unexpected error'
+            # A ProviderTransientError from a 429 may carry the
+            # provider's own Retry-After hint -- honor it instead of the
+            # generic backoff when present (see complete_job_failure()'s
+            # own `retry_after_seconds` docstring). Any other exception
+            # simply has no such attribute, so this stays None for it.
+            retry_after = getattr(exc, 'retry_after', None)
 
         # Step 3: record the outcome. Short transaction only.
         with transaction.atomic():
@@ -129,7 +136,7 @@ class Command(BaseCommand):
                 if error_code:
                     queue.complete_job_failure(
                         cur, job.job_id, job.attempts, job.max_attempts,
-                        error_code, error_message,
+                        error_code, error_message, retry_after_seconds=retry_after,
                     )
                 elif result is None:
                     # Phase 3.3 correction: a clean "no provider has

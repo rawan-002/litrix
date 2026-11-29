@@ -108,10 +108,11 @@ def process_job_inline(job_id: int, tenant_id: int) -> bool:
 
     error_code = None
     error_message = None
+    retry_after = None
     result = None
     try:
         result = paper_metadata_by_doi(job.doi, timeout=INLINE_TIMEOUT_SECONDS)
-    except Exception:
+    except Exception as exc:
         # Never let the real exception text reach the stored ErrorMessage
         # (which the GET endpoint exposes to the client) -- log the full
         # exception server-side only. Same posture as
@@ -119,13 +120,18 @@ def process_job_inline(job_id: int, tenant_id: int) -> bool:
         logger.exception('paper_metadata_by_doi raised for JobID %s (inline)', job.job_id)
         error_code = 'LOOKUP_EXCEPTION'
         error_message = 'Metadata provider lookup raised an unexpected error'
+        # Phase 3.3 follow-up: honor a 429's own Retry-After hint instead
+        # of the generic backoff when present -- see
+        # lookups.core.ProviderTransientError.retry_after /
+        # complete_job_failure()'s own `retry_after_seconds` docstring.
+        retry_after = getattr(exc, 'retry_after', None)
 
     with transaction.atomic():
         with connection.cursor() as cur:
             if error_code:
                 queue.complete_job_failure(
                     cur, job.job_id, job.attempts, job.max_attempts,
-                    error_code, error_message,
+                    error_code, error_message, retry_after_seconds=retry_after,
                 )
             elif result is None:
                 # Phase 3.3 correction: a clean "no provider has anything

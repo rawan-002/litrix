@@ -14,6 +14,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
+import requests
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from analytics.lookups import core  # noqa: E402
@@ -234,6 +236,105 @@ class DoiNormalizationEdgeCaseTests(unittest.TestCase):
         self.assertTrue(core.is_doi("https://doi.org/10.1000/xyz123"))
         self.assertFalse(core.is_doi("not a doi"))
         self.assertFalse(core.is_doi(""))
+
+
+class _FakeResponse:
+    """Minimal stand-in for requests.Response -- just status_code,
+    headers, and .json()."""
+    def __init__(self, status_code, json_data=None, headers=None):
+        self.status_code = status_code
+        self._json_data = json_data
+        self.headers = headers or {}
+
+    def json(self):
+        if self._json_data is None:
+            raise ValueError("no body")
+        return self._json_data
+
+
+class _ScriptedSession:
+    """Stand-in for requests.Session -- .get(url, ...) returns, or
+    raises, a scripted outcome keyed by a substring of the URL (so
+    "api.crossref.org" vs "api.openalex.org" picks the right one,
+    mirroring _fake_request_json()'s own dispatch convention above).
+    An outcome that is an Exception INSTANCE is raised; anything else is
+    returned as the response."""
+    def __init__(self, outcomes):
+        self._outcomes = outcomes
+
+    def get(self, url, params=None, timeout=None):
+        for key, outcome in self._outcomes.items():
+            if key in url:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+        raise AssertionError(f"_ScriptedSession: no scripted outcome for {url}")
+
+
+class ProviderFallbackTests(unittest.TestCase):
+    """Phase 3.3 follow-up correction: paper_metadata_by_doi() must call
+    CrossRef and OpenAlex INDEPENDENTLY, mocking the actual HTTP session
+    (not _request_json() directly) so _request_json()'s own real
+    429/5xx/timeout -> ProviderTransientError translation is exercised
+    end-to-end, exactly as a real network failure would trigger it. No
+    network call is ever made -- core._get_session() is replaced with a
+    _ScriptedSession, and core._rate_limit() is patched to a no-op
+    (irrelevant to what's under test here, and would otherwise add up to
+    1s of real sleep across these tests)."""
+
+    def _run(self, outcomes, doi="10.1000/xyz123"):
+        with patch.object(core, "_rate_limit", lambda: None), \
+             patch.object(core, "_get_session", return_value=_ScriptedSession(outcomes)):
+            return core.paper_metadata_by_doi(doi)
+
+    def test_crossref_timeout_openalex_ok_returns_openalex_data(self):
+        result = self._run({
+            "api.crossref.org": requests.Timeout("timed out"),
+            "api.openalex.org": _FakeResponse(200, OPENALEX_FULL),
+        })
+        self.assertIsNotNone(result)
+        self.assertEqual(result["source"], "OpenAlex")
+
+    def test_crossref_ok_openalex_gapfill_timeout_returns_crossref_data_no_raise(self):
+        # CROSSREF_NO_ABSTRACT_NO_AUTHORS has no abstract/authors, so the
+        # gap-fill OpenAlex call actually happens (and then fails).
+        result = self._run({
+            "api.crossref.org": _FakeResponse(200, CROSSREF_NO_ABSTRACT_NO_AUTHORS),
+            "api.openalex.org": requests.Timeout("timed out"),
+        }, doi="10.1000/bare1")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["source"], "CrossRef")
+        self.assertEqual(result["paper_title"], "Bare Paper")
+
+    def test_both_429_raises_transient_with_larger_retry_after(self):
+        with self.assertRaises(core.ProviderTransientError) as ctx:
+            self._run({
+                "api.crossref.org": _FakeResponse(429, headers={"Retry-After": "5"}),
+                "api.openalex.org": _FakeResponse(429, headers={"Retry-After": "12"}),
+            })
+        self.assertEqual(ctx.exception.retry_after, 12)
+
+    def test_crossref_5xx_openalex_404_raises_transient(self):
+        with self.assertRaises(core.ProviderTransientError):
+            self._run({
+                "api.crossref.org": _FakeResponse(503),
+                "api.openalex.org": _FakeResponse(404),
+            })
+
+    def test_both_404_returns_none_not_found_no_raise(self):
+        result = self._run({
+            "api.crossref.org": _FakeResponse(404),
+            "api.openalex.org": _FakeResponse(404),
+        })
+        self.assertIsNone(result)
+
+    def test_retry_after_missing_or_unparseable_falls_back_to_none(self):
+        with self.assertRaises(core.ProviderTransientError) as ctx:
+            self._run({
+                "api.crossref.org": _FakeResponse(429, headers={"Retry-After": "not-a-number"}),
+                "api.openalex.org": _FakeResponse(503),  # no Retry-After at all
+            })
+        self.assertIsNone(ctx.exception.retry_after)
 
 
 if __name__ == "__main__":

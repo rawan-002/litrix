@@ -416,6 +416,35 @@ def main():
           f"tenant_b_jobId={job7b_id} tenant_b_status_after={job7b_status_after} "
           f"-> {'PASS' if t7_pass else 'FAIL'}")
 
+    # ------------------------------------------------------------------
+    # Test 8 (provider-fallback follow-up, scenario 6): a SUSTAINED
+    # transient failure (every single attempt raises ProviderTransientError)
+    # keeps being retried with backoff -- QUEUED, never FAILED -- for as
+    # long as attempts remain, and becomes FAILED only once attempts are
+    # truly exhausted (DEFAULT_MAX_ATTEMPTS). Each iteration force-sets
+    # NextRetryAt to NOW() to skip waiting out the real backoff delay
+    # between attempts -- the backoff VALUE itself is already covered by
+    # test_paper_metadata_job_queue.py's own CompletionTests.
+    # ------------------------------------------------------------------
+    user8 = create_user(tenant_a)
+    job8_id, _ = insert_job(tenant_a, user8, f"{MARKER_DOI_PREFIX}t8", queue.STATUS_QUEUED)
+    statuses_seen = []
+    with patch.object(svc, 'paper_metadata_by_doi', side_effect=ProviderTransientError("timed out")):
+        for _attempt_num in range(queue.DEFAULT_MAX_ATTEMPTS):
+            cur.execute('UPDATE "PaperMetadataJob" SET "NextRetryAt" = NOW() WHERE "JobID" = %s', (job8_id,))
+            conn.commit()
+            req = make_get_request(rf, f'/api/paper-metadata/jobs/{job8_id}/', {}, FakeUser(user8, tenant_a))
+            resp8 = views.get_job(req, job8_id)
+            statuses_seen.append(resp8.data.get('status'))
+
+    t8_pass = (
+        statuses_seen[:-1] == [queue.STATUS_QUEUED] * (queue.DEFAULT_MAX_ATTEMPTS - 1)
+        and statuses_seen[-1] == queue.STATUS_FAILED
+    )
+    results['8_sustained_transient_failure_retried_then_failed_at_max_attempts'] = t8_pass
+    print(f"\nTest 8 (sustained transient failure, retry-then-exhaust): statuses_seen={statuses_seen} "
+          f"-> {'PASS' if t8_pass else 'FAIL'}")
+
     conn.commit()
 
     # ------------------------------------------------------------------

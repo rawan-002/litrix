@@ -42,11 +42,38 @@ logger = logging.getLogger(__name__)
 class ProviderTransientError(Exception):
     """Phase 3.3: raised by _request_json() (only when its
     `raise_on_transient=True`, which only paper_metadata_by_doi()'s own
-    call path opts into) for a network-level exception or an HTTP 5xx
-    response -- a failure where retrying later is expected to behave
-    differently, unlike a clean "no data for this DOI" outcome. Never
-    raised for any pre-existing caller (paper_by_doi(), the two
-    title-match helpers) -- their "never raises" contract is unchanged."""
+    call path opts into) for a network-level exception, an HTTP 429, or
+    an HTTP 5xx response -- a failure where retrying later is expected to
+    behave differently, unlike a clean "no data for this DOI" outcome.
+    Never raised for any pre-existing caller (paper_by_doi(), the two
+    title-match helpers) -- their "never raises" contract is unchanged.
+
+    `retry_after` (optional, seconds) carries a 429 response's own
+    Retry-After header when present and parseable as a plain integer
+    (the HTTP-date form of that header is deliberately not parsed --
+    out of scope, and `None` here just means "use the existing bounded-
+    exponential backoff instead", never an error). paper_metadata_by_doi()
+    propagates the LARGER of its two providers' values (conservative: if
+    either one asked for a longer wait, honor that one) when it has to
+    re-raise after both providers fail transiently."""
+    def __init__(self, message, retry_after: Optional[int] = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _parse_retry_after_seconds(value: Optional[str]) -> Optional[int]:
+    """Parses a Retry-After header's plain-integer-seconds form only (the
+    overwhelmingly common one for CrossRef/OpenAlex 429s) -- the
+    HTTP-date alternative form is deliberately not parsed; returns None
+    for either a missing header or a value that isn't a plain integer,
+    which the caller treats identically to "no hint given"."""
+    if not value:
+        return None
+    try:
+        seconds = int(str(value).strip())
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
 
 
 # -----------------------------------------------------------------------------
@@ -110,19 +137,21 @@ def _request_json(url: str, params=None, timeout: int = REQUEST_TIMEOUT,
     helpers below still swallow everything to None exactly as before).
 
     When `raise_on_transient=True`, a TRANSIENT failure -- a network-level
-    exception (timeout, connection error, ...) or an HTTP 5xx response --
-    raises ProviderTransientError instead of returning None. A CLEAN "no
-    data" outcome (4xx, or a 200 whose body isn't parseable JSON) still
-    returns None either way -- only paper_metadata_by_doi() (via
+    exception (timeout, connection error, ...), an HTTP 429 (rate
+    limited -- Phase 3.3 follow-up correction: previously NOT treated as
+    transient, which let two 429s masquerade as a genuine NOT_FOUND), or
+    an HTTP 5xx response -- raises ProviderTransientError instead of
+    returning None. A CLEAN "no data" outcome (any OTHER non-200 status,
+    or a 200 whose body isn't parseable JSON) still returns None either
+    way -- only paper_metadata_by_doi() (via
     _paper_from_crossref()/_paper_from_openalex()'s own same-named,
     same-default param) opts into this, specifically so its caller
     (paper_metadata_service.process_job_inline() / this project's worker,
     process_paper_metadata_jobs.py) can tell "the provider(s) genuinely
-    have nothing for this DOI" (NOT_FOUND, Phase 3.3 correction: now
-    terminal, never retried) apart from "a provider call itself failed"
-    (LOOKUP_EXCEPTION, via the existing generic exception catch at both
-    call sites -- still retried with backoff, exactly as before this
-    phase).
+    have nothing for this DOI" (NOT_FOUND, terminal, never retried) apart
+    from "a provider call itself failed" (LOOKUP_EXCEPTION, via the
+    existing generic exception catch at both call sites -- retried with
+    backoff).
 
     `timeout` (Phase 3.3 addition, pure/optional -- defaults to the
     module's own REQUEST_TIMEOUT, so every pre-existing caller that omits
@@ -137,9 +166,10 @@ def _request_json(url: str, params=None, timeout: int = REQUEST_TIMEOUT,
         if raise_on_transient:
             raise ProviderTransientError(str(exc)) from exc
         return None
-    if raise_on_transient and 500 <= r.status_code < 600:
+    if raise_on_transient and (r.status_code == 429 or 500 <= r.status_code < 600):
         logger.debug("HTTP %s (transient) on %s", r.status_code, url)
-        raise ProviderTransientError(f"HTTP {r.status_code}")
+        retry_after = _parse_retry_after_seconds(r.headers.get("Retry-After")) if r.status_code == 429 else None
+        raise ProviderTransientError(f"HTTP {r.status_code}", retry_after=retry_after)
     if r.status_code != 200:
         logger.debug("HTTP %s on %s", r.status_code, url)
         return None
@@ -513,6 +543,22 @@ def _has_value(v) -> bool:
     return True
 
 
+def _safe_provider_call(fn, doi, timeout):
+    """Calls `fn` (one of _paper_from_crossref/_paper_from_openalex) with
+    raise_on_transient=True, catching ProviderTransientError LOCALLY --
+    Phase 3.3 follow-up correction: each provider gets its own,
+    INDEPENDENT chance; a transient failure on one must never prevent
+    the other from being tried, and must never discard data the other
+    one already returned. Returns (result_or_None, transient_error_or_None)
+    -- the caller decides what the combination of both calls' outcomes
+    means (usable data wins outright; otherwise transient beats clean
+    "no data", since only a transient failure justifies a retry)."""
+    try:
+        return fn(doi, timeout=timeout, raise_on_transient=True), None
+    except ProviderTransientError as exc:
+        return None, exc
+
+
 def paper_metadata_by_doi(doi: str, timeout: int = REQUEST_TIMEOUT) -> Optional[dict]:
     """Full metadata lookup for the DOI-based-submission workflow (Phase 2).
 
@@ -538,28 +584,43 @@ def paper_metadata_by_doi(doi: str, timeout: int = REQUEST_TIMEOUT) -> Optional[
     response cycle -- see that function's own docstring for the exact
     value and the worst-case total it implies.
 
-    Returns None only if neither provider produces a usable paper -- a
-    CLEAN "no data" outcome from both (Phase 3.3 correction: this is the
-    one and only case the caller should treat as NOT_FOUND and never
-    retry). Raises ProviderTransientError (Phase 3.3 addition -- see
-    _request_json()'s own docstring) for a network-level failure or an
-    HTTP 5xx from either provider, instead of silently returning None
-    for it the way paper_by_doi() still does -- the caller (this
-    project's worker, process_paper_metadata_jobs.py, and
-    paper_metadata_service.process_job_inline()) already wraps this
-    whole call in a generic `except Exception`, so this is NOT a new
-    try/except either caller needs to add; it only changes WHICH error
-    code/retry decision that existing catch now correctly leads to
-    (LOOKUP_EXCEPTION, retried with backoff -- unchanged) versus a clean
-    None return (NOT_FOUND, now terminal -- see complete_job_failure()'s
-    own `retryable` param).
+    Phase 3.3 follow-up correction -- the two providers are now called
+    INDEPENDENTLY (via _safe_provider_call() above), each one's own
+    transient failure caught and remembered locally rather than
+    propagating immediately:
+      - If EITHER provider returns usable data, that data is returned
+        (merged exactly as documented above) -- a transient failure on
+        the OTHER call (most commonly the OpenAlex gap-fill after a good
+        CrossRef hit, but symmetric: a CrossRef timeout no longer blocks
+        trying OpenAlex as the fallback either) just leaves those fields
+        unfilled. NOTHING is ever raised in this case -- good data is
+        never discarded because of an unrelated failure.
+      - If NEITHER call returns usable data, but AT LEAST ONE of them
+        failed transiently (rather than answering definitively), raises
+        ProviderTransientError -- the caller retries with backoff, since
+        a different outcome is plausible later. The two providers' own
+        `retry_after` values (set only for a 429 with a parseable
+        Retry-After header) are combined by taking the LARGER one, if
+        either is present.
+      - If NEITHER call returns usable data AND BOTH answered
+        definitively (a clean 404, or a 200 with no usable fields),
+        returns None -- the one and only case the caller should treat as
+        NOT_FOUND and never retry (see complete_job_failure()'s own
+        `retryable` param).
+
+    Neither caller (this project's worker, process_paper_metadata_jobs.py,
+    and paper_metadata_service.process_job_inline()) needs a new
+    try/except of its own for any of this -- both already wrap this
+    whole call in a generic `except Exception`; this function only
+    changes WHICH of the three outcomes above that existing catch (or
+    its absence, for a clean return) now correctly leads to.
 
     Otherwise returns a dict with every _METADATA_FIELDS key, 'source'
     (this paper's primary provider), and 'field_sources' --
     {field_name: 'CrossRef'|'OpenAlex'} for every field with a genuine
     value, so a caller can display per-field provenance, not just a
     single overall source."""
-    crossref = _paper_from_crossref(doi, timeout=timeout, raise_on_transient=True)
+    crossref, crossref_transient = _safe_provider_call(_paper_from_crossref, doi, timeout)
     has_crossref = bool(crossref) and (crossref.get("journal") or crossref.get("issn"))
 
     if has_crossref:
@@ -568,7 +629,11 @@ def paper_metadata_by_doi(doi: str, timeout: int = REQUEST_TIMEOUT) -> Optional[
 
         missing = [f for f in _METADATA_FIELDS if not _has_value(merged.get(f))]
         if missing:
-            openalex = _paper_from_openalex(doi, timeout=timeout, raise_on_transient=True)
+            # A transient failure HERE (the gap-fill call) is deliberately
+            # swallowed, not remembered -- CrossRef already gave us
+            # usable data, so this whole function returns successfully
+            # either way; there is nothing to retry for.
+            openalex, _openalex_transient_unused = _safe_provider_call(_paper_from_openalex, doi, timeout)
             if openalex:
                 for f in missing:
                     if _has_value(openalex.get(f)):
@@ -578,14 +643,23 @@ def paper_metadata_by_doi(doi: str, timeout: int = REQUEST_TIMEOUT) -> Optional[
         merged["field_sources"] = field_sources
         return merged
 
-    # CrossRef had nothing usable at all -- full OpenAlex fallback.
-    openalex = _paper_from_openalex(doi, timeout=timeout, raise_on_transient=True)
+    # CrossRef had nothing usable -- full OpenAlex fallback, tried
+    # regardless of whether CrossRef failed transiently or answered
+    # definitively (OpenAlex gets its own independent chance either way).
+    openalex, openalex_transient = _safe_provider_call(_paper_from_openalex, doi, timeout)
     if openalex and (openalex.get("journal") or openalex.get("issn")):
         openalex["field_sources"] = {
             f: "OpenAlex" for f in _METADATA_FIELDS if _has_value(openalex.get(f))
         }
         return openalex
 
+    if crossref_transient or openalex_transient:
+        retry_afters = [e.retry_after for e in (crossref_transient, openalex_transient)
+                         if e is not None and e.retry_after is not None]
+        raise ProviderTransientError(
+            "neither provider returned usable data and at least one failed transiently",
+            retry_after=max(retry_afters) if retry_afters else None,
+        )
     return None
 
 

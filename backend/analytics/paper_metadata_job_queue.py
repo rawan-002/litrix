@@ -258,7 +258,8 @@ def complete_job_success(cur, job_id: int, result_payload: dict, provider_used: 
 
 
 def complete_job_failure(cur, job_id: int, attempts: int, max_attempts: int,
-                          error_code: str, error_message: str, retryable: bool = True) -> bool:
+                          error_code: str, error_message: str, retryable: bool = True,
+                          retry_after_seconds: Optional[int] = None) -> bool:
     """Marks a RUNNING job FAILED (attempts exhausted, OR -- Phase 3.3
     addition -- `retryable=False`) or QUEUED again with a backed-off
     NextRetryAt (attempts remain AND `retryable` is left at its default).
@@ -275,9 +276,16 @@ def complete_job_failure(cur, job_id: int, attempts: int, max_attempts: int,
     (no provider has any data for this DOI; a bounded-exponential-backoff
     retry would just ask the same providers the same question again, no
     different outcome expected) but deliberately NOT for LOOKUP_EXCEPTION
-    or any transient failure (timeout, connection error, HTTP 5xx -- see
-    lookups.core.ProviderTransientError) -- those keep the existing
-    attempts-remain-vs-exhausted branching exactly as before this phase."""
+    or any transient failure (timeout, connection error, HTTP 429/5xx --
+    see lookups.core.ProviderTransientError) -- those keep the existing
+    attempts-remain-vs-exhausted branching exactly as before this phase.
+
+    `retry_after_seconds` (Phase 3.3 follow-up addition, optional --
+    ignored entirely when retryable is False or attempts are exhausted,
+    and every pre-existing caller omits it, so compute_backoff_seconds()'s
+    own bounded-exponential delay is unaffected by default) lets a caller
+    honor a 429 response's own Retry-After hint instead of the generic
+    backoff -- see lookups.core.ProviderTransientError.retry_after."""
     safe_message = (error_message or "")[:500]
     if not retryable or attempts >= max_attempts:
         cur.execute(
@@ -289,7 +297,7 @@ def complete_job_failure(cur, job_id: int, attempts: int, max_attempts: int,
             (error_code, safe_message, job_id),
         )
     else:
-        delay = compute_backoff_seconds(attempts)
+        delay = retry_after_seconds if retry_after_seconds is not None else compute_backoff_seconds(attempts)
         cur.execute(
             f'''UPDATE "PaperMetadataJob"
                 SET "Status" = '{STATUS_QUEUED}',
