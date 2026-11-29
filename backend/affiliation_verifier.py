@@ -137,6 +137,19 @@ ALBAHA_IDENTIFIERS = [
 #          no-DOI title resolution, decision_basis + evidence_trail, Strict/Perf.
 VERIFIER_VERSION = '3.0.0'
 
+# Phase 3.4 Slice 1: a SEPARATE, non-resume audit marker, bumped whenever the
+# DECISION LOGIC changes without bumping VERIFIER_VERSION itself. Deliberately
+# NEVER read by fetch_pending_papers()'s resume clause (that stays keyed on
+# verifier_version only) — bumping this must never retrigger the sync chain's
+# automatic resume-based mass re-verify (accounts/sync_views.py's two
+# `--apply --source {Scholar,OpenAlex}` steps, 1800s timeout each, no
+# --limit/--years, so "version mismatch" there would re-pick the ENTIRE
+# historical backlog, not just the new rows a scrape just inserted). Lets an
+# operator find exactly which rows were decided by this fix via
+# `VerificationDetails->>'logic_revision'`, independent of the resume
+# mechanism.
+LOGIC_REVISION = '3.0.0-r1'
+
 # Logging
 logging.basicConfig(
     format='%(asctime)s [%(levelname)s] %(message)s',
@@ -146,12 +159,46 @@ logging.basicConfig(
 log = logging.getLogger('verifier')
 
 
+# Phase 3.4 Slice 1: real OpenAlex/Crossref records sometimes spell
+# "Al-Baha" with a Unicode dash variant (U+2010 HYPHEN, U+2011 NON-BREAKING
+# HYPHEN, U+2012 FIGURE DASH, U+2013 EN DASH, U+2014 EM DASH, U+2015
+# HORIZONTAL BAR, U+2212 MINUS SIGN) or a non-ASCII space (NBSP and the
+# various fixed-width Unicode spaces) instead of a plain ASCII '-' or ' ' --
+# the existing `[\s\-]?` pattern class only recognizes the ASCII forms, so
+# those records were silently missed. Normalize both to their ASCII
+# equivalents, then apply NFKC (handles remaining compatibility variants --
+# accents, ligatures, fullwidth forms) before matching.
+# Built from explicit codepoints (never a literal Unicode character typed
+# directly into this source file) -- precisely so no lookalike character
+# can hide in this file the same way one hid in the affiliation records
+# this fix targets.
+_DASH_CODEPOINTS = [0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212]
+_DASH_TO_HYPHEN = str.maketrans({chr(c): '-' for c in _DASH_CODEPOINTS})
+_SPACE_CODEPOINTS = [
+    0x00a0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006,
+    0x2007, 0x2008, 0x2009, 0x200a, 0x202f, 0x205f, 0x3000,
+]
+_SPACE_TO_ASCII_SPACE = str.maketrans({chr(c): ' ' for c in _SPACE_CODEPOINTS})
+
+
+def _normalize_for_albaha_match(text: str) -> str:
+    """Dash/space Unicode-variant normalization + NFKC, applied before
+    Al-Baha pattern matching. Order matters: NFKC alone does NOT fold the
+    dash variants (U+2010-U+2015, U+2212) to ASCII '-' -- Unicode treats
+    them as canonically distinct from U+002D -- so they need an explicit
+    translation first; most Unicode spaces DO have an NFKC compatibility
+    decomposition to U+0020, but the explicit translation is kept too so
+    this doesn't silently depend on that decomposition staying as-is."""
+    text = text.translate(_DASH_TO_HYPHEN).translate(_SPACE_TO_ASCII_SPACE)
+    return unicodedata.normalize('NFKC', text)
+
+
 def detect_albaha_in_text(text: Optional[str]) -> Optional[str]:
     """Return the matched substring if Al-Baha is detected, else None.
     Short-circuits on the first match to stay cheap."""
     if not text:
         return None
-    text_lower = text.lower()
+    text_lower = _normalize_for_albaha_match(text).lower()
     for pat in ALBAHA_NAME_PATTERNS:
         m = re.search(pat, text_lower)
         if m:
@@ -195,16 +242,25 @@ def verify_via_openalex(doi: str) -> tuple[Optional[bool], dict[str, Any]]:
         return None, {'tier': 'openalex', 'reason': 'openalex_no_authorships'}
 
     # Tier B may DECIDE "not Al-Baha" only when the affiliation data is COMPLETE
-    # — every author carries an institution. OpenAlex copies affiliations from
-    # Crossref/publishers (it doesn't invent them), so a complete author×
-    # institution list with no Al-Baha is a strong signal. If ANY author has no
-    # institution the data is partial -> inconclusive (None), never a verdict.
+    # — every author carries SOME affiliation data, either a resolved
+    # institutions[] entry or a raw_affiliation_strings[] entry (Phase 3.4
+    # Slice 1: OpenAlex sometimes fails to resolve an author's raw string to
+    # a known institution — e.g. "Faculty of Computing and Information,
+    # Al-Baha University" never got linked to institutions[] for PaperID
+    # 7960/6099's OpenAlex records — so institutions[] alone understates
+    # completeness and, worse, understates evidence: the raw string itself
+    # may already name Al-Baha even though institutions[] doesn't). OpenAlex
+    # copies affiliations from Crossref/publishers (it doesn't invent them),
+    # so a complete author×affiliation-data list with no Al-Baha is a strong
+    # signal. If ANY author has neither, the data is partial -> inconclusive
+    # (None), never a verdict.
     n_authors = len(authorships)
-    n_with_inst = 0
+    n_with_data = 0
     for auth in authorships:
         insts = auth.get('institutions') or []
-        if insts:
-            n_with_inst += 1
+        raw_strings = [s for s in (auth.get('raw_affiliation_strings') or []) if s and s.strip()]
+        if insts or raw_strings:
+            n_with_data += 1
         author_name = (auth.get('author') or {}).get('display_name', '')
         for inst in insts:
             inst_name = inst.get('display_name', '') or ''
@@ -220,15 +276,24 @@ def verify_via_openalex(doi: str) -> tuple[Optional[bool], dict[str, Any]]:
                     'country':             country,
                     'matched_substring':   match,
                 }
+        for raw in raw_strings:
+            match = detect_albaha_in_text(raw)
+            if match:
+                return True, {
+                    'tier': 'openalex',
+                    'matched_author':          author_name,
+                    'matched_raw_affiliation': raw,
+                    'matched_substring':       match,
+                }
 
-    if not (n_authors > 0 and n_with_inst == n_authors):
+    if not (n_authors > 0 and n_with_data == n_authors):
         return None, {'tier': 'openalex', 'reason': 'openalex_incomplete_affiliations',
-                      'authors': n_authors, 'authors_with_institution': n_with_inst}
+                      'authors': n_authors, 'authors_with_institution': n_with_data}
     return False, {
         'tier': 'openalex',
         'reason': 'no_albaha_complete_affiliations',
         'authors': n_authors,
-        'authors_with_institution': n_with_inst,
+        'authors_with_institution': n_with_data,
     }
 
 
@@ -896,6 +961,7 @@ def _result(verified, source, confidence, detail, trail,
             'official_source': official,
             'confidence':      confidence,
             'verifier_version': VERIFIER_VERSION,
+            'logic_revision':   LOGIC_REVISION,
             'evidence_trail':  trail,
         },
     }
@@ -999,11 +1065,22 @@ def verify_paper(
     """Authority-weighted verification.
 
     Phase A — AUTHORITATIVE (publisher page / IEEE render / PDF): decisive.
-      first TRUE  -> TRUE ; a structured-but-no-Al-Baha -> FALSE.
-    Phase B — SUPPORTING (OpenAlex / Crossref): consulted only when no official
-      source produced a verdict. A supporting Al-Baha match -> TRUE at LOWER
-      confidence; a supporting negative is EVIDENCE only, never a final FALSE
-      (a mediated DB being incomplete must never exclude a paper) -> stays NULL.
+      first TRUE -> TRUE; a structured-OR-full-text-miss negative -> FALSE,
+      UNLESS Phase B finds an explicit override (see below).
+    Phase B — SUPPORTING (OpenAlex / Crossref): consulted whenever Phase A
+      did not produce a positive — i.e. both when Phase A was silent AND
+      when Phase A produced a negative (Phase 3.4 Slice 1). An explicit
+      supporting Al-Baha match (an OpenAlex raw_affiliation_strings/
+      institution match, or a Crossref affiliation match):
+        - overrides an authoritative negative -> TRUE, confidence
+          'supporting_override', details.conflict=True,
+          details.overridden_negative={tier, reason};
+        - otherwise (no authoritative verdict at all) -> TRUE at the lower
+          'fallback' confidence, same as before.
+      A supporting negative or "incomplete" (None) NEVER overrides an
+      authoritative FALSE, and never becomes a final FALSE on its own
+      unless Phase A was silent (same "mediated DB being incomplete must
+      never exclude a paper" rule as before).
 
     A single forced tier (--tier X) is run standalone (native verdict) for
     debugging one source.
@@ -1051,15 +1128,17 @@ def verify_paper(
     if auth_positive:
         t0, ev0 = auth_positive[0]
         return _result(True, t0, 'authoritative', ev0, trail, decision_basis=t0, official=True)
-    if auth_negative:
-        t0, ev0 = auth_negative[0]
-        return _result(False, t0, 'authoritative', ev0, trail, decision_basis=t0, official=True)
 
-    # --- Phase B: FALLBACK — OpenAlex / Crossref may DECIDE, but only on
-    # COMPLETE affiliation data (the tier functions already return False only
-    # when every author carries an affiliation; partial -> None). Tier A always
-    # wins; this runs only when no official source gave a verdict. Confidence is
-    # 'fallback' (below authoritative, well above NULL).
+    # --- Phase B: SUPPORTING — OpenAlex / Crossref. Now ALWAYS consulted
+    # whenever no authoritative POSITIVE exists, not only when Phase A was
+    # entirely silent (Phase 3.4 Slice 1 fix: root cause #1 — an
+    # authoritative negative used to `return` immediately, right above,
+    # before this loop ever ran, so a structured-but-wrong or full-text-miss
+    # authoritative FALSE could never be caught even when OpenAlex/Crossref
+    # plainly carried the Al-Baha affiliation — see PaperID 7960/6099).
+    # COMPLETE affiliation data is still required to DECIDE a fallback
+    # negative (the tier functions already return False only when every
+    # author carries affiliation data; partial -> None).
     fb_positive: list = []
     fb_negative: list = []
     for t in SUPPORTING_TIERS:
@@ -1069,6 +1148,35 @@ def verify_paper(
             fb_positive.append((t, ev))
         elif v is False:                    # complete affiliations, no Al-Baha
             fb_negative.append((t, ev))
+
+    if auth_negative:
+        t0, ev0 = auth_negative[0]
+        if fb_positive:
+            # OVERRIDE: an authoritative tier said "no Al-Baha" (structured
+            # or full-text-miss — this applies to both) but a supporting
+            # tier found an EXPLICIT Al-Baha match (an OpenAlex
+            # raw_affiliation_strings/institution match, or a Crossref
+            # affiliation match). Only an explicit match may override —
+            # "incomplete" or None from a supporting tier never does (that
+            # case falls through to the unchanged `return` below).
+            ft0, fev0 = fb_positive[0]
+            override_detail = {
+                **fev0,
+                'conflict': True,
+                'overridden_negative': {'tier': t0, 'reason': ev0.get('reason')},
+            }
+            return _result(
+                True, ft0, 'supporting_override', override_detail, trail,
+                decision_basis=f'{ft0}_albaha_match_overrides_{t0}', official=False,
+            )
+        # No explicit supporting override — the authoritative FALSE stands,
+        # exactly as before. `trail` still carries the supporting tiers'
+        # own evidence (consulted above) for a fully auditable record.
+        return _result(False, t0, 'authoritative', ev0, trail, decision_basis=t0, official=True)
+
+    # Phase A was entirely silent (no positive, no negative) — original
+    # fallback behavior, unchanged. Confidence is 'fallback' (below
+    # authoritative, well above NULL).
     if fb_positive:
         t0, ev0 = fb_positive[0]
         return _result(True, t0, 'fallback', ev0, trail,
@@ -1115,6 +1223,7 @@ def fetch_pending_papers(
     department_id: Optional[int] = None,
     attributed_only: bool = False,
     all_years: bool = False,
+    only_status: Optional[str] = None,
 ) -> list[dict]:
     """
     Selects papers needing verification.
@@ -1129,6 +1238,14 @@ def fetch_pending_papers(
       - department_id: restrict to papers authored by a researcher whose
         CURRENT position is in this DepartmentID (department-level run —
         matches the dashboard's department scoping exactly)
+      - only_status: 'false' | 'null' | 'pending' (Phase 3.4 Slice 1) — an
+        INDEPENDENT, orthogonal filter on the paper's CURRENT verification
+        status, ANDed with every other clause including resume/re_verify.
+        Lets an operator target exactly today's known-bad backlog (e.g.
+        `--re-verify --only-status false`) without touching the resume
+        mechanism or VERIFIER_VERSION. None (the default — never passed by
+        the sync chain, accounts/sync_views.py) leaves the WHERE clause
+        completely unchanged from before this slice.
     """
     where = ['1=1']
     params: list[Any] = []
@@ -1159,6 +1276,14 @@ def fetch_pending_papers(
         where.append(
             'EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID")'
         )
+
+    if only_status == 'false':
+        where.append('rp."AffiliationVerified" = FALSE')
+    elif only_status == 'null':
+        where.append('rp."AffiliationVerified" IS NULL')
+    elif only_status == 'pending':
+        where.append('rp."VerificationSource" = %s')
+        params.append('pending-review')
 
     if retry_pending:
         # Special path: pick up only the papers Tier 3 (PDF) couldn't resolve.
@@ -1233,6 +1358,7 @@ def update_paper_verification(
                 WHERE "PaperID" = %s
                 ''',
                 [json.dumps({'verifier_version': VERIFIER_VERSION,
+                             'logic_revision': LOGIC_REVISION,
                              'reverify': 'inconclusive_kept_existing'},
                             ensure_ascii=False),
                  paper_id],
@@ -1344,6 +1470,7 @@ def cmd_verify(conn, args):
         department_id=getattr(args, 'department', None),
         attributed_only=getattr(args, 'attributed', False),
         all_years=getattr(args, 'all_years', False),
+        only_status=getattr(args, 'only_status', None),
     )
     log.info(f'Fetched {len(papers)} pending papers')
     if not papers:
@@ -1484,6 +1611,15 @@ def main():
                         help='Re-run on ALL papers (overrides --resume)')
     parser.add_argument('--retry-pending', action='store_true',
                         help='Only retry papers that were previously marked pending-review')
+    parser.add_argument('--only-status', choices=['false', 'null', 'pending'], default=None,
+                        help='Restrict to papers currently in this verification status: '
+                             '"false" = AffiliationVerified = FALSE, "null" = '
+                             'AffiliationVerified IS NULL, "pending" = VerificationSource '
+                             '= pending-review. Independent of --resume/--re-verify (ANDed '
+                             'with them) — e.g. `--re-verify --only-status false` targets '
+                             'exactly today\'s known-bad backlog without touching resume. '
+                             'Default (omitted) leaves selection unchanged — the sync chain '
+                             '(accounts/sync_views.py) never passes this flag.')
     # Year scope: --years and --all-years are mutually exclusive so a
     # contradictory `--all-years --years 2025` FAILS LOUDLY instead of one
     # silently winning. Omitting BOTH = the maintenance default (every paper).

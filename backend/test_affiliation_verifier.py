@@ -1,0 +1,382 @@
+"""Phase 3.4 Slice 1 -- mocked tests for affiliation_verifier.py's accuracy
+fix: Unicode dash/space normalization in detect_albaha_in_text(), OpenAlex
+raw_affiliation_strings scanning in verify_via_openalex(), the Phase A/
+Phase B supporting-tier-override rule in verify_paper(), the new
+--only-status CLI filter in fetch_pending_papers(), and the logic_revision
+audit marker.
+
+No network, no DB. DATABASE_URL is set to a dummy DSN BEFORE importing the
+module under test, so its module-level DB_KWARGS setup takes the
+DATABASE_URL branch and never calls django.setup() or reads .env (same
+hard requirement as the rest of this phase). Every HTTP call and every
+tier function is mocked -- the real network functions are never invoked.
+
+Run: cd backend && python -m unittest test_affiliation_verifier -v
+"""
+import os
+import sys
+import unittest
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault('DATABASE_URL', 'postgresql://test@[::1]:5433/litrix_mt_test')
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import affiliation_verifier as av  # noqa: E402
+
+
+class DetectAlbahaUnicodeNormalizationTests(unittest.TestCase):
+    """detect_albaha_in_text() -- Unicode dash/space normalization."""
+
+    def test_u2010_hyphen_variant_matches(self):
+        # "Al‐Baha University" -- U+2010 HYPHEN instead of ASCII '-'.
+        text = 'Faculty of Computing, Al‐Baha University, Saudi Arabia'
+        self.assertIsNotNone(av.detect_albaha_in_text(text))
+
+    def test_u2013_en_dash_variant_matches(self):
+        # "Al–Baha University" -- U+2013 EN DASH instead of ASCII '-'.
+        text = 'Faculty of Computing, Al–Baha University, Saudi Arabia'
+        self.assertIsNotNone(av.detect_albaha_in_text(text))
+
+    def test_u2212_minus_sign_variant_matches(self):
+        text = 'Al−Baha University'
+        self.assertIsNotNone(av.detect_albaha_in_text(text))
+
+    def test_nbsp_space_variant_matches(self):
+        # NBSP (U+00A0) between "Al-Baha" and "University".
+        text = 'Al-Baha University'
+        self.assertIsNotNone(av.detect_albaha_in_text(text))
+
+    def test_plain_ascii_still_matches_unchanged(self):
+        self.assertIsNotNone(av.detect_albaha_in_text('Al-Baha University, Saudi Arabia'))
+
+    def test_unrelated_text_still_none(self):
+        self.assertIsNone(av.detect_albaha_in_text('Harvard University, USA'))
+
+    def test_empty_and_none_text(self):
+        self.assertIsNone(av.detect_albaha_in_text(''))
+        self.assertIsNone(av.detect_albaha_in_text(None))
+
+
+def _authorship(name, institutions=None, raw_affiliation_strings=None):
+    return {
+        'author': {'display_name': name},
+        'institutions': institutions or [],
+        'raw_affiliation_strings': raw_affiliation_strings or [],
+    }
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, json_data=None):
+        self.status_code = status_code
+        self._json_data = json_data or {}
+
+    def json(self):
+        return self._json_data
+
+
+class VerifyViaOpenAlexRawAffiliationTests(unittest.TestCase):
+    """verify_via_openalex() -- raw_affiliation_strings scanning (change 2)."""
+
+    @patch('affiliation_verifier.requests.get')
+    def test_raw_affiliation_string_match_returns_true_with_evidence(self, mock_get):
+        # PaperID 7960's real shape: institutions[] empty, but
+        # raw_affiliation_strings carries the Al-Baha text verbatim.
+        mock_get.return_value = _FakeResponse(200, {
+            'authorships': [_authorship(
+                'Jane Doe',
+                institutions=[],
+                raw_affiliation_strings=[
+                    'Faculty of computing and information , Al-Baha University , '
+                    'Al-Aqiq , Saudi Arabia,',
+                ],
+            )],
+        })
+        verified, ev = av.verify_via_openalex('10.1/x')
+        self.assertTrue(verified)
+        self.assertEqual(ev['tier'], 'openalex')
+        self.assertEqual(ev['matched_author'], 'Jane Doe')
+        self.assertIn('Al-Baha', ev['matched_raw_affiliation'])
+        self.assertTrue(ev['matched_substring'])
+
+    @patch('affiliation_verifier.requests.get')
+    def test_raw_affiliation_string_counts_toward_completeness_no_match_is_false(self, mock_get):
+        # Every author has SOME affiliation data (raw string, no resolved
+        # institution) and none mentions Al-Baha -> complete, decisive FALSE.
+        mock_get.return_value = _FakeResponse(200, {
+            'authorships': [
+                _authorship('A', raw_affiliation_strings=['MIT, USA']),
+                _authorship('B', raw_affiliation_strings=['Stanford University, USA']),
+            ],
+        })
+        verified, ev = av.verify_via_openalex('10.1/x')
+        self.assertFalse(verified)
+        self.assertEqual(ev['reason'], 'no_albaha_complete_affiliations')
+        self.assertEqual(ev['authors_with_institution'], 2)
+
+    @patch('affiliation_verifier.requests.get')
+    def test_author_with_neither_institution_nor_raw_string_is_incomplete(self, mock_get):
+        mock_get.return_value = _FakeResponse(200, {
+            'authorships': [
+                _authorship('A', raw_affiliation_strings=['MIT, USA']),
+                _authorship('B'),  # neither institutions nor raw strings
+            ],
+        })
+        verified, ev = av.verify_via_openalex('10.1/x')
+        self.assertIsNone(verified)
+        self.assertEqual(ev['reason'], 'openalex_incomplete_affiliations')
+
+    @patch('affiliation_verifier.requests.get')
+    def test_institution_match_still_works_unchanged(self, mock_get):
+        mock_get.return_value = _FakeResponse(200, {
+            'authorships': [_authorship(
+                'Jane Doe',
+                institutions=[{'display_name': 'Al-Baha University', 'ror': '', 'country_code': 'SA'}],
+            )],
+        })
+        verified, ev = av.verify_via_openalex('10.1/x')
+        self.assertTrue(verified)
+        self.assertEqual(ev['matched_institution'], 'Al-Baha University')
+
+
+def _tier_result(verified, **extra):
+    """Build a (verified, evidence) tuple as _run_tier would return it."""
+    ev = dict(extra)
+    return verified, ev
+
+
+class VerifyPaperSupportingOverrideTests(unittest.TestCase):
+    """verify_paper() -- the Phase A/Phase B override rule (change 3)."""
+
+    def _run(self, side_effects, mode='strict', doi='10.1/x'):
+        """side_effects: dict tier_name -> (verified, evidence_extra)."""
+        def fake_run_tier(tier_name, doi_arg):
+            v, extra = side_effects.get(tier_name, (None, {'reason': 'not_mocked'}))
+            ev = {**extra, 'tier': tier_name}
+            return v, ev
+        with patch('affiliation_verifier._run_tier', side_effect=fake_run_tier):
+            return av.verify_paper(paper_id=1, doi=doi, source='Scholar', mode=mode)
+
+    def test_structured_false_plus_openalex_raw_match_is_supporting_override(self):
+        # PaperID 6099's shape: publisher_html says structured no-Al-Baha,
+        # OpenAlex carries the raw affiliation string.
+        result = self._run({
+            'publisher_html': (False, {'reason': 'structured_affiliation_no_albaha'}),
+            'pdf':             (None,  {'reason': 'no_oa_pdf_available'}),
+            'openalex':        (True,  {'matched_author': 'J', 'matched_raw_affiliation': 'Al-Baha University',
+                                         'matched_substring': 'al-baha univ'}),
+            'crossref':        (None,  {'reason': 'crossref_not_found'}),
+        })
+        self.assertTrue(result['verified'])
+        self.assertEqual(result['verification_source'], 'openalex')
+        self.assertEqual(result['details']['confidence'], 'supporting_override')
+        self.assertTrue(result['details']['conflict'])
+        self.assertEqual(result['details']['overridden_negative'],
+                          {'tier': 'publisher_html', 'reason': 'structured_affiliation_no_albaha'})
+        self.assertIn('Al-Baha University', result['details']['matched_raw_affiliation'])
+
+    def test_full_text_miss_plus_openalex_match_is_also_supporting_override(self):
+        # PaperID 7960's shape: pdf tier is a FULL-TEXT miss (pdf_no_albaha),
+        # not structured -- the override rule applies to BOTH kinds of
+        # authoritative negative, per explicit approval.
+        result = self._run({
+            'publisher_html': (None,  {'reason': 'html_http_403'}),
+            'pdf':             (False, {'reason': 'pdf_no_albaha'}),
+            'openalex':        (True,  {'matched_author': 'J', 'matched_raw_affiliation': 'Al-Baha University',
+                                         'matched_substring': 'al-baha univ'}),
+            'crossref':        (None,  {'reason': 'crossref_not_found'}),
+        })
+        self.assertTrue(result['verified'])
+        self.assertEqual(result['details']['confidence'], 'supporting_override')
+        self.assertTrue(result['details']['conflict'])
+        self.assertEqual(result['details']['overridden_negative']['tier'], 'pdf')
+        self.assertEqual(result['details']['overridden_negative']['reason'], 'pdf_no_albaha')
+
+    def test_crossref_match_can_also_override(self):
+        result = self._run({
+            'publisher_html': (False, {'reason': 'structured_affiliation_no_albaha'}),
+            'pdf':             (None,  {'reason': 'no_oa_pdf_available'}),
+            'openalex':        (None,  {'reason': 'openalex_incomplete_affiliations'}),
+            'crossref':        (True,  {'matched_author': 'J', 'matched_affiliation': 'Al-Baha University',
+                                         'matched_substring': 'al-baha univ'}),
+        })
+        self.assertTrue(result['verified'])
+        self.assertEqual(result['verification_source'], 'crossref')
+        self.assertEqual(result['details']['confidence'], 'supporting_override')
+
+    def test_structured_false_plus_openalex_no_match_stays_false_unchanged(self):
+        result = self._run({
+            'publisher_html': (False, {'reason': 'structured_affiliation_no_albaha'}),
+            'pdf':             (None,  {'reason': 'no_oa_pdf_available'}),
+            'openalex':        (False, {'reason': 'no_albaha_complete_affiliations'}),
+            'crossref':        (None,  {'reason': 'crossref_not_found'}),
+        })
+        self.assertFalse(result['verified'])
+        self.assertEqual(result['verification_source'], 'publisher_html')
+        self.assertEqual(result['details']['confidence'], 'authoritative')
+        self.assertNotIn('conflict', result['details'])
+
+    def test_structured_false_plus_openalex_incomplete_stays_false_unchanged(self):
+        # "Incomplete" (None) from a supporting tier must NEVER override.
+        result = self._run({
+            'publisher_html': (False, {'reason': 'structured_affiliation_no_albaha'}),
+            'pdf':             (None,  {'reason': 'no_oa_pdf_available'}),
+            'openalex':        (None,  {'reason': 'openalex_incomplete_affiliations'}),
+            'crossref':        (None,  {'reason': 'crossref_not_found'}),
+        })
+        self.assertFalse(result['verified'])
+        self.assertEqual(result['details']['confidence'], 'authoritative')
+        self.assertNotIn('conflict', result['details'])
+
+    def test_authoritative_true_never_consults_supporting_tiers(self):
+        call_log = []
+
+        def fake_run_tier(tier_name, doi_arg):
+            call_log.append(tier_name)
+            if tier_name == 'publisher_html':
+                return True, {'tier': tier_name, 'matched_substring': 'al-baha univ'}
+            return None, {'tier': tier_name, 'reason': 'not_reached'}
+
+        with patch('affiliation_verifier._run_tier', side_effect=fake_run_tier):
+            result = av.verify_paper(paper_id=1, doi='10.1/x', source='Scholar')
+
+        self.assertTrue(result['verified'])
+        self.assertEqual(result['details']['confidence'], 'authoritative')
+        self.assertNotIn('openalex', call_log)
+        self.assertNotIn('crossref', call_log)
+
+    def test_openalex_incomplete_no_authoritative_data_stays_none(self):
+        # Phase A entirely silent + Phase B incomplete -> unchanged NULL path.
+        result = self._run({
+            'publisher_html': (None, {'reason': 'html_http_403'}),
+            'pdf':             (None, {'reason': 'no_oa_pdf_available'}),
+            'openalex':        (None, {'reason': 'openalex_incomplete_affiliations'}),
+            'crossref':        (None, {'reason': 'crossref_not_found'}),
+        })
+        self.assertIsNone(result['verified'])
+        self.assertEqual(result['verification_source'], 'pending-review')
+
+    def test_performance_mode_structured_false_plus_openalex_match_still_overrides(self):
+        result = self._run({
+            'publisher_html': (False, {'reason': 'structured_affiliation_no_albaha'}),
+            'openalex':        (True,  {'matched_author': 'J', 'matched_raw_affiliation': 'Al-Baha University',
+                                         'matched_substring': 'al-baha univ'}),
+            'crossref':        (None,  {'reason': 'crossref_not_found'}),
+        }, mode='performance')
+        self.assertTrue(result['verified'])
+        self.assertEqual(result['details']['confidence'], 'supporting_override')
+
+
+class LogicRevisionStampTests(unittest.TestCase):
+    """logic_revision must be present in details for TRUE, FALSE, and None
+    results, and must NEVER be referenced by the resume SQL."""
+
+    def _run(self, side_effects, doi='10.1/x'):
+        def fake_run_tier(tier_name, doi_arg):
+            v, extra = side_effects.get(tier_name, (None, {'reason': 'not_mocked'}))
+            return v, {**extra, 'tier': tier_name}
+        with patch('affiliation_verifier._run_tier', side_effect=fake_run_tier):
+            return av.verify_paper(paper_id=1, doi=doi, source='Scholar')
+
+    def test_logic_revision_present_on_true(self):
+        result = self._run({'publisher_html': (True, {'matched_substring': 'al-baha univ'})})
+        self.assertEqual(result['details']['logic_revision'], av.LOGIC_REVISION)
+
+    def test_logic_revision_present_on_false(self):
+        result = self._run({
+            'publisher_html': (False, {'reason': 'structured_affiliation_no_albaha'}),
+            'pdf':             (None,  {'reason': 'no_oa_pdf_available'}),
+            'openalex':        (False, {'reason': 'no_albaha_complete_affiliations'}),
+            'crossref':        (None,  {'reason': 'crossref_not_found'}),
+        })
+        self.assertFalse(result['verified'])
+        self.assertEqual(result['details']['logic_revision'], av.LOGIC_REVISION)
+
+    def test_logic_revision_present_on_none(self):
+        result = self._run({
+            'publisher_html': (None, {'reason': 'html_http_403'}),
+            'pdf':             (None, {'reason': 'no_oa_pdf_available'}),
+            'openalex':        (None, {'reason': 'openalex_incomplete_affiliations'}),
+            'crossref':        (None, {'reason': 'crossref_not_found'}),
+        })
+        self.assertIsNone(result['verified'])
+        self.assertEqual(result['details']['logic_revision'], av.LOGIC_REVISION)
+
+    def test_inconclusive_kept_existing_stamps_logic_revision_too(self):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        result = {'verified': None, 'verification_source': 'pending-review',
+                   'details': {'reason': 'no_conclusive_data'}}
+        av.update_paper_verification(mock_conn, paper_id=42, result=result, existing_verified=True)
+        executed_sql, executed_params = mock_cur.execute.call_args[0]
+        self.assertIn('COALESCE', executed_sql)
+        import json as _json
+        payload = _json.loads(executed_params[0])
+        self.assertEqual(payload['logic_revision'], av.LOGIC_REVISION)
+        self.assertEqual(payload['verifier_version'], av.VERIFIER_VERSION)
+
+    def test_resume_sql_unchanged_keyed_only_on_verifier_version(self):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchall.return_value = []
+        av.fetch_pending_papers(mock_conn, source_filter='Scholar', limit=None,
+                                resume=True, re_verify=False)
+        executed_sql, executed_params = mock_cur.execute.call_args[0]
+        self.assertIn('VerificationDetails', executed_sql)
+        self.assertIn('verifier_version', executed_params)
+        self.assertNotIn('logic_revision', executed_sql)
+        self.assertNotIn('logic_revision', executed_params)
+
+
+class OnlyStatusFilterTests(unittest.TestCase):
+    """--only-status / fetch_pending_papers() SQL-building (change 4)."""
+
+    def _captured_sql(self, **kwargs):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchall.return_value = []
+        av.fetch_pending_papers(mock_conn, source_filter='Scholar', limit=None, **kwargs)
+        sql, params = mock_cur.execute.call_args[0]
+        return sql, params
+
+    def test_only_status_false_adds_affiliationverified_false_clause(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False, only_status='false')
+        self.assertIn('"AffiliationVerified" = FALSE', sql)
+
+    def test_only_status_null_adds_is_null_clause(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False, only_status='null')
+        self.assertIn('"AffiliationVerified" IS NULL', sql)
+
+    def test_only_status_pending_adds_verificationsource_clause(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False, only_status='pending')
+        self.assertIn('"VerificationSource" = %s', sql)
+        self.assertIn('pending-review', params)
+
+    def test_default_selection_unchanged_when_only_status_omitted(self):
+        # The sync chain never passes --only-status -- confirm the SQL is
+        # byte-for-byte what it was before this slice (resume clause only,
+        # no AffiliationVerified=FALSE/IS NULL/pending clause added).
+        sql, params = self._captured_sql(resume=True, re_verify=False)
+        self.assertNotIn('"AffiliationVerified" = FALSE', sql)
+        self.assertIn('rp."AffiliationVerified" IS NULL', sql)  # resume clause present
+        self.assertIn('verifier_version', params)
+
+    def test_only_status_combines_with_re_verify_resume_clause_absent(self):
+        # re_verify=True must skip the resume clause entirely (unchanged
+        # behavior) while only_status's clause still applies.
+        sql, params = self._captured_sql(resume=True, re_verify=True, only_status='false')
+        self.assertIn('"AffiliationVerified" = FALSE', sql)
+        self.assertNotIn('verifier_version', params)
+
+    def test_only_status_combines_with_limit_and_years_and_source(self):
+        sql, params = self._captured_sql(
+            resume=True, re_verify=True, only_status='false', years=[2024, 2025],
+        )
+        self.assertIn('"AffiliationVerified" = FALSE', sql)
+        self.assertIn('"PubYear" = ANY(%s)', sql)
+        self.assertIn([2024, 2025], params)
+        self.assertIn('Scholar', params)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
