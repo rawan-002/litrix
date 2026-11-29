@@ -78,11 +78,39 @@ class _FakeCursor:
             self.rowcount = 1
             return
 
+        # Phase 3.3: claim_job_by_id()'s UPDATE -- same "SET Status =
+        # RUNNING" shape as the SKIP LOCKED claim above, but scoped to one
+        # exact JobID+TenantID instead of "whatever sorts first" -- the
+        # "FOR UPDATE SKIP LOCKED" branch above already returned if this
+        # was actually that query, so reaching here means it is this one.
+        if 'SET "Status" = \'RUNNING\'' in sql and '"TenantID" = %s' in sql:
+            worker_id, job_id, tenant_id = params
+            row = self.rows.get(job_id)
+            if (row and row["TenantID"] == tenant_id
+                    and row["Status"] == queue.STATUS_QUEUED and row["NextRetryAt"] <= self.now):
+                row["Status"] = queue.STATUS_RUNNING
+                row["LockedAt"] = self.now
+                row["LockedBy"] = worker_id
+                row["StartedAt"] = self.now
+                row["Attempts"] += 1
+                self._result = [self._row_tuple(row)]
+                self.rowcount = 1
+            else:
+                self._result = []
+                self.rowcount = 0
+            return
+
         if 'SET "Status" = CASE WHEN "Attempts" >= "MaxAttempts"' in sql:
-            (stale_after_seconds,) = params
+            if len(params) == 2:
+                stale_after_seconds, tenant_id = params
+            else:
+                (stale_after_seconds,) = params
+                tenant_id = None
             cutoff = self.now - datetime.timedelta(seconds=stale_after_seconds)
             recovered = 0
             for row in self.rows.values():
+                if tenant_id is not None and row["TenantID"] != tenant_id:
+                    continue
                 if row["Status"] == queue.STATUS_RUNNING and row["LockedAt"] is not None \
                         and row["LockedAt"] < cutoff:
                     exhausted = row["Attempts"] >= row["MaxAttempts"]
@@ -278,6 +306,61 @@ class ClaimTests(unittest.TestCase):
         self.assertIsNone(job)
 
 
+class ClaimByIdTests(unittest.TestCase):
+    """Phase 3.3: claim_job_by_id() -- the request-path counterpart to
+    claim_next_job() that claims exactly one named job, never whatever
+    sorts first."""
+
+    def test_claims_own_queued_due_job(self):
+        cur = _FakeCursor()
+        job, _ = queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        claimed = queue.claim_job_by_id(cur, job.job_id, tenant_id=1)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed.job_id, job.job_id)
+        self.assertEqual(claimed.status, queue.STATUS_RUNNING)
+        self.assertEqual(claimed.locked_by, queue.INLINE_LOCKED_BY)
+        self.assertEqual(claimed.attempts, 1)
+
+    def test_never_claims_another_tenants_job(self):
+        cur = _FakeCursor()
+        job, _ = queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        claimed = queue.claim_job_by_id(cur, job.job_id, tenant_id=2)
+        self.assertIsNone(claimed)
+        # And the row itself must be untouched -- still QUEUED.
+        self.assertEqual(cur.rows[job.job_id]["Status"], queue.STATUS_QUEUED)
+
+    def test_never_claims_a_different_job_even_if_it_is_due(self):
+        """The whole point of claiming BY ID: a request about job A must
+        never accidentally claim a different due job B, even in the same
+        tenant -- unlike claim_next_job(), which would happily claim
+        whichever of the two sorts first."""
+        cur = _FakeCursor()
+        job_a, _ = queue.enqueue_job(cur, 1, 10, "10.1/a")
+        job_b, _ = queue.enqueue_job(cur, 1, 10, "10.1/b")
+        claimed = queue.claim_job_by_id(cur, job_a.job_id, tenant_id=1)
+        self.assertEqual(claimed.job_id, job_a.job_id)
+        self.assertEqual(cur.rows[job_b.job_id]["Status"], queue.STATUS_QUEUED)
+
+    def test_does_not_claim_a_non_queued_job(self):
+        cur = _FakeCursor()
+        job, _ = queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        queue.claim_next_job(cur, "worker-1")  # already RUNNING now
+        claimed = queue.claim_job_by_id(cur, job.job_id, tenant_id=1)
+        self.assertIsNone(claimed)
+
+    def test_does_not_claim_a_job_not_yet_due(self):
+        cur = _FakeCursor()
+        job, _ = queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        cur.rows[job.job_id]["NextRetryAt"] = cur.now + datetime.timedelta(seconds=30)
+        claimed = queue.claim_job_by_id(cur, job.job_id, tenant_id=1)
+        self.assertIsNone(claimed)
+
+    def test_returns_none_for_nonexistent_job(self):
+        cur = _FakeCursor()
+        claimed = queue.claim_job_by_id(cur, 9999, tenant_id=1)
+        self.assertIsNone(claimed)
+
+
 class StaleRecoveryTests(unittest.TestCase):
     def test_recovers_stale_running_job_back_to_queued(self):
         now = datetime.datetime(2026, 1, 1, 12, 0, 0)
@@ -321,6 +404,32 @@ class StaleRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(job)
         self.assertEqual(job.attempts, 2)
 
+    def test_tenant_scoped_recovery_only_touches_that_tenant(self):
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        cur = _FakeCursor(now=now)
+        job_a, _ = queue.enqueue_job(cur, 1, 10, "10.1/a")
+        job_b, _ = queue.enqueue_job(cur, 2, 20, "10.1/b")
+        # Two due jobs, two claims -- claims both RUNNING regardless of
+        # which one each individual claim_next_job() call happened to
+        # pick first.
+        queue.claim_next_job(cur, "worker-1")
+        queue.claim_next_job(cur, "worker-1")
+        cur.now = now + datetime.timedelta(seconds=queue.STALE_RUNNING_AFTER_SECONDS + 1)
+        n = queue.recover_stale_jobs(cur, tenant_id=1)
+        self.assertEqual(n, 1)
+        self.assertEqual(cur.rows[job_a.job_id]["Status"], queue.STATUS_QUEUED)
+        self.assertEqual(cur.rows[job_b.job_id]["Status"], queue.STATUS_RUNNING)  # untouched
+
+    def test_tenant_scoped_recovery_ignores_other_tenants_stale_job(self):
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        cur = _FakeCursor(now=now)
+        job_b, _ = queue.enqueue_job(cur, 2, 20, "10.1/b")
+        queue.claim_next_job(cur, "worker-1")
+        cur.now = now + datetime.timedelta(seconds=queue.STALE_RUNNING_AFTER_SECONDS + 1)
+        n = queue.recover_stale_jobs(cur, tenant_id=1)  # tenant 1 has nothing stale
+        self.assertEqual(n, 0)
+        self.assertEqual(cur.rows[job_b.job_id]["Status"], queue.STATUS_RUNNING)
+
 
 class CompletionTests(unittest.TestCase):
     def test_success_marks_succeeded_with_payload(self):
@@ -341,6 +450,12 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(cur.rows[1]["Status"], queue.STATUS_QUEUED)
 
     def test_failure_requeues_with_backoff_when_attempts_remain(self):
+        # Queue-layer test of the DEFAULT retryable=True shape itself --
+        # this error_code string ("NOT_FOUND") is purely illustrative
+        # here, not a claim about what the real call sites do with it;
+        # see RetryableParamTests below for that distinction (Phase 3.3
+        # review fix 2: the real NOT_FOUND call sites now always pass
+        # retryable=False).
         now = datetime.datetime(2026, 1, 1, 12, 0, 0)
         cur = _FakeCursor(now=now)
         queue.enqueue_job(cur, 1, 10, "10.1/abc")
@@ -361,6 +476,72 @@ class CompletionTests(unittest.TestCase):
         row = cur.rows[job.job_id]
         self.assertEqual(row["Status"], queue.STATUS_FAILED)
         self.assertIsNotNone(row["CompletedAt"])
+
+
+class RetryableParamTests(unittest.TestCase):
+    """Phase 3.3 review fix 2: complete_job_failure()'s `retryable` param
+    -- the real callers (the worker, process_job_inline()) pass
+    retryable=False for NOT_FOUND specifically, and leave it at its
+    default (True) for LOOKUP_EXCEPTION/any transient failure."""
+
+    def test_retryable_false_marks_failed_even_with_attempts_remaining(self):
+        cur = _FakeCursor()
+        queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        job = queue.claim_next_job(cur, "worker-1")
+        self.assertEqual(job.attempts, 1)  # well under max_attempts=5
+        queue.complete_job_failure(cur, job.job_id, attempts=job.attempts, max_attempts=job.max_attempts,
+                                    error_code="NOT_FOUND", error_message="no hit anywhere",
+                                    retryable=False)
+        row = cur.rows[job.job_id]
+        self.assertEqual(row["Status"], queue.STATUS_FAILED)
+        self.assertIsNotNone(row["CompletedAt"])
+
+    def test_retryable_true_default_is_unchanged(self):
+        """Omitting `retryable` entirely behaves EXACTLY as it always
+        has -- the pre-existing attempts-remain-vs-exhausted branching,
+        with no new parameter in the way."""
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        cur = _FakeCursor(now=now)
+        queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        job = queue.claim_next_job(cur, "worker-1")
+        queue.complete_job_failure(cur, job.job_id, attempts=1, max_attempts=5,
+                                    error_code="LOOKUP_EXCEPTION", error_message="boom")
+        row = cur.rows[job.job_id]
+        self.assertEqual(row["Status"], queue.STATUS_QUEUED)
+        self.assertEqual(row["NextRetryAt"], now + datetime.timedelta(seconds=30))
+
+    def test_retry_after_within_range_passed_through_unchanged(self):
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        cur = _FakeCursor(now=now)
+        queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        job = queue.claim_next_job(cur, "worker-1")
+        queue.complete_job_failure(cur, job.job_id, attempts=1, max_attempts=5,
+                                    error_code="LOOKUP_EXCEPTION", error_message="rate limited",
+                                    retry_after_seconds=45)
+        row = cur.rows[job.job_id]
+        self.assertEqual(row["NextRetryAt"], now + datetime.timedelta(seconds=45))
+
+    def test_retry_after_zero_clamped_up_to_one(self):
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        cur = _FakeCursor(now=now)
+        queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        job = queue.claim_next_job(cur, "worker-1")
+        queue.complete_job_failure(cur, job.job_id, attempts=1, max_attempts=5,
+                                    error_code="LOOKUP_EXCEPTION", error_message="rate limited",
+                                    retry_after_seconds=0)
+        row = cur.rows[job.job_id]
+        self.assertEqual(row["NextRetryAt"], now + datetime.timedelta(seconds=1))
+
+    def test_retry_after_huge_value_clamped_down_to_900(self):
+        now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        cur = _FakeCursor(now=now)
+        queue.enqueue_job(cur, 1, 10, "10.1/abc")
+        job = queue.claim_next_job(cur, "worker-1")
+        queue.complete_job_failure(cur, job.job_id, attempts=1, max_attempts=5,
+                                    error_code="LOOKUP_EXCEPTION", error_message="rate limited",
+                                    retry_after_seconds=999_999)
+        row = cur.rows[job.job_id]
+        self.assertEqual(row["NextRetryAt"], now + datetime.timedelta(seconds=900))
 
     def test_failure_truncates_long_error_message(self):
         cur = _FakeCursor()

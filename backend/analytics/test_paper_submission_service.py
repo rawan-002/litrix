@@ -50,8 +50,15 @@ class _FakeCursor:
         return self._current().get("rowcount", 1)
 
 
-def _user(user_id=1, tenant_id=101):
-    return SimpleNamespace(user_id=user_id, tenant_id=tenant_id)
+def _user(user_id=1, tenant_id=101, permissions=()):
+    # has_litrix_perm (Phase 3.3, Slice 1) -- none of the tests in this
+    # file exercise the approve_paper_submissions permission bypass
+    # itself (that is test_approve_paper_submissions_permission.py's own
+    # job, against a real DB); defaults to "holds nothing" so every
+    # existing plain-reviewer scenario here is unaffected.
+    perms = set(permissions)
+    return SimpleNamespace(user_id=user_id, tenant_id=tenant_id,
+                            has_litrix_perm=lambda code: code in perms)
 
 
 class IsLegalTransitionTests(unittest.TestCase):
@@ -183,7 +190,8 @@ class CreateSubmissionFromJobTests(unittest.TestCase):
     def test_duplicate_active_submission_blocked(self):
         cur = _FakeCursor([
             {"fetchone": self._succeeded_job_row()},
-            {"fetchone": (42,)},  # an existing active submission for this DOI
+            {"fetchone": None},   # find_existing_paper_by_doi_global -- no paper exists (still NEW)
+            {"fetchone": (42,)},  # find_active_submission_for_doi -- an existing active submission
         ])
         with self.assertRaises(svc.SubmissionError) as ctx:
             svc.create_submission_from_job(cur, _user(1, 101), job_id=1)
@@ -192,7 +200,8 @@ class CreateSubmissionFromJobTests(unittest.TestCase):
     def test_successful_creation_with_resolved_reviewer_is_pending_review(self):
         cur = _FakeCursor([
             {"fetchone": self._succeeded_job_row()},
-            {"fetchone": None},             # no existing active submission
+            {"fetchone": None},             # find_existing_paper_by_doi_global -- no paper exists
+            {"fetchone": None},             # find_active_submission_for_doi -- no existing active submission
             {"fetchall": [(501,)]},         # Works_In
             {"fetchone": (77, 9, 101)},     # Department
             {"fetchone": (1,)},             # _user_in_tenant(head)
@@ -208,7 +217,8 @@ class CreateSubmissionFromJobTests(unittest.TestCase):
     def test_successful_creation_with_no_reviewer_is_unassigned(self):
         cur = _FakeCursor([
             {"fetchone": self._succeeded_job_row()},
-            {"fetchone": None},
+            {"fetchone": None},             # find_existing_paper_by_doi_global -- no paper exists
+            {"fetchone": None},             # find_active_submission_for_doi -- no existing active submission
             {"fetchall": []},               # no current department at all
             {},
             {"fetchone": (901,)},
@@ -222,11 +232,18 @@ class CreateSubmissionFromJobTests(unittest.TestCase):
 
 class ApproveSubmissionTests(unittest.TestCase):
     def _submission_row(self, status="PENDING_REVIEW", researcher_id=1, reviewer_id=77):
+        # Phase 3.3, Slice 2: _lock_submission_for_tenant()'s SELECT widened
+        # to 12 columns -- the 4 trailing ones (SubmissionType/
+        # ExistingPaperID/ResearcherAuthorOrder/ClaimedAuthorID) are fixed
+        # at the NEW defaults here; none of this class's tests exercise
+        # CLAIM (that is test_paper_submission_claim_and_author_position.py's
+        # own job, against a real DB).
         return (
             900, 101, researcher_id, "10.1038/s41598-025-91911-2",
             {"paper_title": "A Title", "authors": [{"name": "A", "orcid": None, "affiliation": None}],
              "year": 2024, "abstract": "x", "journal": None, "field_sources": {}, "source": "CrossRef"},
             status, reviewer_id, svc.REVIEWER_SCOPE_DEPARTMENT,
+            svc.SUBMISSION_TYPE_NEW, None, None, None,
         )
 
     def test_non_reviewer_cannot_approve(self):
@@ -258,32 +275,49 @@ class ApproveSubmissionTests(unittest.TestCase):
         # None WITHOUT calling cur.execute() at all -- the script below has
         # no step for it.
         #
+        # Phase 3.3, Slice 2 adds TWO more fetching calls on the NEW path:
+        # (1) find_existing_paper_by_doi_global() re-verifies the DOI is
+        # still free immediately before paper creation (step 1 below), and
+        # (2) since this fixture's researcherAuthorOrder is None ("I'm not
+        # in the list"), _apply_researcher_author_position() APPENDS a
+        # second Authors row for the researcher -- which itself calls
+        # _researcher_display_name() (step 6) before its own INSERT (step
+        # 7, no RETURNING/fetch). So there are now TWO "Authors" INSERTs
+        # total, not one: the plain snapshot-author row AND the
+        # self-added researcher row.
+        #
         # Phase 3.2, Slice 4: this fixture never configures an ImportRun
-        # for submission_id=900 (steps 7's empty fetchall simulates
+        # for submission_id=900 (step 10's empty fetchall simulates
         # find_doi_submission_import_run() finding none), so
         # approve_submission() falls into the legacy-ImportRun-creation
-        # path -- steps 8/9 script its two INSERT...RETURNING calls. The
-        # four PaperFieldProvenance INSERTs that follow (Title/Abstract/
-        # PubYear/DOI, all falling back to snapshot["source"]="CrossRef"
-        # since field_sources={}) need no scripted step: they only
-        # execute(), never fetch.
+        # path -- steps 11/12 script its two INSERT...RETURNING calls. The
+        # PaperFieldProvenance INSERTs that follow (Title/Abstract/PubYear/
+        # DOI, all falling back to snapshot["source"]="CrossRef" since
+        # field_sources={}) need no scripted step: they only execute(),
+        # never fetch.
         cur = _FakeCursor([
-            {"fetchone": self._submission_row()},  # 0: lock SELECT ... FOR UPDATE
-            {},                                      # 1: SAVEPOINT
-            {"fetchone": (5000,)},                  # 2: INSERT ResearchPaper RETURNING PaperID
-            {},                                      # 3: RELEASE SAVEPOINT
-            {},                                      # 4: INSERT Authors (one author in snapshot)
-            {"rowcount": 1},                        # 5: UPDATE PaperSubmission SET Status=APPROVED
-            {},                                      # 6: INSERT PaperSubmissionReview
-            {"fetchall": []},                       # 7: find_doi_submission_import_run -> none found
-            {"fetchone": (7001,)},                  # 8: create_legacy_import_run_and_record -- ImportRunID
-            {"fetchone": (8001,)},                  # 9: create_legacy_import_run_and_record -- RecordID
+            {"fetchone": self._submission_row()},   # 0: lock SELECT ... FOR UPDATE
+            {"fetchone": None},                       # 1: find_existing_paper_by_doi_global -- still free
+            {},                                       # 2: SAVEPOINT
+            {"fetchone": (5000,)},                   # 3: INSERT ResearchPaper RETURNING PaperID
+            {},                                       # 4: RELEASE SAVEPOINT
+            {},                                       # 5: INSERT Authors (one author in snapshot)
+            {"fetchone": ("Test", "Researcher")},    # 6: _researcher_display_name -- FirstName/LastName
+            {},                                       # 7: INSERT Authors (self-added, researcherAuthorOrder=None)
+            {"rowcount": 1},                         # 8: UPDATE PaperSubmission SET Status=APPROVED
+            {},                                       # 9: INSERT PaperSubmissionReview
+            {"fetchall": []},                        # 10: find_doi_submission_import_run -> none found
+            {"fetchone": (7001,)},                   # 11: create_legacy_import_run_and_record -- ImportRunID
+            {"fetchone": (8001,)},                   # 12: create_legacy_import_run_and_record -- RecordID
         ])
         paper_id = svc.approve_submission(cur, _user(77, 101), submission_id=900)
         self.assertEqual(paper_id, 5000)
-        # Confirm exactly one Authors INSERT happened (one author in the snapshot).
+        # Two Authors INSERTs now: the snapshot's one listed author, PLUS
+        # the researcher's own self-added row (researcherAuthorOrder=None
+        # in this fixture means "I'm not in the list").
         author_inserts = [e for e in cur.executed if e[0].strip().startswith('INSERT INTO "Authors"')]
-        self.assertEqual(len(author_inserts), 1)
+        self.assertEqual(len(author_inserts), 2)
+        self.assertTrue(any('doi_submission_self_added' in e[0] for e in author_inserts))
         review_inserts = [e for e in cur.executed if 'PaperSubmissionReview' in e[0]]
         self.assertEqual(len(review_inserts), 1)
 
@@ -298,6 +332,10 @@ class ApproveSubmissionTests(unittest.TestCase):
 
         cur = _RaisingCursor([
             {"fetchone": self._submission_row()},  # lock
+            {"fetchone": None},                      # find_existing_paper_by_doi_global -- pre-check passes;
+                                                       # the INSERT itself still races and raises below --
+                                                       # the genuine microsecond-window case this catch is
+                                                       # defense-in-depth for.
             {},                                      # SAVEPOINT
             {},                                      # INSERT (raises IntegrityError, no fetchone)
         ])
@@ -310,7 +348,14 @@ class ApproveSubmissionTests(unittest.TestCase):
 
 class RejectSubmissionTests(unittest.TestCase):
     def _submission_row(self, status="PENDING_REVIEW", reviewer_id=77):
-        return (900, 101, 1, "10.1038/s41598-025-91911-2", {"paper_title": "T"}, status, reviewer_id, svc.REVIEWER_SCOPE_DEPARTMENT)
+        # Phase 3.3, Slice 2: same 12-column widened shape as
+        # ApproveSubmissionTests._submission_row() above -- the 4 trailing
+        # columns are unused by reject_submission() (never touches
+        # ResearchPaper/Authors regardless of SubmissionType) but must
+        # still be present for the unpacking in reject_submission() itself
+        # to succeed.
+        return (900, 101, 1, "10.1038/s41598-025-91911-2", {"paper_title": "T"}, status, reviewer_id,
+                svc.REVIEWER_SCOPE_DEPARTMENT, svc.SUBMISSION_TYPE_NEW, None, None, None)
 
     def test_blank_reason_rejected_before_any_query(self):
         cur = _FakeCursor([])

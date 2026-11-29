@@ -309,8 +309,14 @@ def main():
           f"pfp_count={pfp3_count} -> {'PASS' if t3_pass else 'FAIL'}")
 
     # ------------------------------------------------------------------
-    # Test 4: approval with doi_conflict -> record stays PENDING_APPROVAL/
-    # PENDING, nothing else changed.
+    # Test 4: REVISED under Phase 3.3, correction 5 -- a DOI that already
+    # belongs to a ResearchPaper is now caught at SUBMISSION-CREATION time
+    # (paper_now_exists), not left to surface as a generic doi_conflict at
+    # approval time the way it did before Phase 3.3's global existence
+    # re-check existed. Run FAILED, no PaperImportRecord -- same shape as
+    # Test 6's duplicate_active_submission below, since no submission-level
+    # outcome exists to attach a record to (create_submission_from_job()
+    # raises before the INSERT).
     # ------------------------------------------------------------------
     conflict_doi = f"{MARKER_DOI_PREFIX}t4-conflict"
     conflict_norm = normalize_doi(conflict_doi)
@@ -327,28 +333,29 @@ def main():
         tenant_a, researcher1, conflict_doi,
         make_payload(conflict_doi, f"{MARKER} T4 title"))
     req = make_request(rf, '/api/paper-submissions/', {"jobId": job4_id}, FakeUser(researcher1, tenant_a))
-    sub4_id = views.submissions_list_create(req).data["submissionId"]
-    created_submission_ids.append(sub4_id)
+    resp4 = views.submissions_list_create(req)
 
-    run4_id, rec4_before = pir_row_for_submission(sub4_id)
-    if run4_id:
-        created_run_ids.append(run4_id)
-
-    req = make_request(rf, f'/api/paper-submissions/{sub4_id}/approve/', {}, FakeUser(reviewer1, tenant_a))
-    resp4 = views.approve_submission(req, sub4_id)
-    _, rec4_after = pir_row_for_submission(sub4_id)
-    sub4_status, sub4_paper = submission_row(sub4_id)
+    cur.execute('''
+        SELECT "ImportRunID", "Status", "ErrorSummary" FROM "ImportRun"
+        WHERE "ImportType" = 'DOI_SUBMISSION' AND "TenantID" = %s AND "InitiatedByUserID" = %s
+        ORDER BY "ImportRunID" DESC LIMIT 1
+    ''', (tenant_a, researcher1))
+    run4_id, run4_status, run4_err = cur.fetchone()
+    created_run_ids.append(run4_id)
+    cur.execute('SELECT COUNT(*) FROM "PaperImportRecord" WHERE "ImportRunID" = %s', (run4_id,))
+    pir4_count = cur.fetchone()[0]
+    cur.execute('SELECT COUNT(*) FROM "PaperSubmission" WHERE "MetadataJobID" = %s', (job4_id,))
+    sub4_count = cur.fetchone()[0]
 
     t4_pass = (
-        resp4.status_code == 409 and resp4.data.get("error") == "doi_conflict"
-        and rec4_after == rec4_before  # completely unchanged
-        and rec4_after[1] == 'PENDING_APPROVAL' and rec4_after[2] == 'PENDING'
-        and sub4_status == 'PENDING_REVIEW' and sub4_paper is None
+        resp4.status_code == 409 and resp4.data.get("error") == "paper_now_exists"
+        and run4_status == 'FAILED' and run4_err == 'paper_now_exists'
+        and pir4_count == 0 and sub4_count == 0
     )
-    results['4_doi_conflict_record_unchanged'] = t4_pass
-    print(f"\nTest 4 (doi_conflict on approve): status={resp4.status_code} error={resp4.data.get('error')} "
-          f"record_before={rec4_before} record_after={rec4_after} "
-          f"submission_status={sub4_status} -> {'PASS' if t4_pass else 'FAIL'}")
+    results['4_paper_now_exists_caught_at_submission_creation'] = t4_pass
+    print(f"\nTest 4 (paper_now_exists at submission creation, Phase 3.3): status={resp4.status_code} "
+          f"error={resp4.data.get('error')} run_status={run4_status} error_summary={run4_err!r} "
+          f"pir_count={pir4_count} no_submission_created={sub4_count == 0} -> {'PASS' if t4_pass else 'FAIL'}")
 
     # ------------------------------------------------------------------
     # Test 5: legacy submission (created WITHOUT a record, bypassing the

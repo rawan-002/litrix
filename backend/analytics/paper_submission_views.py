@@ -6,6 +6,17 @@ Phase 3 -- Paper Submission & Approval HTTP API.
     GET  /api/paper-submissions/<id>/              -> retrieve one (researcher OR assigned reviewer only)
     POST /api/paper-submissions/<id>/approve/      -> PENDING_REVIEW -> APPROVED, creates ResearchPaper+Authors
     POST /api/paper-submissions/<id>/reject/       -> PENDING_REVIEW -> REJECTED
+    GET  /api/paper-submissions/check-doi/?doi=    -> Phase 3.3: does a ResearchPaper already exist for this
+                                                       DOI (GLOBAL, not tenant-scoped)? Drives NEW vs CLAIM.
+
+Phase 3.3 adds the CLAIM submission type: if check-doi says a ResearchPaper
+already exists for a DOI, the client submits SubmissionType='CLAIM' (with
+existingPaperId + an optional claimedAuthorId) instead of 'NEW' -- approval
+then links the researcher into that EXISTING paper's Authors and creates
+NOTHING new, rather than creating a duplicate ResearchPaper. Every existence
+check this module does is re-derived server-side at BOTH submission-creation
+time AND approval time (see paper_submission_service.find_existing_paper_by_doi_global())
+-- a client's stated submissionType/existingPaperId is intent, never fact.
 
 Pattern mirrors manual_paper_views.py/duplicate_merge_views.py exactly:
 @api_view + permission_classes([IsAuthenticated]), raw django.db.connection
@@ -21,9 +32,23 @@ paper entry (which creates a real, permanent ResearchPaper immediately and
 therefore reuses the broader trigger_sync permission), a submission here
 creates NOTHING by itself -- it only starts a review. The actual
 ResearchPaper write happens only in approve_submission(), gated by the
-server-resolved ReviewerUserID check, never by a permission code. Any
-authenticated researcher may submit; only the one person the server itself
-resolved as the reviewer may ever approve or reject.
+server-resolved ReviewerUserID check OR the approve_paper_submissions
+permission code (Phase 3.3) -- never by IsAuthenticated alone. Any
+authenticated researcher may submit; approve/reject is limited to the one
+person the server itself resolved as the reviewer, PLUS any holder of
+approve_paper_submissions in the same tenant (the only way to resolve a
+REVIEWER_UNASSIGNED submission). Self-approval AND self-rejection are both
+blocked unconditionally, even for a permission holder -- see
+approve_submission()'s and reject_submission()'s own checks.
+
+Phase 3.3, Backend Slice 4 adds in-app Notification writes on submission
+creation and on approve/reject -- see paper_submission_notifications.py's
+own module docstring for the research behind this (no worker/cron
+needed; no email). Every write is scheduled via `transaction.on_commit()`
+from INSIDE the same `with transaction.atomic():` block as the real
+write it follows, so it only ever fires after that write has actually
+committed, and is simply never registered/fired at all if that block
+rolls back instead.
 """
 import logging
 
@@ -36,6 +61,7 @@ from rest_framework.response import Response
 from accounts.views import audit
 
 from . import import_provenance
+from . import paper_submission_notifications as notifications
 from . import paper_submission_service as svc
 from .paper_submission_serializers import CreateSubmissionSerializer, RejectSubmissionSerializer
 
@@ -56,6 +82,17 @@ _ERROR_STATUS = {
     "reason_required": http.HTTP_400_BAD_REQUEST,
     "invalid_metadata": http.HTTP_409_CONFLICT,
     "doi_conflict": http.HTTP_409_CONFLICT,
+    # Phase 3.3 -- CLAIM flow.
+    "invalid_submission_type": http.HTTP_400_BAD_REQUEST,
+    "paper_now_exists": http.HTTP_409_CONFLICT,
+    "paper_not_found_for_claim": http.HTTP_404_NOT_FOUND,
+    "existing_paper_mismatch": http.HTTP_409_CONFLICT,
+    "invalid_claimed_author": http.HTTP_400_BAD_REQUEST,
+    "invalid_author_order": http.HTTP_400_BAD_REQUEST,
+    "duplicate_active_claim": http.HTTP_409_CONFLICT,
+    "author_already_claimed": http.HTTP_409_CONFLICT,
+    "already_linked": http.HTTP_409_CONFLICT,
+    "invalid_status": http.HTTP_400_BAD_REQUEST,
 }
 
 
@@ -64,6 +101,26 @@ def _error_response(exc: "svc.SubmissionError"):
         {"error": exc.code},
         status=_ERROR_STATUS.get(exc.code, http.HTTP_400_BAD_REQUEST),
     )
+
+
+# GET /api/paper-submissions/check-doi/?doi=
+# Phase 3.3. Read-only, GLOBAL existence check (never tenant-scoped -- see
+# paper_submission_service.find_existing_paper_by_doi_global()'s own
+# docstring) that the client calls BEFORE deciding whether to submit
+# SubmissionType='NEW' or 'CLAIM'. Returns the full existing-paper +
+# claimable-authors shape so the client can render an author picker
+# without a second round trip. This is advisory only -- the actual
+# submission-creation and approval calls both re-derive this same fact
+# themselves and never trust what this endpoint returned earlier.
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def check_doi(request):
+    raw_doi = request.GET.get('doi', '')
+    with connection.cursor() as cur:
+        normalized_doi, existing_paper = svc.find_existing_paper_for_claim_preview(cur, raw_doi)
+    if normalized_doi is None:
+        return Response({'error': 'invalid_doi'}, status=http.HTTP_400_BAD_REQUEST)
+    return Response({'doi': normalized_doi, 'existingPaper': existing_paper})
 
 
 # GET  /api/paper-submissions/?role=researcher|reviewer&limit=&offset=  -> list
@@ -85,6 +142,10 @@ def _create_submission(request):
         return Response({'error': 'invalid_request', 'details': serializer.errors},
                          status=http.HTTP_400_BAD_REQUEST)
     job_id = serializer.validated_data['jobId']
+    submission_type = serializer.validated_data['submissionType']
+    researcher_author_order = serializer.validated_data['researcherAuthorOrder']
+    claimed_author_id = serializer.validated_data['claimedAuthorId']
+    existing_paper_id = serializer.validated_data['existingPaperId']
 
     # Phase 3.2, Slice 4: never insert a NULL TenantID into ImportRun/
     # PaperImportRecord. Same rule as Slice 1's manual_paper_views.create_paper().
@@ -110,6 +171,10 @@ def _create_submission(request):
             with connection.cursor() as cur:
                 submission_id, status_, resolution = svc.create_submission_from_job(
                     cur, request.user, job_id,
+                    submission_type=submission_type,
+                    researcher_author_order=researcher_author_order,
+                    claimed_author_id=claimed_author_id,
+                    existing_paper_id=existing_paper_id,
                 )
                 # Same cursor/transaction as the PaperSubmission insert
                 # that just succeeded -- read back its own normalized DOI
@@ -122,6 +187,14 @@ def _create_submission(request):
                     source_record_id=f"doi:{normalized_doi}",
                     config_snapshot={"submission_id": submission_id},
                 )
+                # Phase 3.3, Backend Slice 4: scheduled for AFTER this
+                # transaction actually commits -- on_commit() is a no-op
+                # (never even registered as pending) if anything above
+                # raises and the whole block rolls back instead. See
+                # paper_submission_notifications.py's own module docstring
+                # for why the notification function itself ALSO never
+                # lets an exception escape.
+                transaction.on_commit(lambda: notifications.notify_new_submission(submission_id))
     except svc.SubmissionError as exc:
         import_provenance.record_submission_validation_failure(import_run_id, exc.code)
         return _error_response(exc)
@@ -162,6 +235,19 @@ def _create_submission(request):
     )
 
 
+def _hide_reviewer_identity(d: dict) -> dict:
+    """Phase 3.3, Backend Slice 3: the submitting researcher must never
+    learn WHO their reviewer is -- only that the submission has (or has
+    not yet) been reviewed, which `status`/`decision` already convey.
+    `reviewerUserId` (the server-RESOLVED reviewer, a pre-existing field,
+    unrelated to the new `decision` sub-dict which never carried a
+    reviewer identity in the first place) is nulled out, never merely
+    omitted, so the key's presence/shape in the response stays constant
+    regardless of viewer."""
+    d['reviewerUserId'] = None
+    return d
+
+
 def _list_submissions(request):
     role = request.GET.get('role', 'researcher')
     if role not in ('researcher', 'reviewer'):
@@ -173,13 +259,27 @@ def _list_submissions(request):
     except ValueError:
         return Response({'error': 'invalid_pagination'}, status=http.HTTP_400_BAD_REQUEST)
 
-    with connection.cursor() as cur:
-        if role == 'reviewer':
-            rows = svc.list_submissions_for_reviewer(cur, request.user.tenant_id, request.user.user_id, limit, offset)
-        else:
-            rows = svc.list_submissions_for_researcher(cur, request.user.tenant_id, request.user.user_id, limit, offset)
+    raw_status = request.GET.get('status')
+    status_list = [s.strip().upper() for s in raw_status.split(',') if s.strip()] if raw_status else None
 
-    return Response({'results': [r.to_dict(include_snapshot=False) for r in rows]})
+    try:
+        with connection.cursor() as cur:
+            if role == 'reviewer':
+                rows = svc.list_submissions_for_reviewer(cur, request.user, limit, offset, status=status_list)
+            else:
+                rows = svc.list_submissions_for_researcher(cur, request.user.tenant_id, request.user.user_id,
+                                                             limit, offset)
+    except svc.SubmissionError as exc:
+        return _error_response(exc)
+
+    results = [r.to_dict(include_snapshot=False) for r in rows]
+    if role == 'researcher':
+        # The researcher's own list -- every row's ResearcherUserID is
+        # this same user by construction (list_submissions_for_researcher()'s
+        # own WHERE clause), so every row is researcher-side.
+        results = [_hide_reviewer_identity(d) for d in results]
+
+    return Response({'results': results})
 
 
 # GET /api/paper-submissions/<id>/
@@ -187,10 +287,22 @@ def _list_submissions(request):
 @permission_classes([IsAuthenticated])
 def get_submission(request, submission_id: int):
     with connection.cursor() as cur:
-        submission = svc.get_submission_for_user(cur, request.user.tenant_id, submission_id, request.user.user_id)
-    if submission is None:
-        return Response({'error': 'not_found'}, status=http.HTTP_404_NOT_FOUND)
-    return Response(submission.to_dict())
+        submission = svc.get_submission_for_user(cur, request.user, submission_id)
+        if submission is None:
+            return Response({'error': 'not_found'}, status=http.HTTP_404_NOT_FOUND)
+        decision = svc.get_decision_info(cur, submission_id)
+
+    data = submission.to_dict()
+    data['decision'] = decision
+    if request.user.user_id == submission.researcher_user_id:
+        # The submitting researcher viewing their own submission --
+        # never the reviewer's identity, only that it was (or wasn't yet)
+        # reviewed. Everyone else reaching this point is, by
+        # get_submission_for_user()'s own WHERE clause, either the
+        # server-resolved reviewer or a tenant-wide approve_paper_submissions
+        # holder -- both legitimately reviewer-side.
+        data = _hide_reviewer_identity(data)
+    return Response(data)
 
 
 # POST /api/paper-submissions/<id>/approve/
@@ -201,6 +313,7 @@ def approve_submission(request, submission_id: int):
         with transaction.atomic():
             with connection.cursor() as cur:
                 paper_id = svc.approve_submission(cur, request.user, submission_id)
+                transaction.on_commit(lambda: notifications.notify_decision(submission_id, "APPROVED"))
     except svc.SubmissionError as exc:
         return _error_response(exc)
     except Exception:
@@ -236,6 +349,7 @@ def reject_submission(request, submission_id: int):
         with transaction.atomic():
             with connection.cursor() as cur:
                 svc.reject_submission(cur, request.user, submission_id, reason)
+                transaction.on_commit(lambda: notifications.notify_decision(submission_id, "REJECTED", reason=reason))
     except svc.SubmissionError as exc:
         return _error_response(exc)
 
