@@ -1,0 +1,102 @@
+<div class="max-w-4xl mx-auto">
+  <div class="mb-8">
+    <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Merge Plan Review</h1>
+    <p class="text-sm text-ink-500 mt-1">Inspect the proposed merge before requesting approval</p>
+  </div>
+
+  @if (loading()) {
+    <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
+  } @else if (notFound()) {
+    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
+      <h3 class="text-base font-medium text-ink-700 mb-1">This pair no longer exists or isn't yours</h3>
+      <p class="text-sm text-ink-400">It may have already been merged, or belongs to another tenant.</p>
+    </div>
+  } @else if (loadFailed()) {
+    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
+      <h3 class="text-base font-medium text-ink-700 mb-1">Couldn't load this merge plan</h3>
+      <button (click)="retry()"
+              class="mt-4 px-4 py-2 rounded-lg bg-ink-900 text-white text-xs font-medium hover:bg-ink-700 transition">
+        Retry
+      </button>
+    </div>
+  } @else if (plan()) {
+    <div class="bg-white rounded-2xl shadow-card p-6 space-y-6">
+      <div class="flex items-center gap-3">
+        <span class="text-xs font-medium px-2 py-0.5 rounded-full"
+              [class.bg-green-50]="plan()!.confidence === 'high'"
+              [class.text-green-700]="plan()!.confidence === 'high'"
+              [class.bg-amber-50]="plan()!.confidence !== 'high'"
+              [class.text-amber-700]="plan()!.confidence !== 'high'">
+          {{ plan()!.classification }}
+        </span>
+        @if (plan()!.requires_human_approval) {
+          <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">
+            Requires human approval
+          </span>
+        }
+      </div>
+
+      <div class="grid grid-cols-2 gap-4 text-sm">
+        <div>
+          <div class="text-xs text-ink-400 mb-1">Survivor (kept)</div>
+          <div class="font-medium text-ink-900">Paper #{{ plan()!.survivor }}</div>
+          @if (plan()!.survivor_reason) {
+            <div class="text-xs text-ink-500 mt-1">{{ plan()!.survivor_reason }}</div>
+          }
+        </div>
+        <div>
+          <div class="text-xs text-ink-400 mb-1">Loser (merged away)</div>
+          <div class="font-medium text-ink-900">Paper #{{ plan()!.loser }}</div>
+        </div>
+      </div>
+
+      @if (plan()!.unresolved_conflicts.length > 0) {
+        <div class="bg-red-50 border border-red-100 rounded-xl p-4">
+          <div class="text-sm font-medium text-red-700 mb-2">Blocked -- unresolved conflicts</div>
+          <ul class="text-xs text-red-600 space-y-1 list-disc pl-4">
+            @for (c of plan()!.unresolved_conflicts; track $index) {
+              <li>{{ c | json }}</li>
+            }
+          </ul>
+        </div>
+      }
+
+      @if (plan()!.data_loss_risks.length > 0) {
+        <div class="bg-amber-50 border border-amber-100 rounded-xl p-4">
+          <div class="text-sm font-medium text-amber-700 mb-2">Data-loss warnings</div>
+          <ul class="text-xs text-amber-700 space-y-1 list-disc pl-4">
+            @for (risk of plan()!.data_loss_risks; track $index) {
+              <li>{{ risk }}</li>
+            }
+          </ul>
+        </div>
+      }
+
+      <details class="text-xs text-ink-500">
+        <summary class="cursor-pointer text-ink-400">Full backend plan detail</summary>
+        <pre class="mt-2 bg-ink-50 rounded-lg p-3 overflow-x-auto">{{ plan() | json }}</pre>
+      </details>
+
+      @if (submitError()) {
+        <div class="text-xs text-red-600">
+          {{ submitError()!.message }}
+          @if (submitError()!.code) {
+            <span class="text-red-300">({{ submitError()!.code }})</span>
+          }
+        </div>
+      }
+
+      <div class="flex items-center gap-2 pt-2 border-t border-ink-100">
+        <button (click)="requestApproval()"
+                [disabled]="!canRequestApproval || isSubmitting()"
+                class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
+                       hover:bg-ink-700 transition disabled:opacity-50">
+          {{ isSubmitting() ? 'Requesting...' : 'Request Approval' }}
+        </button>
+        @if (!canRequestApproval) {
+          <span class="text-xs text-ink-400">Resolve the conflicts above first</span>
+        }
+      </div>
+    </div>
+  }
+</div>

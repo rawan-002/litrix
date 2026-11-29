@@ -3,41 +3,39 @@ import { inject } from '@angular/core';
 import { AuthService } from './core/services/auth.service';
 import { authGuard, guestGuard, permissionGuard } from './core/guards/auth.guard';
 
-import { LayoutComponent } from './shared/layout/layout.component';
-import { OverviewDashboardComponent } from
-  './components/overview-dashboard/overview-dashboard.component';
-import { ResearcherProfileComponent } from
-  './components/researcher-profile/researcher-profile.component';
-import { DashboardRouterComponent } from
-  './pages/dashboard-router/dashboard-router.component';
-import { LoginComponent } from './auth/login/login.component';
-import { RegisterComponent } from './auth/register/register.component';
-import { RegistrationsComponent } from
-  './pages/admin/registrations/registrations.component';
-import { UsersComponent } from './pages/admin/users/users.component';
-import { AuditComponent } from './pages/admin/audit/audit.component';
-import { SyncComponent } from './pages/admin/sync/sync.component';
-import { RolesComponent } from './pages/admin/roles/roles.component';
-import { ForgotPasswordComponent } from './auth/forgot-password/forgot-password.component';
-import { SettingsComponent } from './pages/settings/settings.component';
-import { SearchComponent } from './pages/search/search.component';
-import { NotificationsComponent } from './pages/notifications/notifications.component';
-import { InvitationsComponent } from './pages/admin/invitations/invitations.component';
-import { CampaignsComponent } from './pages/admin/campaigns/campaigns.component';
-import { MyReportsComponent } from './pages/my-reports/my-reports.component';
-import { MyReportDetailComponent } from './pages/my-reports/my-report-detail.component';
-import { DepartmentsComponent } from './pages/departments/departments.component';
-import { WelcomeComponent } from './pages/welcome/welcome.component';
-import { NetworkComponent } from './pages/network/network.component';
-
+// Every route below is lazy-loaded (loadComponent) so a first visit only
+// pays for the page it actually lands on - not all ~25 pages plus their
+// Chart.js/d3 dependencies bundled into the eagerly-loaded main chunk.
 export const routes: Routes = [
   // Landing page for signed-out visitors. guestGuard bounces
   // already-authenticated users straight to /.
-  { path: 'welcome',          component: WelcomeComponent,        canActivate: [guestGuard] },
+  {
+    path: 'welcome',
+    loadComponent: () =>
+      import('./pages/welcome/welcome.component').then((m) => m.WelcomeComponent),
+    canActivate: [guestGuard],
+  },
 
-  { path: 'login',            component: LoginComponent,          canActivate: [guestGuard] },
-  { path: 'register',         component: RegisterComponent,       canActivate: [guestGuard] },
-  { path: 'forgot-password',  component: ForgotPasswordComponent, canActivate: [guestGuard] },
+  {
+    path: 'login',
+    loadComponent: () =>
+      import('./auth/login/login.component').then((m) => m.LoginComponent),
+    canActivate: [guestGuard],
+  },
+  {
+    path: 'register',
+    loadComponent: () =>
+      import('./auth/register/register.component').then((m) => m.RegisterComponent),
+    canActivate: [guestGuard],
+  },
+  {
+    path: 'forgot-password',
+    loadComponent: () =>
+      import('./auth/forgot-password/forgot-password.component').then(
+        (m) => m.ForgotPasswordComponent,
+      ),
+    canActivate: [guestGuard],
+  },
 
   // Public dashboard - no login. Lazy standalone components deliberately
   // outside LayoutComponent so they skip the authenticated shell/sidebar.
@@ -57,64 +55,150 @@ export const routes: Routes = [
 
   {
     path: '',
-    component: LayoutComponent,
+    loadComponent: () =>
+      import('./shared/layout/layout.component').then((m) => m.LayoutComponent),
     canActivate: [authGuard],
     children: [
-      { path: '',                component: DashboardRouterComponent },
+      {
+        path: '',
+        loadComponent: () =>
+          import('./pages/dashboard-router/dashboard-router.component')
+            .then((m) => m.DashboardRouterComponent),
+      },
       // Canonical profile URL, keyed on the public Lit-NNNNNN id.
-      { path: 'profile/:litrixId', component: ResearcherProfileComponent },
+      {
+        path: 'profile/:litrixId',
+        loadComponent: () =>
+          import('./components/researcher-profile/researcher-profile.component')
+            .then((m) => m.ResearcherProfileComponent),
+      },
       // Legacy alias so old links don't 404 - the component reads either param.
-      { path: 'researcher/:id',    component: ResearcherProfileComponent },
+      {
+        path: 'researcher/:id',
+        loadComponent: () =>
+          import('./components/researcher-profile/researcher-profile.component')
+            .then((m) => m.ResearcherProfileComponent),
+      },
       {
         path: 'admin/registrations',
-        component: RegistrationsComponent,
+        loadComponent: () =>
+          import('./pages/admin/registrations/registrations.component')
+            .then((m) => m.RegistrationsComponent),
         canActivate: [permissionGuard('approve_registrations')],
       },
       {
         path: 'admin/invitations',
-        component: InvitationsComponent,
+        loadComponent: () =>
+          import('./pages/admin/invitations/invitations.component')
+            .then((m) => m.InvitationsComponent),
         canActivate: [permissionGuard('manage_users')],
       },
       {
         path: 'admin/users',
-        component: UsersComponent,
+        loadComponent: () =>
+          import('./pages/admin/users/users.component').then((m) => m.UsersComponent),
         canActivate: [permissionGuard('manage_users')],
       },
       {
         path: 'admin/audit',
-        component: AuditComponent,
+        loadComponent: () =>
+          import('./pages/admin/audit/audit.component').then((m) => m.AuditComponent),
         canActivate: [permissionGuard('view_audit_log')],
+      },
+      // Duplicate-paper merge review (Phase 5E). Same permission that
+      // gates the backend API (merge_approval.can_approve_merge() ==
+      // manage_users or Admin) -- the frontend guard and backend
+      // authorization agree by construction, not by coincidence; the
+      // guard is a UX convenience only, never the real security boundary.
+      {
+        path: 'admin/duplicate-papers',
+        loadComponent: () =>
+          import('./pages/admin/duplicate-papers/candidates-list.component')
+            .then((m) => m.CandidatesListComponent),
+        canActivate: [permissionGuard('manage_users')],
+      },
+      {
+        path: 'admin/duplicate-papers/plan/:survivorId/:loserId',
+        loadComponent: () =>
+          import('./pages/admin/duplicate-papers/plan-review.component')
+            .then((m) => m.PlanReviewComponent),
+        canActivate: [permissionGuard('manage_users')],
+      },
+      {
+        path: 'admin/duplicate-papers/approvals',
+        loadComponent: () =>
+          import('./pages/admin/duplicate-papers/approvals-list.component')
+            .then((m) => m.ApprovalsListComponent),
+        canActivate: [permissionGuard('manage_users')],
+      },
+      {
+        path: 'admin/duplicate-papers/approvals/:approvalId',
+        loadComponent: () =>
+          import('./pages/admin/duplicate-papers/approval-detail.component')
+            .then((m) => m.ApprovalDetailComponent),
+        canActivate: [permissionGuard('manage_users')],
       },
       {
         path: 'admin/sync',
-        component: SyncComponent,
+        loadComponent: () =>
+          import('./pages/admin/sync/sync.component').then((m) => m.SyncComponent),
+        canActivate: [permissionGuard('trigger_sync')],
+      },
+      // Manual paper entry. Same permission that gates the backend API
+      // (manual_paper_views._can_create_paper() == has_litrix_perm('trigger_sync'))
+      // -- reused rather than inventing a new permission, since this is
+      // the closest existing fit (every other "bring new paper data into
+      // the system" action is already gated on it).
+      {
+        path: 'admin/papers/new',
+        loadComponent: () =>
+          import('./pages/admin/manual-paper-entry/manual-paper-entry.component')
+            .then((m) => m.ManualPaperEntryComponent),
         canActivate: [permissionGuard('trigger_sync')],
       },
       {
         path: 'admin/roles',
-        component: RolesComponent,
+        loadComponent: () =>
+          import('./pages/admin/roles/roles.component').then((m) => m.RolesComponent),
         canActivate: [permissionGuard('manage_roles')],
       },
       {
         // Visible to anyone who can manage campaigns or view reports.
         path: 'admin/research-reports',
-        component: CampaignsComponent,
+        loadComponent: () =>
+          import('./pages/admin/campaigns/campaigns.component')
+            .then((m) => m.CampaignsComponent),
         canActivate: [permissionGuard('manage_campaigns', 'view_campaign_reports')],
       },
       // Open to every authenticated user; the page shows an empty state
       // when there are no active campaigns, so authGuard alone is enough.
-      { path: 'my-reports',         component: MyReportsComponent },
-      { path: 'my-reports/:id',     component: MyReportDetailComponent },
+      {
+        path: 'my-reports',
+        loadComponent: () =>
+          import('./pages/my-reports/my-reports.component').then((m) => m.MyReportsComponent),
+      },
+      {
+        path: 'my-reports/:id',
+        loadComponent: () =>
+          import('./pages/my-reports/my-report-detail.component')
+            .then((m) => m.MyReportDetailComponent),
+      },
       {
         path: 'departments',
-        component: DepartmentsComponent,
+        loadComponent: () =>
+          import('./pages/departments/departments.component')
+            .then((m) => m.DepartmentsComponent),
         canActivate: [permissionGuard(
           'view_all_researchers', 'view_dept_researchers', 'manage_departments',
         )],
       },
       // Collaboration graph, open to all authenticated users - centred
       // on whoever's viewing by default.
-      { path: 'network', component: NetworkComponent },
+      {
+        path: 'network',
+        loadComponent: () =>
+          import('./pages/network/network.component').then((m) => m.NetworkComponent),
+      },
 
       // Chatbot surface. Lazy-loaded to keep the bundle lean; the RAG
       // backend lands later.
@@ -137,15 +221,19 @@ export const routes: Routes = [
       },
       {
         path: 'settings',
-        component: SettingsComponent,
+        loadComponent: () =>
+          import('./pages/settings/settings.component').then((m) => m.SettingsComponent),
       },
       {
         path: 'search',
-        component: SearchComponent,
+        loadComponent: () =>
+          import('./pages/search/search.component').then((m) => m.SearchComponent),
       },
       {
         path: 'notifications',
-        component: NotificationsComponent,
+        loadComponent: () =>
+          import('./pages/notifications/notifications.component')
+            .then((m) => m.NotificationsComponent),
       },
     ],
   },

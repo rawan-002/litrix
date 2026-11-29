@@ -119,6 +119,8 @@ export class LayoutComponent implements OnInit {
     if (this.auth.hasPermission('manage_users')) {
       admin.push({ label: 'Users', icon: 'users', route: '/admin/users' });
       admin.push({ label: 'Invitations', icon: 'mail', route: '/admin/invitations' });
+      // Same permission the backend's can_approve_merge() checks (Phase 5D/5E).
+      admin.push({ label: 'Duplicate Papers', icon: 'file-text', route: '/admin/duplicate-papers' });
     }
 
     if (this.auth.hasPermission('manage_roles')) {
@@ -132,6 +134,7 @@ export class LayoutComponent implements OnInit {
     }
 
     if (this.auth.hasPermission('trigger_sync')) {
+      admin.push({ label: 'Add Paper', icon: 'file-text', route: '/admin/papers/new' });
       admin.push({ label: 'Sync Control', icon: 'refresh', route: '/admin/sync' });
     }
 
