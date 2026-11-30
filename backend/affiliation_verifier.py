@@ -121,9 +121,18 @@ ALBAHA_NAME_PATTERNS = [
     r'كلي[ةه].{0,40}الباح[ةه]',             # كلية ... الباحة
 ]
 # Exact institutional identifiers (substring match) — the most decisive signal.
+# Phase 3.4 Slice 2: '0270eb240' was removed -- it does NOT resolve to Al-Baha
+# University in OpenAlex (verified empirically: OpenAlex's actual Al-Baha
+# institution is I52207611 / ror.org/0403jak37, ~8,384 works). `git log -S`
+# traced '0270eb240' to its introduction in d405c5e (2026-06-09, the original
+# verifier commit) with no source citation and no later verification against
+# live OpenAlex/ROR data across the two subsequent rewrites (1e2c2e4, 95c40e8)
+# that carried it forward unchanged -- it appears to have been an unverified
+# placeholder that was never actually correct.
 ALBAHA_IDENTIFIERS = [
-    '60104698',   # Scopus Affiliation ID
-    '0270eb240',  # ROR ID (ror.org/0270eb240)
+    '60104698',    # Scopus Affiliation ID
+    '0403jak37',   # ROR ID (ror.org/0403jak37) -- verified against OpenAlex
+    'I52207611',   # OpenAlex Institution ID -- verified against OpenAlex
     'grid.449644', # GRID ID (legacy, maps to the ROR)
 ]
 
@@ -148,7 +157,12 @@ VERIFIER_VERSION = '3.0.0'
 # operator find exactly which rows were decided by this fix via
 # `VerificationDetails->>'logic_revision'`, independent of the resume
 # mechanism.
-LOGIC_REVISION = '3.0.0-r1'
+# r2 (Phase 3.4 Slice 2): ALBAHA_IDENTIFIERS fix -- removed the never-
+# verified '0270eb240', added the OpenAlex-verified ROR/institution-ID
+# pair ('0403jak37' / 'I52207611'). Changes what detect_albaha_in_text()
+# matches, so it's a decision-logic change like r1 -- bumped for the same
+# audit reason, still never read by fetch_pending_papers()'s resume clause.
+LOGIC_REVISION = '3.0.0-r2'
 
 # Logging
 logging.basicConfig(
@@ -157,6 +171,14 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger('verifier')
+
+# Phase 3.4 Slice 2: quiet pypdf/PyPDF2's own INFO-level chatter (e.g.
+# "Ignoring wrong pointing object", "Multiple definitions in dictionary at
+# byte ... for key /ProcSet") without touching our own 'verifier' logger's
+# level -- these libraries log through their own named loggers, which
+# `logging.basicConfig()` above would otherwise leave at the root level.
+logging.getLogger('pypdf').setLevel(logging.ERROR)
+logging.getLogger('PyPDF2').setLevel(logging.ERROR)
 
 
 # Phase 3.4 Slice 1: real OpenAlex/Crossref records sometimes spell
@@ -644,6 +666,21 @@ def _search_jsonld_for_albaha(obj: Any, path: str = '$') -> Optional[dict]:
     return None
 
 
+def _looks_like_xml(html: str, content_type: str = '') -> bool:
+    """Phase 3.4 Slice 2: True if the fetched page is actually XML, not
+    HTML -- an XML Content-Type (but NOT (X)HTML — 'application/xhtml+xml'
+    stays HTML, its XHTML tag soup parses fine with bs4's html parsers) or
+    a literal `<?xml` prolog at the very start of the body. Some publisher
+    platforms (JATS/PMC-style) serve pure XML at the doi.org redirect
+    target; parsing that with an HTML parser works but triggers bs4's
+    XMLParsedAsHTMLWarning, and 'xml' is the actually-correct feature for
+    it anyway."""
+    ct = (content_type or '').lower()
+    if 'xml' in ct and 'html' not in ct:
+        return True
+    return (html or '').lstrip()[:100].lower().startswith('<?xml')
+
+
 def verify_via_publisher_html(doi: str) -> tuple[Optional[bool], dict[str, Any]]:
     """Resolve the DOI to the publisher's page and check affiliation info,
     most reliable strategy first (meta tags, JSON-LD, selectors, full text)."""
@@ -680,6 +717,7 @@ def verify_via_publisher_html(doi: str) -> tuple[Optional[bool], dict[str, Any]]
             return None, {'reason': f'html_http_{r.status_code}', 'url': r.url[:200]}
         html = r.text
         final_url = r.url
+        content_type = (r.headers.get('Content-Type') or '').lower()
     except requests.RequestException as e:
         return None, {'reason': 'html_network', 'detail': str(e)[:200]}
 
@@ -688,11 +726,18 @@ def verify_via_publisher_html(doi: str) -> tuple[Optional[bool], dict[str, Any]]
         return None, {'reason': 'html_too_short', 'url': final_url[:200], 'length': len(html)}
 
     try:
-        # lxml is faster than html.parser but falls back gracefully
-        try:
-            soup = BeautifulSoup(html, 'lxml')
-        except Exception:
-            soup = BeautifulSoup(html, 'html.parser')
+        if _looks_like_xml(html, content_type):
+            # Some publisher platforms (JATS/PMC-style) serve pure XML at
+            # the doi.org landing redirect. Parsing that as HTML works but
+            # emits bs4's XMLParsedAsHTMLWarning; detecting it and using the
+            # 'xml' feature is both quieter and the actually-correct parser.
+            soup = BeautifulSoup(html, 'xml')
+        else:
+            # lxml is faster than html.parser but falls back gracefully
+            try:
+                soup = BeautifulSoup(html, 'lxml')
+            except Exception:
+                soup = BeautifulSoup(html, 'html.parser')
     except Exception as e:
         return None, {'reason': 'html_parse_failed', 'detail': str(e)[:200]}
 

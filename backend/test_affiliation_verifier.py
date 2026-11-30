@@ -13,6 +13,7 @@ tier function is mocked -- the real network functions are never invoked.
 
 Run: cd backend && python -m unittest test_affiliation_verifier -v
 """
+import logging
 import os
 import sys
 import unittest
@@ -472,6 +473,72 @@ class SkipCurrentRevisionTests(unittest.TestCase):
         self.assertNotIn('verifier_version', params)
         # manual-review exclusion still applies (default on).
         self.assertIn('manual-review', params)
+
+
+class AlbahaIdentifiersTests(unittest.TestCase):
+    """Phase 3.4 Slice 2, change 1 -- ALBAHA_IDENTIFIERS fix: the OpenAlex
+    institution id (I52207611) and its ROR suffix (0403jak37) are the
+    verified identifiers for Al-Baha University in OpenAlex; the old ROR
+    '0270eb240' never resolved to Al-Baha there and has been removed."""
+
+    def test_correct_ror_suffix_matches(self):
+        self.assertIsNotNone(av.detect_albaha_in_text('https://ror.org/0403jak37'))
+
+    def test_openalex_institution_id_matches(self):
+        self.assertIsNotNone(av.detect_albaha_in_text('https://openalex.org/I52207611'))
+
+    def test_old_incorrect_ror_no_longer_matches(self):
+        # '0270eb240' never resolved to Al-Baha in OpenAlex (Phase 3.4
+        # Slice 2 finding) -- removed from ALBAHA_IDENTIFIERS so it can
+        # never again produce a false positive.
+        self.assertIsNone(av.detect_albaha_in_text('https://ror.org/0270eb240'))
+
+    def test_identifiers_list_contents(self):
+        self.assertIn('0403jak37', av.ALBAHA_IDENTIFIERS)
+        self.assertIn('I52207611', av.ALBAHA_IDENTIFIERS)
+        self.assertNotIn('0270eb240', av.ALBAHA_IDENTIFIERS)
+
+
+class ThirdPartyLogLevelTests(unittest.TestCase):
+    """Phase 3.4 Slice 2, change 4 -- pypdf/PyPDF2's own loggers are quieted
+    to ERROR (module-level side effect of importing affiliation_verifier),
+    without touching the module's own 'verifier' logger."""
+
+    def test_pypdf_logger_quieted(self):
+        self.assertEqual(logging.getLogger('pypdf').level, logging.ERROR)
+
+    def test_pypdf2_logger_quieted(self):
+        self.assertEqual(logging.getLogger('PyPDF2').level, logging.ERROR)
+
+    def test_own_logger_unaffected(self):
+        self.assertEqual(av.log.name, 'verifier')
+        self.assertNotEqual(av.log.getEffectiveLevel(), logging.ERROR)
+
+
+class XmlContentDetectionTests(unittest.TestCase):
+    """Phase 3.4 Slice 2, change 4 -- _looks_like_xml() detects an XML
+    response (JATS/PMC-style publisher pages) so verify_via_publisher_html()
+    parses it with bs4's 'xml' feature instead of 'lxml'/'html.parser'
+    (avoids XMLParsedAsHTMLWarning AND is the correct parser)."""
+
+    def test_xml_content_type_detected(self):
+        self.assertTrue(av._looks_like_xml('<root/>', 'application/xml; charset=utf-8'))
+
+    def test_text_xml_content_type_detected(self):
+        self.assertTrue(av._looks_like_xml('<root/>', 'text/xml'))
+
+    def test_xhtml_content_type_not_treated_as_xml(self):
+        self.assertFalse(av._looks_like_xml('<html/>', 'application/xhtml+xml'))
+
+    def test_xml_prolog_detected_without_content_type(self):
+        html = '<?xml version="1.0" encoding="UTF-8"?><article>...</article>'
+        self.assertTrue(av._looks_like_xml(html, ''))
+
+    def test_plain_html_not_detected_as_xml(self):
+        self.assertFalse(av._looks_like_xml('<html><body>Hi</body></html>', 'text/html'))
+
+    def test_empty_content_type_and_html_body(self):
+        self.assertFalse(av._looks_like_xml('   <!DOCTYPE html><html></html>', ''))
 
 
 if __name__ == '__main__':
