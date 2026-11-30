@@ -72,9 +72,22 @@ _CONTACT_EMAIL = os.environ.get('LITRIX_CONTACT_EMAIL')
 USER_AGENT = (f'Litrix-AffiliationCrosscheck/1.0 (mailto:{_CONTACT_EMAIL})'
               if _CONTACT_EMAIL else 'Litrix-AffiliationCrosscheck/1.0')
 
-OPENALEX_DELAY = 0.1   # polite pacing between cursor pages
+OPENALEX_DELAY = 0.1   # polite pacing between pages
 PER_PAGE = 200
 API_TIMEOUT = 20
+
+# Phase 3.4 Slice 2 fix: OpenAlex now requires an API key for cursor paging
+# (HTTP 401 "API key required for cursor paging" from the second page on --
+# the first page works without one). Read ONLY from the environment, never
+# hardcoded, and never logged/printed -- every place that could leak it
+# into a log line or exception message redacts it first (see _redact()).
+OPENALEX_API_KEY = os.environ.get('OPENALEX_API_KEY')
+
+# Without a key, basic (page=1..N) paging still works, but OpenAlex caps it
+# at 10,000 results total (page * per-page <= 10,000) regardless of what
+# meta.count reports -- Al-Baha's ~8.4k works fits today, but this is a
+# real ceiling, not a number we chose.
+MAX_BASIC_PAGING_RESULTS = 10_000
 
 _DOI_PREFIXES = ('https://doi.org/', 'http://doi.org/', 'doi:')
 
@@ -84,6 +97,32 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger('crosscheck')
+
+
+class OpenAlexFetchError(RuntimeError):
+    """Base class for a failed OpenAlex fetch in this script. Caught in
+    main() to print a clean message instead of a raw traceback."""
+
+
+class OpenAlexAuthError(OpenAlexFetchError):
+    """HTTP 401/429 from OpenAlex. Never retried automatically -- the
+    caller must set/fix OPENALEX_API_KEY and re-run."""
+
+
+class OpenAlexPagingLimitError(OpenAlexFetchError):
+    """This filter has more than MAX_BASIC_PAGING_RESULTS results and no
+    OPENALEX_API_KEY is set, so cursor paging (the only way past the
+    basic-paging cap) isn't available."""
+
+
+def _redact(text: Optional[str], api_key: Optional[str] = None) -> Optional[str]:
+    """Never let OPENALEX_API_KEY's value appear in a log line or exception
+    message -- a failed request's exception text, or an error response
+    body, can otherwise echo back the full request URL (key included)."""
+    key = api_key if api_key is not None else OPENALEX_API_KEY
+    if not text or not key:
+        return text
+    return text.replace(key, '***REDACTED***')
 
 
 def normalize_doi(doi: Optional[str]) -> Optional[str]:
@@ -215,32 +254,49 @@ def fetch_research_papers(conn) -> list[dict]:
     return rows
 
 
-def fetch_openalex_works_by_institution(
-    institution_id: str,
-    per_page: int = PER_PAGE,
-    delay: float = OPENALEX_DELAY,
-) -> list[dict]:
-    """Cursor-paginated fetch of every OpenAlex work linked to the given
-    institution id. Stops when a page returns no results or no further
-    cursor."""
-    works: list[dict] = []
-    cursor = '*'
-    select = 'id,doi,title,publication_year,authorships'
-    while cursor:
-        params = {
-            'filter': f'institutions.id:{institution_id}',
-            'per-page': per_page,
-            'cursor': cursor,
-            'select': select,
-        }
+def _openalex_get(params: dict, api_key: Optional[str]) -> dict:
+    """One GET against the OpenAlex works endpoint. Adds `api_key` to the
+    query when given. On HTTP 401/429, raises OpenAlexAuthError immediately
+    -- NEVER retried in a loop -- naming OPENALEX_API_KEY in the message,
+    with the key itself redacted from the response body it quotes. Any
+    other request failure is wrapped the same way (also redacted) so the
+    key can never reach an uncaught traceback via from-chaining."""
+    req_params = dict(params)
+    if api_key:
+        req_params['api_key'] = api_key
+    try:
         r = requests.get(
             'https://api.openalex.org/works',
-            params=params,
+            params=req_params,
             headers={'User-Agent': USER_AGENT},
             timeout=API_TIMEOUT,
         )
+    except requests.RequestException as e:
+        raise OpenAlexFetchError(_redact(str(e), api_key)) from None
+
+    if r.status_code in (401, 429):
+        reason = 'requires an API key' if r.status_code == 401 else 'is rate-limiting this request'
+        detail = _redact(r.text[:300], api_key)
+        raise OpenAlexAuthError(
+            f'OpenAlex returned HTTP {r.status_code} ({reason}). Set the '
+            f'OPENALEX_API_KEY environment variable (or fix its value) and '
+            f're-run -- this is not retried automatically. Response: {detail}'
+        ) from None
+    try:
         r.raise_for_status()
-        data = r.json()
+    except requests.RequestException as e:
+        raise OpenAlexFetchError(_redact(str(e), api_key)) from None
+    return r.json()
+
+
+def _fetch_cursor_paginated(base_params: dict, api_key: str, delay: float) -> list[dict]:
+    """Cursor-paginated fetch (requires api_key -- OpenAlex rejects cursor
+    paging without one). Stops when a page returns no results or no
+    further cursor."""
+    works: list[dict] = []
+    cursor = '*'
+    while cursor:
+        data = _openalex_get({**base_params, 'cursor': cursor}, api_key)
         results = data.get('results') or []
         works.extend(results)
         if not results:
@@ -251,6 +307,63 @@ def fetch_openalex_works_by_institution(
     return works
 
 
+def _fetch_basic_paginated(base_params: dict, delay: float) -> list[dict]:
+    """Basic (page=1..N) paging -- works without an API key, but OpenAlex
+    caps it at MAX_BASIC_PAGING_RESULTS total results regardless of
+    meta.count. Aborts up front if this filter has more results than that
+    cap (cursor paging, which needs a key, is the only way past it)."""
+    per_page = base_params.get('per-page', PER_PAGE)
+    max_pages = MAX_BASIC_PAGING_RESULTS // per_page
+
+    data = _openalex_get({**base_params, 'page': 1}, api_key=None)
+    total_count = (data.get('meta') or {}).get('count') or 0
+    if total_count > MAX_BASIC_PAGING_RESULTS:
+        raise OpenAlexPagingLimitError(
+            f'This filter has {total_count} results, which exceeds the '
+            f'{MAX_BASIC_PAGING_RESULTS}-result basic-paging cap (no '
+            f'OPENALEX_API_KEY is set, so cursor paging is unavailable). '
+            f'Set OPENALEX_API_KEY to fetch the full set.'
+        )
+
+    works: list[dict] = list(data.get('results') or [])
+    page = 1
+    while len(works) < total_count and page < max_pages:
+        page += 1
+        time.sleep(delay)
+        data = _openalex_get({**base_params, 'page': page}, api_key=None)
+        results = data.get('results') or []
+        if not results:
+            break
+        works.extend(results)
+    return works
+
+
+def fetch_openalex_works_by_institution(
+    institution_id: str,
+    per_page: int = PER_PAGE,
+    delay: float = OPENALEX_DELAY,
+    api_key: Optional[str] = None,
+) -> list[dict]:
+    """Fetch every OpenAlex work linked to the given institution id.
+    Cursor-paginated when an API key is available (OPENALEX_API_KEY env
+    var, or the `api_key` override); falls back to basic page=1..N paging
+    otherwise (capped at MAX_BASIC_PAGING_RESULTS -- see
+    _fetch_basic_paginated). Raises OpenAlexFetchError (never retries) on
+    a 401/429 or a paging-limit overflow."""
+    key = OPENALEX_API_KEY if api_key is None else api_key
+    base_params = {
+        'filter': f'institutions.id:{institution_id}',
+        'per-page': per_page,
+        'select': 'id,doi,title,publication_year,authorships',
+    }
+    if key:
+        log.info('OPENALEX_API_KEY is set -- using cursor paging.')
+        return _fetch_cursor_paginated(base_params, key, delay)
+    log.info(f'OPENALEX_API_KEY is not set -- falling back to basic paging '
+            f'(capped at {MAX_BASIC_PAGING_RESULTS} results).')
+    return _fetch_basic_paginated(base_params, delay)
+
+
 def _cache_path(for_date: Optional[str] = None) -> Path:
     d = for_date or date.today().isoformat()
     return REPORTS_DIR / f'openalex_albaha_works_{d}.json'
@@ -258,7 +371,10 @@ def _cache_path(for_date: Optional[str] = None) -> Path:
 
 def get_openalex_albaha_works(refresh: bool = False, for_date: Optional[str] = None) -> list[dict]:
     """Loads the cached fetch for today (or `for_date`) unless `refresh` is
-    set or no cache exists yet."""
+    set or no cache exists yet. If fetch_openalex_works_by_institution()
+    raises (401/429/paging-limit/network), that propagates out of this
+    function BEFORE the cache file is written -- a partial/failed fetch is
+    never cached."""
     path = _cache_path(for_date)
     if path.exists() and not refresh:
         log.info(f'Using cached OpenAlex works: {path}')
@@ -406,6 +522,9 @@ def main():
     conn = psycopg2.connect(dsn=os.environ['DATABASE_URL'], connect_timeout=15)
     try:
         result = run_crosscheck(conn, refresh=args.refresh)
+    except OpenAlexFetchError as e:
+        log.error(str(e))
+        sys.exit(1)
     finally:
         conn.close()
 

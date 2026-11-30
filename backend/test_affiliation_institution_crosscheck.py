@@ -237,35 +237,169 @@ class ReadOnlySessionTests(unittest.TestCase):
         mock_conn.commit.assert_not_called()
 
 
-class OpenAlexCursorPagingTests(unittest.TestCase):
+def _page(status_code=200, json_data=None, text=''):
+    m = MagicMock()
+    m.status_code = status_code
+    m.json.return_value = json_data or {}
+    m.text = text
+    if status_code < 400:
+        m.raise_for_status.side_effect = None
+    return m
+
+
+class CursorPagingModeTests(unittest.TestCase):
+    """fetch_openalex_works_by_institution() with an api_key -- cursor mode."""
+
     @patch('affiliation_institution_crosscheck.requests.get')
     def test_paging_stops_at_null_next_cursor(self, mock_get):
-        page1 = MagicMock()
-        page1.json.return_value = {'results': [{'id': 'W1'}], 'meta': {'next_cursor': 'abc'}}
-        page2 = MagicMock()
-        page2.json.return_value = {'results': [{'id': 'W2'}], 'meta': {'next_cursor': None}}
+        page1 = _page(json_data={'results': [{'id': 'W1'}], 'meta': {'next_cursor': 'abc'}})
+        page2 = _page(json_data={'results': [{'id': 'W2'}], 'meta': {'next_cursor': None}})
         mock_get.side_effect = [page1, page2]
-        works = aic.fetch_openalex_works_by_institution('I52207611', delay=0)
+        works = aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key='k')
         self.assertEqual([w['id'] for w in works], ['W1', 'W2'])
         self.assertEqual(mock_get.call_count, 2)
 
     @patch('affiliation_institution_crosscheck.requests.get')
     def test_paging_stops_on_empty_results(self, mock_get):
-        page1 = MagicMock()
-        page1.json.return_value = {'results': [], 'meta': {'next_cursor': 'abc'}}
+        page1 = _page(json_data={'results': [], 'meta': {'next_cursor': 'abc'}})
         mock_get.side_effect = [page1]
-        works = aic.fetch_openalex_works_by_institution('I52207611', delay=0)
+        works = aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key='k')
         self.assertEqual(works, [])
         self.assertEqual(mock_get.call_count, 1)
 
     @patch('affiliation_institution_crosscheck.requests.get')
     def test_filter_param_targets_albaha_institution(self, mock_get):
-        page1 = MagicMock()
-        page1.json.return_value = {'results': [], 'meta': {'next_cursor': None}}
+        page1 = _page(json_data={'results': [], 'meta': {'next_cursor': None}})
         mock_get.side_effect = [page1]
-        aic.fetch_openalex_works_by_institution('I52207611', delay=0)
+        aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key='k')
         _, kwargs = mock_get.call_args
         self.assertEqual(kwargs['params']['filter'], 'institutions.id:I52207611')
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_api_key_sent_as_query_param(self, mock_get):
+        page1 = _page(json_data={'results': [], 'meta': {'next_cursor': None}})
+        mock_get.side_effect = [page1]
+        aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key='SECRET123')
+        _, kwargs = mock_get.call_args
+        self.assertEqual(kwargs['params']['api_key'], 'SECRET123')
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_env_var_used_when_no_explicit_key(self, mock_get):
+        page1 = _page(json_data={'results': [], 'meta': {'next_cursor': None}})
+        mock_get.side_effect = [page1]
+        with patch.object(aic, 'OPENALEX_API_KEY', 'FROM_ENV'):
+            aic.fetch_openalex_works_by_institution('I52207611', delay=0)
+        _, kwargs = mock_get.call_args
+        self.assertEqual(kwargs['params']['api_key'], 'FROM_ENV')
+
+
+class BasicPagingModeTests(unittest.TestCase):
+    """fetch_openalex_works_by_institution() with NO api_key -- basic
+    page=1..N fallback (works without a key, capped at 10,000 results)."""
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_no_api_key_param_sent(self, mock_get):
+        page1 = _page(json_data={'results': [], 'meta': {'count': 0}})
+        mock_get.side_effect = [page1]
+        aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key=None)
+        _, kwargs = mock_get.call_args
+        self.assertNotIn('api_key', kwargs['params'])
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_stops_at_last_page_once_count_reached(self, mock_get):
+        page1 = _page(json_data={'results': [{'id': 'W1'}, {'id': 'W2'}], 'meta': {'count': 3}})
+        page2 = _page(json_data={'results': [{'id': 'W3'}], 'meta': {'count': 3}})
+        mock_get.side_effect = [page1, page2]
+        works = aic.fetch_openalex_works_by_institution(
+            'I52207611', per_page=2, delay=0, api_key=None)
+        self.assertEqual([w['id'] for w in works], ['W1', 'W2', 'W3'])
+        self.assertEqual(mock_get.call_count, 2)
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_stops_on_empty_page(self, mock_get):
+        page1 = _page(json_data={'results': [{'id': 'W1'}], 'meta': {'count': 10}})
+        page2 = _page(json_data={'results': [], 'meta': {'count': 10}})
+        mock_get.side_effect = [page1, page2]
+        works = aic.fetch_openalex_works_by_institution(
+            'I52207611', per_page=1, delay=0, api_key=None)
+        self.assertEqual([w['id'] for w in works], ['W1'])
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_aborts_when_count_exceeds_basic_paging_cap(self, mock_get):
+        page1 = _page(json_data={'results': [], 'meta': {'count': 10_001}})
+        mock_get.side_effect = [page1]
+        with self.assertRaises(aic.OpenAlexPagingLimitError) as ctx:
+            aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key=None)
+        self.assertIn('OPENALEX_API_KEY', str(ctx.exception))
+        # Only the first (count-checking) page was ever requested.
+        self.assertEqual(mock_get.call_count, 1)
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_exactly_at_cap_does_not_abort(self, mock_get):
+        page1 = _page(json_data={'results': [{'id': 'W1'}], 'meta': {'count': 10_000}})
+        mock_get.side_effect = [page1]
+        # Should not raise -- exactly at the cap is fine.
+        works = aic.fetch_openalex_works_by_institution(
+            'I52207611', per_page=10_000, delay=0, api_key=None)
+        self.assertEqual([w['id'] for w in works], ['W1'])
+
+
+class OpenAlexAuthErrorTests(unittest.TestCase):
+    """401/429 handling: no retry loop, OPENALEX_API_KEY named in the
+    message, and the key itself never appears in that message."""
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_401_raises_immediately_naming_the_env_var(self, mock_get):
+        mock_get.side_effect = [_page(status_code=401, text='unauthorized')]
+        with self.assertRaises(aic.OpenAlexAuthError) as ctx:
+            aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key='SECRET123')
+        self.assertIn('OPENALEX_API_KEY', str(ctx.exception))
+        self.assertEqual(mock_get.call_count, 1)  # no retry
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_429_raises_immediately(self, mock_get):
+        mock_get.side_effect = [_page(status_code=429, text='rate limited')]
+        with self.assertRaises(aic.OpenAlexAuthError):
+            aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key='SECRET123')
+        self.assertEqual(mock_get.call_count, 1)  # no retry
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_key_redacted_from_error_response_body(self, mock_get):
+        mock_get.side_effect = [_page(status_code=401, text='bad key SECRET123 rejected')]
+        with self.assertRaises(aic.OpenAlexAuthError) as ctx:
+            aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key='SECRET123')
+        self.assertNotIn('SECRET123', str(ctx.exception))
+        self.assertIn('REDACTED', str(ctx.exception))
+
+    @patch('affiliation_institution_crosscheck.requests.get')
+    def test_key_redacted_from_network_exception_text(self, mock_get):
+        import requests as _requests
+        mock_get.side_effect = _requests.exceptions.ConnectionError(
+            'failed for url ...?api_key=SECRET123&foo=bar')
+        with self.assertRaises(aic.OpenAlexFetchError) as ctx:
+            aic.fetch_openalex_works_by_institution('I52207611', delay=0, api_key='SECRET123')
+        self.assertNotIn('SECRET123', str(ctx.exception))
+
+    def test_redact_helper_noop_without_key(self):
+        self.assertEqual(aic._redact('hello SECRET123', api_key=None), 'hello SECRET123')
+
+    def test_redact_helper_replaces_key(self):
+        self.assertNotIn('SECRET123', aic._redact('hello SECRET123', api_key='SECRET123'))
+
+
+class NoCacheOnFailureTests(unittest.TestCase):
+    """get_openalex_albaha_works() must never write a cache file for a
+    failed/partial fetch."""
+
+    @patch('affiliation_institution_crosscheck.fetch_openalex_works_by_institution')
+    def test_no_cache_file_written_on_auth_error(self, mock_fetch):
+        mock_fetch.side_effect = aic.OpenAlexAuthError('401 -- set OPENALEX_API_KEY')
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            with patch.object(aic, 'REPORTS_DIR', cache_dir):
+                with self.assertRaises(aic.OpenAlexAuthError):
+                    aic.get_openalex_albaha_works(refresh=False, for_date='2026-11-30')
+            self.assertEqual(list(cache_dir.iterdir()), [])
 
 
 class CacheReuseTests(unittest.TestCase):
