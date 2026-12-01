@@ -144,6 +144,18 @@ export class ResearcherProfileComponent implements OnInit {
     (this.data()?.papers ?? []).filter(p => !this.isAlbahaFor(p)).length
   );
 
+  // Phase 3.5 Slice 1b: read-only indicator for papers whose Al-Baha
+  // affiliation is still NULL (not yet confirmed either way). Shown
+  // regardless of the Al-Baha filter state (it's a data-quality note, not
+  // a filter). No call-to-action yet -- that's the researcher-attestation
+  // flow, deferred until after the GCP migration (see
+  // docs/deferred_until_gcp.md). Official KPIs are unaffected: this never
+  // changes kpiPublications/kpiCitations/kpiQ1 above, which already only
+  // ever read AffiliationVerified = TRUE rows via isAlbahaFor()/statsPapers().
+  readonly pendingAffiliationCount = computed(() =>
+    (this.data()?.papers ?? []).filter(p => p.affiliation_verified === null).length
+  );
+
   // Clip the citations chart before this year. The profile chart starts at
   // 2021 (earlier years are near-zero and just stretch the axis).
   readonly CHART_YEAR_FLOOR = 2021;
