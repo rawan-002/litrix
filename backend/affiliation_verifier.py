@@ -1271,6 +1271,8 @@ def fetch_pending_papers(
     only_status: Optional[str] = None,
     include_manual_review: bool = False,
     skip_current_revision: bool = False,
+    import_run_id: Optional[int] = None,
+    paper_ids: Optional[list[int]] = None,
 ) -> list[dict]:
     """
     Selects papers needing verification.
@@ -1308,6 +1310,17 @@ def fetch_pending_papers(
         can be restarted without reprocessing rows the new logic already
         handled. Independent of resume/VERIFIER_VERSION. Default False
         leaves the WHERE clause unchanged.
+      - import_run_id: Phase 3.6 Slice 1 — restrict to papers with a
+        PaperImportRecord in this ImportRunID whose OperationType is
+        CREATED or UPDATED (i.e. the papers a single ingestion run
+        actually touched), for precise post-ingestion verification
+        rather than a tenant/source-wide sweep. Independent of every
+        other clause (ANDed in, same as user_id/department_id above).
+        None (the default) leaves the WHERE clause unchanged.
+      - paper_ids: Phase 3.6 Slice 1 — restrict to this explicit list of
+        PaperID values (e.g. one paper just created by Manual Entry or a
+        DOI-submission approval). Independent of every other clause.
+        None/empty (the default) leaves the WHERE clause unchanged.
     """
     where = ['1=1']
     params: list[Any] = []
@@ -1348,6 +1361,25 @@ def fetch_pending_papers(
         where.append(
             'EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID")'
         )
+
+    if import_run_id is not None:
+        # Phase 3.6 Slice 1: the papers a single ingestion run actually
+        # touched (CREATED or UPDATED), not every pending paper from that
+        # source/tenant. The manual-review exclusion above still applies
+        # unconditionally (it's ANDed in before this clause, not skipped).
+        where.append(
+            'EXISTS (SELECT 1 FROM "PaperImportRecord" pir '
+            'WHERE pir."PaperID" = rp."PaperID" AND pir."ImportRunID" = %s '
+            'AND pir."OperationType" IN (\'CREATED\', \'UPDATED\'))'
+        )
+        params.append(import_run_id)
+
+    if paper_ids:
+        # Phase 3.6 Slice 1: an explicit, caller-supplied set of papers
+        # (e.g. the single paper Manual Entry or a DOI-submission approval
+        # just created). Same manual-review exclusion applies.
+        where.append('rp."PaperID" = ANY(%s)')
+        params.append(paper_ids)
 
     if only_status == 'false':
         where.append('rp."AffiliationVerified" = FALSE')
@@ -1576,6 +1608,8 @@ def cmd_verify(conn, args):
         only_status=getattr(args, 'only_status', None),
         include_manual_review=getattr(args, 'include_manual_review', False),
         skip_current_revision=getattr(args, 'skip_current_revision', False),
+        import_run_id=getattr(args, 'import_run', None),
+        paper_ids=getattr(args, 'paper_id', None),
     )
     log.info(f'Fetched {len(papers)} pending papers')
     if not papers:
@@ -1709,6 +1743,17 @@ def main():
                         help='Restrict to papers by current researchers in this DepartmentID')
     parser.add_argument('--attributed', action='store_true',
                         help='Only papers linked to at least one Litrix author (dashboard-visible)')
+    parser.add_argument('--import-run', dest='import_run', type=int, default=None,
+                        help='Phase 3.6: restrict to papers with a PaperImportRecord in this '
+                             'ImportRunID (OperationType CREATED or UPDATED) -- the papers a '
+                             'single ingestion run actually touched, e.g. '
+                             '`--apply --import-run 4`. Independent of --source/--user/etc. '
+                             '(ANDed with them). Default (omitted) leaves selection unchanged.')
+    parser.add_argument('--paper-id', dest='paper_id', type=int, action='append', default=None,
+                        help='Phase 3.6: restrict to this PaperID. Repeatable '
+                             '(`--paper-id 101 --paper-id 102`). Independent of every other '
+                             'filter (ANDed with them). Default (omitted) leaves selection '
+                             'unchanged.')
     parser.add_argument('--resume',    dest='resume', action='store_true',  default=True,
                         help='Skip already-verified papers (default)')
     parser.add_argument('--no-resume', dest='resume', action='store_false',

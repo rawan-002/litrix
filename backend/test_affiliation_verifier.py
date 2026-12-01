@@ -541,5 +541,72 @@ class XmlContentDetectionTests(unittest.TestCase):
         self.assertFalse(av._looks_like_xml('   <!DOCTYPE html><html></html>', ''))
 
 
+class ImportRunAndPaperIdFilterTests(unittest.TestCase):
+    """Phase 3.6 Slice 1 -- --import-run / --paper-id selectors on
+    fetch_pending_papers(). Both are pure additions (ANDed onto the WHERE
+    list, same shape as user_id/department_id above) -- default behavior
+    (neither passed) must be byte-for-byte unchanged."""
+
+    def _captured_sql(self, **kwargs):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchall.return_value = []
+        av.fetch_pending_papers(mock_conn, source_filter='Scholar', limit=None, **kwargs)
+        sql, params = mock_cur.execute.call_args[0]
+        return sql, params
+
+    def test_import_run_id_adds_paperimportrecord_exists_clause(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False, import_run_id=4)
+        self.assertIn('"PaperImportRecord"', sql)
+        self.assertIn('"ImportRunID" = %s', sql)
+        self.assertIn("'CREATED'", sql)
+        self.assertIn("'UPDATED'", sql)
+        self.assertIn(4, params)
+
+    def test_paper_ids_adds_any_clause(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False, paper_ids=[101, 102])
+        self.assertIn('"PaperID" = ANY(%s)', sql)
+        self.assertIn([101, 102], params)
+
+    def test_empty_paper_ids_list_adds_no_clause(self):
+        # paper_ids=[] is falsy -- must behave exactly like paper_ids=None,
+        # not add an ANY(%s) clause that would match nothing.
+        sql, params = self._captured_sql(resume=True, re_verify=False, paper_ids=[])
+        self.assertNotIn('"PaperID" = ANY(%s)', sql)
+
+    def test_default_selection_unchanged_when_neither_passed(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False)
+        self.assertNotIn('"PaperImportRecord"', sql)
+        self.assertNotIn('"PaperID" = ANY(%s)', sql)
+        self.assertIn('verifier_version', params)  # resume clause still present, unchanged
+
+    def test_manual_review_exclusion_still_applies_with_import_run(self):
+        # The manual-review exclusion (unconditional, ANDed in first) must
+        # never be bypassed by either new selector.
+        sql, params = self._captured_sql(resume=True, re_verify=False, import_run_id=4)
+        self.assertIn('manual-review', params)
+
+    def test_manual_review_exclusion_still_applies_with_paper_ids(self):
+        sql, params = self._captured_sql(resume=True, re_verify=False, paper_ids=[101])
+        self.assertIn('manual-review', params)
+
+    def test_import_run_and_paper_ids_are_independent_and_combine(self):
+        sql, params = self._captured_sql(
+            resume=True, re_verify=False, import_run_id=4, paper_ids=[101, 102],
+        )
+        self.assertIn('"PaperImportRecord"', sql)
+        self.assertIn('"PaperID" = ANY(%s)', sql)
+        self.assertIn(4, params)
+        self.assertIn([101, 102], params)
+
+    def test_import_run_combines_with_only_status_and_source(self):
+        sql, params = self._captured_sql(
+            resume=True, re_verify=True, import_run_id=4, only_status='null',
+        )
+        self.assertIn('"PaperImportRecord"', sql)
+        self.assertIn('"AffiliationVerified" IS NULL', sql)
+        self.assertIn('Scholar', params)  # source_filter from _captured_sql's own default
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
