@@ -37,6 +37,7 @@ from rest_framework.response import Response
 from accounts.views import audit
 from doi_pipeline.normalize import normalize_doi
 
+from . import affiliation_auto_verify
 from . import import_provenance
 from . import manual_paper_service as svc
 from .manual_paper_serializers import CheckDuplicatesSerializer, CreateManualPaperSerializer
@@ -128,6 +129,11 @@ def create_paper(request):
         with transaction.atomic():
             with connection.cursor() as cur:
                 paper_id = svc.create_manual_paper(cur, request.user, v, import_run_id)
+                # Phase 3.6, Slice 2: this write path never goes through the
+                # "Scrape New Papers" chain, so the paper would otherwise
+                # stay AffiliationVerified IS NULL indefinitely -- see
+                # affiliation_auto_verify.py's module docstring.
+                transaction.on_commit(lambda: affiliation_auto_verify.trigger_verify_for_paper(paper_id))
     except svc.DuplicateDoiConflict as exc:
         import_provenance.record_failure_independently(
             import_run_id, request.user.tenant_id, request.user.user_id,

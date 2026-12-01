@@ -32,8 +32,19 @@ from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from analytics import paper_submission_views as views  # noqa: E402
 from analytics import paper_submission_service as svc  # noqa: E402
 from analytics import paper_metadata_views as metadata_views  # noqa: E402
+from analytics import affiliation_auto_verify  # noqa: E402
 
-TABLES = ["ResearchPaper", "Authors", "AuditLog", "ImportRun",
+# Phase 3.6, Slice 2: approve_submission() now also schedules a background
+# affiliation-verify subprocess on_commit for every approval it writes.
+# This file calls the real view many times to exercise CLAIM/author-order
+# logic, not that trigger (which has its own dedicated tests) -- disabled
+# for this whole script's run so it never spawns real subprocesses against
+# fake test DOIs. A plain monkeypatch (not unittest.mock.patch) is enough:
+# this is a standalone script that exits right after main(), so there is
+# nothing to restore.
+affiliation_auto_verify.trigger_verify_for_paper = lambda paper_id: None
+
+TABLES =["ResearchPaper", "Authors", "AuditLog", "ImportRun",
           "PaperImportRecord", "PaperFieldProvenance", "Journals",
           "PaperMetadataJob", "PaperSubmission", "PaperSubmissionReview",
           "Department", "Works_In", "Researcher", "Tenant", "Users"]

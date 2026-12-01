@@ -34,8 +34,16 @@ django.setup()
 from django.test import RequestFactory  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from analytics import paper_submission_views as views  # noqa: E402
+from analytics import affiliation_auto_verify  # noqa: E402
 
-TABLES = ["ResearchPaper", "Authors", "AuditLog", "ImportRun",
+# Phase 3.6, Slice 2: approve_submission() now also schedules a background
+# affiliation-verify subprocess on_commit for every approval. Disabled for
+# this whole script's run (same reasoning as test_paper_submission_claim_
+# and_author_position.py's own identical monkeypatch) -- this file is
+# about permission resolution, not that trigger.
+affiliation_auto_verify.trigger_verify_for_paper = lambda paper_id: None
+
+TABLES =["ResearchPaper", "Authors", "AuditLog", "ImportRun",
           "PaperImportRecord", "PaperFieldProvenance", "Journals",
           "PaperMetadataJob", "PaperSubmission", "PaperSubmissionReview",
           "Department", "Works_In", "Researcher", "Tenant", "Users"]

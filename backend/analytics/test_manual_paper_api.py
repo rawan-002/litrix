@@ -142,7 +142,16 @@ class DuplicateDetectionTests(unittest.TestCase):
         title = "Sustainable Learning of Computer Programming Languages"
         existing_rows = [(9, title + " ", None, None, 2020, True, 'Scholar', 0, TENANT_A)]
         cur = _FakeCursor(scripted_results=[existing_rows])
-        with patch.object(views, 'connection', _FakeConnection(cur)):
+        # import_provenance is mocked here (not just `connection`) because
+        # create_paper() calls import_provenance.create_and_commit_import_run()
+        # UNCONDITIONALLY, before the duplicate check even runs -- and that
+        # function uses django.db.connection DIRECTLY (its own module-level
+        # import), never the `views.connection` this test patches, so it
+        # would otherwise try to open a REAL database connection, violating
+        # this file's own "NO real database connection ever opened here"
+        # contract (module docstring).
+        with patch.object(views, 'connection', _FakeConnection(cur)), \
+             patch.object(views, 'import_provenance'):
             resp = views.create_paper(_req(
                 'POST', '/api/manual-papers/', data={'title': title}, user=user,
             ))
@@ -155,10 +164,22 @@ class DuplicateDetectionTests(unittest.TestCase):
         user = make_user(tenant_id=TENANT_A, perms=('trigger_sync',))
         title = "Sustainable Learning of Computer Programming Languages"
         existing_rows = [(9, title + " ", None, None, 2020, True, 'Scholar', 0, TENANT_A)]
-        cur = _FakeCursor(scripted_results=[existing_rows, (123,)])
+        # find_title_candidates() -> dedup_papers.load_papers_for_tenant()
+        # issues 3 queries once `papers` is non-empty (the main SELECT, an
+        # Authors join, a first-author join) -- the two `[]` entries are
+        # those last two (no linked authors on the fixture row). Then
+        # (123,) is the new ResearchPaper's RETURNING "PaperID", and the
+        # final (1,) is the RecordID from import_provenance.record_success()'s
+        # own INSERT ... RETURNING "RecordID" -- that call runs for real
+        # (through manual_paper_service.py's own import_provenance
+        # reference, unaffected by patching `views.import_provenance`
+        # above) against this SAME shared fake cursor.
+        cur = _FakeCursor(scripted_results=[existing_rows, [], [], (123,), (1,)])
         with patch.object(views, 'connection', _FakeConnection(cur)), \
              patch.object(views, 'transaction', _NullAtomic()), \
-             patch.object(views, 'audit') as mock_audit:
+             patch.object(views, 'audit') as mock_audit, \
+             patch.object(views, 'import_provenance'), \
+             patch.object(views, 'affiliation_auto_verify') as mock_verify:
             resp = views.create_paper(_req(
                 'POST', '/api/manual-papers/',
                 data={'title': title, 'confirm_despite_duplicates': True}, user=user,
@@ -168,6 +189,37 @@ class DuplicateDetectionTests(unittest.TestCase):
         mock_audit.assert_called_once()
         self.assertEqual(mock_audit.call_args.kwargs['action'], 'paper.manual_create')
         self.assertEqual(mock_audit.call_args.kwargs['target_id'], 123)
+        # Phase 3.6, Slice 2: a successful manual create triggers the
+        # auto-verify follow-up (via on_commit) with the NEW paper's ID.
+        mock_verify.trigger_verify_for_paper.assert_called_once_with(123)
+
+    def test_duplicate_doi_conflict_never_triggers_auto_verify(self):
+        user = make_user(tenant_id=TENANT_A, perms=('trigger_sync',))
+        cur = _FakeCursor(scripted_results=[(5, 'Existing Paper', 2021)])
+        with patch.object(views, 'connection', _FakeConnection(cur)), \
+             patch.object(views, 'import_provenance'), \
+             patch.object(views, 'affiliation_auto_verify') as mock_verify:
+            resp = views.create_paper(_req(
+                'POST', '/api/manual-papers/',
+                data={'title': 'Some Other Title Long Enough', 'doi': '10.1000/abc'}, user=user,
+            ))
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.data['error'], 'doi_conflict')
+        mock_verify.trigger_verify_for_paper.assert_not_called()
+
+    def test_title_duplicates_found_never_triggers_auto_verify(self):
+        user = make_user(tenant_id=TENANT_A, perms=('trigger_sync',))
+        title = "Sustainable Learning of Computer Programming Languages"
+        existing_rows = [(9, title + " ", None, None, 2020, True, 'Scholar', 0, TENANT_A)]
+        cur = _FakeCursor(scripted_results=[existing_rows])
+        with patch.object(views, 'connection', _FakeConnection(cur)), \
+             patch.object(views, 'import_provenance'), \
+             patch.object(views, 'affiliation_auto_verify') as mock_verify:
+            resp = views.create_paper(_req(
+                'POST', '/api/manual-papers/', data={'title': title}, user=user,
+            ))
+        self.assertEqual(resp.status_code, 409)
+        mock_verify.trigger_verify_for_paper.assert_not_called()
 
 
 class TenantIsolationTests(unittest.TestCase):
@@ -187,10 +239,16 @@ class TenantIsolationTests(unittest.TestCase):
 
     def test_author_user_id_from_another_tenant_is_not_linked(self):
         user = make_user(tenant_id=TENANT_A, perms=('trigger_sync',))
-        cur = _FakeCursor(scripted_results=[[], (123,), None])  # no dup, new paper, Users lookup misses
+        # 4th entry (1,) is the RecordID returned by import_provenance.
+        # record_success()'s own INSERT ... RETURNING "RecordID" (see the
+        # identical note above test_confirm_despite_duplicates_proceeds_
+        # past_title_candidates).
+        cur = _FakeCursor(scripted_results=[[], (123,), None, (1,)])  # no dup, new paper, Users lookup misses, RecordID
         with patch.object(views, 'connection', _FakeConnection(cur)), \
              patch.object(views, 'transaction', _NullAtomic()), \
-             patch.object(views, 'audit'):
+             patch.object(views, 'audit'), \
+             patch.object(views, 'import_provenance'), \
+             patch.object(views, 'affiliation_auto_verify'):
             resp = views.create_paper(_req(
                 'POST', '/api/manual-papers/',
                 data={'title': 'A Title Long Enough To Pass Validation Easily',
@@ -198,9 +256,12 @@ class TenantIsolationTests(unittest.TestCase):
                 user=user,
             ))
         self.assertEqual(resp.status_code, 201)
-        insert_authors_call = cur.calls[-1]
+        # Found by content, not position -- import_provenance.record_success()
+        # (patched out above via `views.import_provenance`, but still called
+        # for real from INSIDE manual_paper_service.py's own unaffected
+        # reference) issues further calls after this one.
+        insert_authors_call = next(c for c in cur.calls if 'INSERT INTO "Authors"' in c[0])
         sql, params = insert_authors_call
-        self.assertIn('INSERT INTO "Authors"', sql)
         self.assertIsNone(params[0])  # UserID bound as NULL, not the cross-tenant 777
 
 
@@ -223,6 +284,12 @@ class _NullAtomic:
 
     def set_rollback(self, _):
         pass
+
+    def on_commit(self, func):
+        # __exit__ above never reports a rollback in any test that uses
+        # this stand-in, so firing immediately is equivalent to the real
+        # thing for test purposes.
+        func()
 
 
 if __name__ == '__main__':

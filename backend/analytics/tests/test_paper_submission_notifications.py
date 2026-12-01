@@ -266,7 +266,13 @@ def main():
     resp3_sub = submit(researcher3, tenant_a, f"{MARKER_DOI_PREFIX}t3", f"{MARKER} T3")
     sub3_id = resp3_sub.data["submissionId"]
     req = make_request(rf, f'/api/paper-submissions/{sub3_id}/approve/', {}, FakeUser(reviewer3, tenant_a))
-    resp3 = views.approve_submission(req, sub3_id)
+    # Phase 3.6, Slice 2: approve_submission() now also schedules a
+    # background affiliation-verify subprocess on_commit -- patched out
+    # here (this file is about notifications, not that trigger, which
+    # has its own dedicated tests) so this run never spawns a real
+    # subprocess against a fake test DOI.
+    with patch.object(views, 'affiliation_auto_verify'):
+        resp3 = views.approve_submission(req, sub3_id)
     paper3_id = resp3.data.get("createdPaperId")
     if paper3_id:
         created_paper_ids.append(paper3_id)

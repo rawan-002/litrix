@@ -60,6 +60,7 @@ from rest_framework.response import Response
 
 from accounts.views import audit
 
+from . import affiliation_auto_verify
 from . import import_provenance
 from . import paper_submission_notifications as notifications
 from . import paper_submission_service as svc
@@ -314,6 +315,15 @@ def approve_submission(request, submission_id: int):
             with connection.cursor() as cur:
                 paper_id = svc.approve_submission(cur, request.user, submission_id)
                 transaction.on_commit(lambda: notifications.notify_decision(submission_id, "APPROVED"))
+                # Phase 3.6, Slice 2: fired for BOTH submission types, not
+                # just NEW -- a CLAIM's existingPaperId is already verified
+                # in the common case, and affiliation_verifier.py's default
+                # selection (resume=True) is a safe no-op on an
+                # already-current-version row, so this never does
+                # redundant work on the common CLAIM path; it only matters
+                # for the rarer case of claiming onto a paper that was
+                # itself never verified.
+                transaction.on_commit(lambda: affiliation_auto_verify.trigger_verify_for_paper(paper_id))
     except svc.SubmissionError as exc:
         return _error_response(exc)
     except Exception:

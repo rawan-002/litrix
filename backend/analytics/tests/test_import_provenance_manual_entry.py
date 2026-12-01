@@ -44,8 +44,16 @@ from django.test import RequestFactory  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from analytics import manual_paper_views as views  # noqa: E402
 from analytics import manual_paper_service as svc  # noqa: E402
+from analytics import affiliation_auto_verify  # noqa: E402
 
-TABLES = ["ResearchPaper", "Authors", "AuditLog", "ImportRun",
+# Phase 3.6, Slice 2: create_paper() now also schedules a background
+# affiliation-verify subprocess on_commit for every successful create.
+# Disabled for this whole script's run (same reasoning as the sibling
+# Phase 3.2 test files' own identical monkeypatch) -- this file is about
+# ImportRun/PaperImportRecord provenance, not that trigger.
+affiliation_auto_verify.trigger_verify_for_paper = lambda paper_id: None
+
+TABLES =["ResearchPaper", "Authors", "AuditLog", "ImportRun",
           "PaperImportRecord", "PaperFieldProvenance", "Journals",
           "JournalRankings", "Tenant", "Users", "Role", "RolePermission"]
 
