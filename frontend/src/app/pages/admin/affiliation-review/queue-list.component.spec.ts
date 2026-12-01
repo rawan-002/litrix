@@ -1,0 +1,189 @@
+import { TestBed } from '@angular/core/testing';
+import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { provideRouter } from '@angular/router';
+import { QueueListComponent } from './queue-list.component';
+import { environment } from '../../../../environments/environment';
+
+const BASE = `${environment.apiBaseUrl}/affiliation-review`;
+
+function page(papers: unknown[], total: number, limit = 25, offset = 0) {
+  return { papers, total, limit, offset };
+}
+
+function fakePaper(paperId: number, title = 'A Paper') {
+  return {
+    paperId, title, pubYear: 2025, doi: '10.1/x', verificationSource: null,
+    authors: ['A. Author'],
+  };
+}
+
+function fakePapers(n: number, startId: number) {
+  return Array.from({ length: n }, (_, i) => fakePaper(startId + i));
+}
+
+describe('QueueListComponent', () => {
+  let httpMock: HttpTestingController;
+
+  beforeEach(() => {
+    TestBed.configureTestingModule({
+      imports: [QueueListComponent],
+      providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([])],
+    });
+    httpMock = TestBed.inject(HttpTestingController);
+  });
+
+  afterEach(() => {
+    httpMock.verify();
+  });
+
+  it('defaults to yearMin=2024, no hasDoi filter, the component\'s own page size', () => {
+    TestBed.createComponent(QueueListComponent);
+    const req = httpMock.expectOne(`${BASE}/papers/?yearMin=2024&limit=25&offset=0`);
+    req.flush(page([], 0));
+  });
+
+  it('switching to "All years" sends an EXPLICIT empty yearMin, not an omitted one', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    httpMock.expectOne(`${BASE}/papers/?yearMin=2024&limit=25&offset=0`).flush(page([], 0));
+    await fixture.whenStable();
+
+    fixture.componentInstance.setYearFilter('all');
+    const req = httpMock.expectOne(`${BASE}/papers/?yearMin=&limit=25&offset=0`);
+    req.flush(page([], 0));
+  });
+
+  it('the has-DOI filter resets to offset 0 and is included in the query', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    httpMock.expectOne(`${BASE}/papers/?yearMin=2024&limit=25&offset=0`).flush(page([], 0));
+    await fixture.whenStable();
+
+    fixture.componentInstance.setHasDoiFilter('true');
+    const req = httpMock.expectOne(`${BASE}/papers/?yearMin=2024&hasDoi=true&limit=25&offset=0`);
+    req.flush(page([], 0));
+  });
+
+  it('shows a retry-able error state on load failure, never an empty-state lie', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    httpMock.expectOne(r => r.url.includes('/papers/'))
+      .flush({ error: 'server_error' }, { status: 500, statusText: 'Server Error' });
+    await fixture.whenStable();
+
+    expect(fixture.componentInstance.loadFailed()).toBe(true);
+  });
+
+  it('pagination: hasNextPage/hasPrevPage follow offset+returned-count vs the server total', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    const c = fixture.componentInstance;
+    // Page 1: 25 rows (a full page), server total = 30 -- 5 more exist.
+    httpMock.expectOne(r => r.url.includes('/papers/')).flush(page(fakePapers(25, 1), 30, 25, 0));
+    await fixture.whenStable();
+
+    expect(c.hasNextPage()).toBe(true);  // 0 + 25 < 30
+    expect(c.hasPrevPage()).toBe(false); // offset is 0
+
+    c.nextPage();
+    const req2 = httpMock.expectOne(r => r.url.includes('/papers/'));
+    expect(req2.request.url).toContain('offset=25');
+    // Page 2: the remaining 5 rows -- nothing left after this.
+    req2.flush(page(fakePapers(5, 26), 30, 25, 25));
+    await fixture.whenStable();
+
+    expect(c.hasPrevPage()).toBe(true);  // offset is 25
+    expect(c.hasNextPage()).toBe(false); // 25 + 5 == 30, not < 30
+  });
+
+  it('nextPage() is a no-op while a request is already in flight', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    const c = fixture.componentInstance;
+    httpMock.expectOne(r => r.url.includes('/papers/')).flush(page([fakePaper(1)], 100));
+    await fixture.whenStable();
+
+    c.nextPage();
+    c.nextPage(); // second call while the first page-2 request is still in flight
+    const reqs = httpMock.match(r => r.url.includes('/papers/'));
+    expect(reqs.length).toBe(1);
+    reqs[0].flush(page([fakePaper(2)], 100, 25, 25));
+  });
+
+  it('a successful decide removes the row and decrements the total, without a refetch', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    const c = fixture.componentInstance;
+    httpMock.expectOne(r => r.url.includes('/papers/')).flush(page([fakePaper(1), fakePaper(2)], 2));
+    await fixture.whenStable();
+
+    c.openDecide(c.papers()[0], true);
+    c.decideReason.set('Confirmed via OpenAlex.');
+    const confirmPromise = c.confirmDecide();
+
+    const decideReq = httpMock.expectOne(`${BASE}/papers/1/decide/`);
+    expect(decideReq.request.method).toBe('POST');
+    expect(decideReq.request.body).toEqual({ decision: true, reason: 'Confirmed via OpenAlex.' });
+    decideReq.flush({ ok: true, paperId: 1, attestationId: 10, decision: true, supersededAttestationIds: [] });
+    await confirmPromise;
+
+    expect(c.papers().map(p => p.paperId)).toEqual([2]);
+    expect(c.total()).toBe(1);
+    expect(c.decidingPaper()).toBeNull(); // dialog closed on success
+  });
+
+  it('a decide error shows the backend\'s own code/message and keeps the dialog open', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    const c = fixture.componentInstance;
+    httpMock.expectOne(r => r.url.includes('/papers/')).flush(page([fakePaper(1)], 1));
+    await fixture.whenStable();
+
+    c.openDecide(c.papers()[0], true);
+    c.decideReason.set('Some reason.');
+    const confirmPromise = c.confirmDecide();
+
+    const decideReq = httpMock.expectOne(`${BASE}/papers/1/decide/`);
+    decideReq.flush(
+      { error: 'conflict_of_interest', message: 'you are linked as an author of this paper and may not decide its affiliation' },
+      { status: 403, statusText: 'Forbidden' },
+    );
+    await confirmPromise;
+
+    expect(c.papers().map(p => p.paperId)).toEqual([1]); // row NOT removed
+    expect(c.decidingPaper()).not.toBeNull(); // dialog stays open
+    expect(c.decideError()?.code).toBe('conflict_of_interest');
+    expect(c.decideError()?.message).toContain('linked as an author');
+  });
+
+  it('a serializer-shaped error ({error, details}, no message) still produces a readable message', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    const c = fixture.componentInstance;
+    httpMock.expectOne(r => r.url.includes('/papers/')).flush(page([fakePaper(1)], 1));
+    await fixture.whenStable();
+
+    c.openDecide(c.papers()[0], true);
+    c.decideReason.set('x');
+    const confirmPromise = c.confirmDecide();
+
+    const decideReq = httpMock.expectOne(`${BASE}/papers/1/decide/`);
+    decideReq.flush(
+      { error: 'invalid_request', details: { reason: ['This field may not be blank.'] } },
+      { status: 400, statusText: 'Bad Request' },
+    );
+    await confirmPromise;
+
+    expect(c.decideError()?.code).toBe('invalid_request');
+    expect(c.decideError()?.message).toContain('reason');
+  });
+
+  it('the Confirm button is disabled until a non-empty reason is entered', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    const c = fixture.componentInstance;
+    httpMock.expectOne(r => r.url.includes('/papers/')).flush(page([fakePaper(1)], 1));
+    await fixture.whenStable();
+
+    c.openDecide(c.papers()[0], true);
+    expect(c.canConfirmDecide()).toBe(false);
+
+    c.decideReason.set('   ');
+    expect(c.canConfirmDecide()).toBe(false); // whitespace-only doesn't count
+
+    c.decideReason.set('A real reason.');
+    expect(c.canConfirmDecide()).toBe(true);
+  });
+});

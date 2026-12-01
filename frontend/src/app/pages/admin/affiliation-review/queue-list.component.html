@@ -1,0 +1,192 @@
+<div class="max-w-6xl mx-auto px-4 py-8">
+  <div class="mb-6">
+    <h1 class="text-xl font-semibold text-ink-900">Affiliation Review</h1>
+    <p class="text-sm text-ink-500 mt-1">
+      Publications whose Al-Baha affiliation has never been confirmed either way.
+    </p>
+  </div>
+
+  <!-- Filters -->
+  <div class="flex flex-wrap items-center gap-3 mb-4">
+    <div class="flex rounded-lg border border-ink-200 overflow-hidden text-sm">
+      <button (click)="setYearFilter('2024')"
+              [class.bg-accent]="yearFilter() === '2024'"
+              [class.text-white]="yearFilter() === '2024'"
+              [class.text-ink-600]="yearFilter() !== '2024'"
+              class="px-3 py-1.5 transition-colors">
+        2024+
+      </button>
+      <button (click)="setYearFilter('all')"
+              [class.bg-accent]="yearFilter() === 'all'"
+              [class.text-white]="yearFilter() === 'all'"
+              [class.text-ink-600]="yearFilter() !== 'all'"
+              class="px-3 py-1.5 border-l border-ink-200 transition-colors">
+        All years
+      </button>
+    </div>
+
+    <div class="flex rounded-lg border border-ink-200 overflow-hidden text-sm">
+      <button (click)="setHasDoiFilter('')"
+              [class.bg-accent]="hasDoiFilter() === ''"
+              [class.text-white]="hasDoiFilter() === ''"
+              [class.text-ink-600]="hasDoiFilter() !== ''"
+              class="px-3 py-1.5 transition-colors">
+        Any DOI
+      </button>
+      <button (click)="setHasDoiFilter('true')"
+              [class.bg-accent]="hasDoiFilter() === 'true'"
+              [class.text-white]="hasDoiFilter() === 'true'"
+              [class.text-ink-600]="hasDoiFilter() !== 'true'"
+              class="px-3 py-1.5 border-l border-ink-200 transition-colors">
+        Has DOI
+      </button>
+      <button (click)="setHasDoiFilter('false')"
+              [class.bg-accent]="hasDoiFilter() === 'false'"
+              [class.text-white]="hasDoiFilter() === 'false'"
+              [class.text-ink-600]="hasDoiFilter() !== 'false'"
+              class="px-3 py-1.5 border-l border-ink-200 transition-colors">
+        No DOI
+      </button>
+    </div>
+  </div>
+
+  @if (loading()) {
+    <div class="text-center py-16 text-sm text-ink-400">Loading…</div>
+  } @else if (loadFailed()) {
+    <div class="flex items-center gap-3 bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm">
+      <span class="inline-flex items-center justify-center w-5 h-5 rounded-full
+                   bg-red-100 text-red-700 font-semibold text-xs shrink-0">!</span>
+      <div class="text-red-800">
+        {{ loadError()?.message }}
+        @if (loadError()?.code) {
+          <span class="text-red-500 font-mono text-xs ml-1">({{ loadError()?.code }})</span>
+        }
+      </div>
+    </div>
+  } @else {
+    <div class="bg-white rounded-2xl border border-ink-100 overflow-hidden">
+      <table class="w-full text-sm">
+        <thead>
+          <tr class="border-b border-ink-100 text-left text-xs text-ink-500 uppercase tracking-wide">
+            <th class="px-4 py-3 font-medium">Title</th>
+            <th class="px-4 py-3 font-medium w-16">Year</th>
+            <th class="px-4 py-3 font-medium">Authors</th>
+            <th class="px-4 py-3 font-medium w-24">DOI</th>
+            <th class="px-4 py-3 font-medium w-40">Quick check</th>
+            <th class="px-4 py-3 font-medium w-56">Decide</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-ink-100">
+          @for (p of papers(); track p.paperId) {
+            <tr class="hover:bg-ink-50 transition-colors">
+              <td class="px-4 py-3 font-medium text-ink-900 max-w-xs">{{ p.title }}</td>
+              <td class="px-4 py-3 text-ink-600">{{ p.pubYear ?? '—' }}</td>
+              <td class="px-4 py-3 text-ink-600 max-w-[16rem]">{{ authorsText(p) }}</td>
+              <td class="px-4 py-3">
+                @if (p.doi) {
+                  <a [href]="'https://doi.org/' + p.doi" target="_blank" rel="noopener"
+                     class="text-accent hover:underline">DOI ↗</a>
+                } @else {
+                  <span class="text-ink-300">—</span>
+                }
+              </td>
+              <td class="px-4 py-3 whitespace-nowrap">
+                <a [href]="'https://openalex.org/works?search=' + encodeURIComponent(p.title)"
+                   target="_blank" rel="noopener"
+                   class="text-ink-500 hover:text-accent hover:underline mr-2">OpenAlex</a>
+                <a [href]="'https://scholar.google.com/scholar?q=' + encodeURIComponent(p.title)"
+                   target="_blank" rel="noopener"
+                   class="text-ink-500 hover:text-accent hover:underline">Scholar</a>
+              </td>
+              <td class="px-4 py-3">
+                <div class="flex gap-2">
+                  <button (click)="openDecide(p, true)"
+                          class="px-2.5 py-1 rounded-lg bg-green-50 text-green-700 text-xs font-medium
+                                 hover:bg-green-100 transition-colors">
+                    Al-Baha ✓
+                  </button>
+                  <button (click)="openDecide(p, false)"
+                          class="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 text-xs font-medium
+                                 hover:bg-red-100 transition-colors">
+                    Not Al-Baha ✗
+                  </button>
+                </div>
+              </td>
+            </tr>
+          } @empty {
+            <tr>
+              <td colspan="6" class="px-6 py-10 text-center text-sm text-ink-400">
+                No pending papers match these filters.
+              </td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Pagination -->
+    <div class="flex items-center justify-between mt-4 text-sm text-ink-500">
+      <span>
+        @if (total() > 0) {
+          Showing {{ rangeStart() }}–{{ rangeEnd() }} of {{ total() }}
+        } @else {
+          0 results
+        }
+      </span>
+      <div class="flex gap-2">
+        <button (click)="prevPage()" [disabled]="!hasPrevPage()"
+                class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-600 text-xs font-medium
+                       hover:bg-ink-50 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+          Previous
+        </button>
+        <button (click)="nextPage()" [disabled]="!hasNextPage()"
+                class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-600 text-xs font-medium
+                       hover:bg-ink-50 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+          Next
+        </button>
+      </div>
+    </div>
+  }
+</div>
+
+<!-- Decide dialog -->
+@if (decidingPaper()) {
+  <div class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4"
+       (click)="closeDecide()">
+    <div class="bg-white rounded-2xl shadow-xl max-w-md w-full p-5" (click)="$event.stopPropagation()">
+      <h2 class="text-sm font-semibold text-ink-900 mb-1">
+        {{ decidingValue() ? 'Confirm: Al-Baha affiliation' : 'Confirm: Not Al-Baha affiliation' }}
+      </h2>
+      <p class="text-xs text-ink-500 mb-3 line-clamp-2">{{ decidingPaper()?.title }}</p>
+
+      <label class="block text-xs text-ink-500 mb-1.5">Reason (required)</label>
+      <textarea rows="3" [value]="decideReason()" (input)="decideReason.set($any($event.target).value)"
+                [disabled]="deciding()"
+                class="w-full px-3 py-2 rounded-lg border border-ink-200 text-sm focus:border-accent
+                       outline-none resize-none disabled:bg-ink-50"
+                placeholder="e.g. Confirmed via OpenAlex institution match."></textarea>
+
+      @if (decideError()) {
+        <div class="mt-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+          {{ decideError()?.message }}
+          @if (decideError()?.code) {
+            <span class="text-red-500 font-mono ml-1">({{ decideError()?.code }})</span>
+          }
+        </div>
+      }
+
+      <div class="flex gap-2 mt-4">
+        <button (click)="confirmDecide()" [disabled]="!canConfirmDecide()"
+                class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
+                       hover:bg-ink-700 transition-colors disabled:opacity-50">
+          {{ deciding() ? 'Saving…' : 'Confirm' }}
+        </button>
+        <button (click)="closeDecide()" [disabled]="deciding()"
+                class="px-4 py-1.5 rounded-lg border border-ink-200 text-ink-500 text-xs
+                       hover:bg-ink-50 transition-colors disabled:opacity-50">
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
+}

@@ -123,6 +123,13 @@ export class LayoutComponent implements OnInit {
       admin.push({ label: 'Duplicate Papers', icon: 'file-text', route: '/admin/duplicate-papers' });
     }
 
+    // Phase 3.5, Slice 1 -- deliberately separate from manage_users (a
+    // different review queue; granting/revoking one must never silently
+    // affect the other).
+    if (this.auth.hasPermission('review_affiliation')) {
+      admin.push({ label: 'Affiliation Review', icon: 'shield-check', route: '/admin/affiliation-review' });
+    }
+
     if (this.auth.hasPermission('manage_roles')) {
       admin.push({ label: 'Roles & Permissions', icon: 'shield-check', route: '/admin/roles' });
     }

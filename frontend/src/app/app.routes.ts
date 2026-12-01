@@ -138,6 +138,18 @@ export const routes: Routes = [
             .then((m) => m.ApprovalDetailComponent),
         canActivate: [permissionGuard('manage_users')],
       },
+      // Affiliation Review (Phase 3.5, Slice 1 -- REVIEWER_DIRECT only).
+      // Same permission that gates the backend API
+      // (review_affiliation, checked inside affiliation_review_service.py)
+      // -- same "guard is a UX convenience only, never the real security
+      // boundary" posture as the duplicate-papers routes above.
+      {
+        path: 'admin/affiliation-review',
+        loadComponent: () =>
+          import('./pages/admin/affiliation-review/queue-list.component')
+            .then((m) => m.QueueListComponent),
+        canActivate: [permissionGuard('review_affiliation')],
+      },
       {
         path: 'admin/sync',
         loadComponent: () =>
