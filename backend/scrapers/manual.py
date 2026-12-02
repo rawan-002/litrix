@@ -97,6 +97,10 @@ RESEARCHERS = {
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
+# Phase 3.6, Slice 3: affiliation_verifier is deliberately NOT imported
+# here at module level -- see _maybe_verify_created_or_updated_papers()'s
+# own docstring for why it is imported lazily, inside that function, with
+# both ImportError and SystemExit caught around the import itself.
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
@@ -589,6 +593,85 @@ def process_researcher(conn, uid, info, manual=False, tenant_id=None, import_run
           f"{n_failed} failed, {n_duplicate_in_run} duplicate in run")
 
 
+def _maybe_verify_created_or_updated_papers(import_run_id):
+    """Phase 3.6, Slice 3: runs affiliation_verifier.cmd_verify() IN-PROCESS
+    (never a subprocess -- manual.py already runs as its own standalone
+    process, whether invoked directly from the CLI or via accounts/
+    sync_views.py's trigger_sync; there is no Django-side wrapper able to
+    run the verifier after it exits the way _run_scraper() does for
+    scholar.py/orcid.py), scoped to exactly this run's own ImportRunID via
+    the Phase 3.6 Slice 1 --import-run selector, and ONLY if this run
+    actually created or updated at least one paper -- a run that touched
+    nothing (every paper already existed, unchanged) has nothing new for
+    the verifier to look at. Uses a fresh connection, entirely independent
+    of manual.py's own main `conn` (which may still be open/in use by the
+    caller) -- the exact same connection-per-call shape affiliation_verifier.
+    main() itself uses. Never raises -- a verification failure must never
+    be mistaken for a failure of the scrape run that already completed.
+
+    affiliation_verifier is imported LAZILY, here, rather than at module
+    level -- it runs module-level DB-config-loading code at import time
+    (see its own module docstring on keeping a Django-settings-aware
+    variant) that can call sys.exit() (raising SystemExit, NOT a plain
+    Exception) if that config is missing/invalid in whatever environment
+    manual.py happens to run in. manual.py must keep working -- and this
+    run must still be reported as the success it is -- even when the
+    verifier can't even be imported, so SystemExit is caught explicitly
+    alongside Exception/ImportError, logged, and skipped."""
+    try:
+        import affiliation_verifier
+    except (ImportError, SystemExit) as exc:
+        print(f"[verify] ImportRun {import_run_id}: affiliation_verifier could "
+              f"not be imported, skipping verification: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return
+
+    check_conn = db()
+    try:
+        check_cur = check_conn.cursor()
+        check_cur.execute(
+            'SELECT COUNT(*) FROM "PaperImportRecord" '
+            'WHERE "ImportRunID" = %s AND "OperationType" IN (\'CREATED\', \'UPDATED\')',
+            (import_run_id,),
+        )
+        touched_count = check_cur.fetchone()[0]
+    except Exception as exc:
+        print(f"[verify] ImportRun {import_run_id}: could not check for "
+              f"created/updated papers, skipping verification: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return
+    finally:
+        check_conn.close()
+
+    if touched_count == 0:
+        print(f"[verify] ImportRun {import_run_id}: nothing created/updated -- "
+              f"skipping affiliation verification.")
+        return
+
+    print(f"[verify] ImportRun {import_run_id}: {touched_count} paper(s) "
+          f"created/updated -- running affiliation verification...")
+    try:
+        verify_conn = psycopg2.connect(connect_timeout=15, **affiliation_verifier.DB_KWARGS)
+    except Exception as exc:
+        print(f"[verify] ImportRun {import_run_id}: could not connect for "
+              f"verification: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return
+    try:
+        verify_args = argparse.Namespace(
+            tier=None, source=None, limit=None, resume=True, re_verify=False,
+            retry_pending=False, years=None, user=None, department=None,
+            attributed=False, all_years=False, only_status=None,
+            include_manual_review=False, skip_current_revision=False,
+            import_run=import_run_id, paper_id=None, apply=True, mode='strict',
+        )
+        affiliation_verifier.cmd_verify(verify_conn, verify_args)
+    except Exception as exc:
+        print(f"[verify] ImportRun {import_run_id}: verification failed: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+    finally:
+        verify_conn.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--uid", type=int, default=None)
@@ -603,6 +686,17 @@ def main():
     ap.add_argument("--force", action="store_true",
                     help="No-op -- manual.py has no cooldown gate. Accepted "
                          "so the sync UI's force-sync doesn't crash.")
+    # Phase 3.6, Slice 3: same no-op-acceptance reasoning as --force above --
+    # accounts/sync_views.py's trigger_sync() appends --run-token uniformly
+    # to every source's args, including 'manual'. manual.py doesn't need it
+    # (it verifies itself in-process using its own import_run_id, never a
+    # lookup by token -- see --run-token's docstring in orcid.py/scholar.py
+    # for why THEY need one and this script doesn't), but must still accept
+    # it so a Django-triggered manual sync doesn't crash with "unrecognized
+    # arguments".
+    ap.add_argument("--run-token", dest="run_token", default=None,
+                    help="No-op here -- accepted so the sync UI's trigger "
+                         "doesn't crash. See module comment.")
     args = ap.parse_args()
 
     if args.uid is not None and args.uid not in RESEARCHERS:
@@ -637,6 +731,11 @@ def main():
 
     config_snapshot = {
         "script": "manual",
+        # Phase 3.6, Slice 3: 'user' is the unified key name orcid.py/
+        # scholar.py also use. 'uid' is KEPT alongside it, unchanged, for
+        # backward compatibility with any existing ConfigurationSnapshot
+        # reader/report that still looks for manual.py's original key.
+        "user": args.uid,
         "uid": args.uid,
         "manual_mode": bool(args.manual),
     }
@@ -693,6 +792,16 @@ def main():
         raise
     finally:
         conn.close()
+
+    # Phase 3.6, Slice 3: deliberately OUTSIDE the try/except above -- the
+    # run is already recorded as COMPLETED at this point (the try block
+    # re-raises on any failure, so this line is unreachable otherwise), so
+    # a problem during verification itself must never retroactively flip
+    # that already-correct status to FAILED. See
+    # _maybe_verify_created_or_updated_papers()'s own docstring for why
+    # this is in-process, scoped by import_run_id directly (no --run-token
+    # lookup needed here).
+    _maybe_verify_created_or_updated_papers(import_run_id)
 
     print("\nDone")
 

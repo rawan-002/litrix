@@ -831,6 +831,16 @@ def main():
                     help="ORCID-claimed only — skip OpenAlex orcid-filter "
                          "and author-lookup strategies. Use when you want "
                          "the researcher's curated ORCID record exactly.")
+    ap.add_argument("--run-token", dest="run_token", default=None,
+                    help="Phase 3.6, Slice 3: an opaque token the caller "
+                         "(accounts/sync_views.py's trigger_sync) generates "
+                         "per invocation and stores in this run's own "
+                         "ImportRun.ConfigurationSnapshot. Lets the caller "
+                         "look up exactly the ImportRun THIS invocation "
+                         "created afterwards, without relying on "
+                         "'the most recent ImportRun for this user' (a "
+                         "concurrent sync for the same researcher would "
+                         "race that). Not used by orcid.py itself.")
     args = ap.parse_args()
 
     if args.search:
@@ -883,6 +893,7 @@ def main():
         "mode": "orcid_lookup" if args.orcid else "openalex_author_id",
         "user": args.user,
         "strict": args.strict,
+        "run_token": args.run_token,
     }
     import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
         db, tenant_id=tenant_id, initiated_by_user_id=None,

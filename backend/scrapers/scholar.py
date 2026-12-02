@@ -240,11 +240,20 @@ def check_cooldown(conn, user_id):
 
 def main():
     if len(sys.argv) < 3:
-        print("Usage: python scrapers/scholar.py <scholar_id> <user_id> [--force]")
+        print("Usage: python scrapers/scholar.py <scholar_id> <user_id> [--force] [--run-token TOKEN]")
         sys.exit(1)
     scholar_id = sys.argv[1]
     user_id = int(sys.argv[2])
     force = '--force' in sys.argv[3:]
+    # Phase 3.6, Slice 3: an opaque token the caller (accounts/sync_views.py's
+    # trigger_sync) generates per invocation and stores in this run's own
+    # ImportRun.ConfigurationSnapshot -- same mechanism as orcid.py's own
+    # --run-token, added here for consistency, not used by scholar.py itself.
+    run_token = None
+    if '--run-token' in sys.argv:
+        idx = sys.argv.index('--run-token')
+        if idx + 1 < len(sys.argv):
+            run_token = sys.argv[idx + 1]
 
     # Phase 3.2, Slice 2: resolve TenantID FIRST -- before the cooldown
     # check, before any API call (Scholar fetch or OpenAlex enrichment).
@@ -293,8 +302,14 @@ def main():
     # KeyboardInterrupt -- marks it FAILED instead of leaving it stuck at
     # RUNNING (per the explicit decision to catch BaseException at this
     # outer level).
+    # Phase 3.6, Slice 3: scholar.py previously passed no config_snapshot
+    # at all. 'user' is added for consistency with orcid.py's/manual.py's
+    # own key name (not strictly needed by any lookup here), and
+    # 'run_token' is what accounts/sync_views.py's post-scrape
+    # verification step actually looks this ImportRun up by.
     import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
-        db, tenant_id=tenant_id, initiated_by_user_id=None, import_type='SCHOLAR')
+        db, tenant_id=tenant_id, initiated_by_user_id=None, import_type='SCHOLAR',
+        config_snapshot={"script": "scholar", "user": user_id, "run_token": run_token})
 
     conn = db()
     cur = conn.cursor()

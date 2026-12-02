@@ -1,6 +1,7 @@
 import os
 import subprocess
 import threading
+import uuid
 from pathlib import Path
 from django.db import connection
 from rest_framework import status
@@ -74,7 +75,69 @@ def check_sync_eligibility(user_id: int) -> dict:
     }
 
 
-def _run_scraper(job_id, source, args):
+def _maybe_verify_after_scrape(run_token):
+    """Phase 3.6, Slice 3: looks up the ImportRun THIS invocation of
+    scholar.py/orcid.py created, by its own --run-token -- never "the most
+    recent ImportRun for this user", which a concurrent sync for the same
+    researcher could race -- and runs affiliation_verifier.py --import-run
+    against it, ONLY if that run actually created or updated at least one
+    paper. Returns a dict recorded verbatim into SyncJob.Metadata
+    ['verification']; never raises (a verification problem must never be
+    mistaken for a failure of the scrape itself, which has already
+    completed by the time this runs).
+
+    Not called for source='manual' -- manual.py verifies itself in-process
+    (see scrapers/manual.py's own _maybe_verify_created_or_updated_papers()),
+    since it has no run-token lookup to perform (it already holds its own
+    import_run_id as a local variable)."""
+    if not run_token:
+        return {'ran': False, 'reason': 'no_run_token'}
+
+    connection.close()
+    try:
+        with connection.cursor() as cur:
+            cur.execute(
+                'SELECT "ImportRunID" FROM "ImportRun" '
+                '''WHERE "ConfigurationSnapshot"->>'run_token' = %s''',
+                [run_token],
+            )
+            row = cur.fetchone()
+        if not row:
+            return {'ran': False, 'reason': 'import_run_not_found_for_run_token'}
+        import_run_id = row[0]
+
+        with connection.cursor() as cur:
+            cur.execute(
+                'SELECT COUNT(*) FROM "PaperImportRecord" '
+                '''WHERE "ImportRunID" = %s AND "OperationType" IN ('CREATED', 'UPDATED')''',
+                [import_run_id],
+            )
+            touched_count = cur.fetchone()[0]
+        if touched_count == 0:
+            return {'ran': False, 'reason': 'no_created_or_updated_papers', 'import_run_id': import_run_id}
+    except Exception as e:
+        return {'ran': False, 'reason': f'lookup_failed: {e}'[:300]}
+
+    connection.close()
+    env = os.environ.copy()
+    env['PYTHONIOENCODING'] = 'utf-8'
+    verifier_script = str(BACKEND_DIR / 'affiliation_verifier.py')
+    try:
+        result = subprocess.run(
+            ['python', verifier_script, '--apply', '--import-run', str(import_run_id)],
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+            env=env, timeout=1800, cwd=str(PROJECT_ROOT),
+        )
+        return {'ran': True, 'import_run_id': import_run_id, 'returncode': result.returncode}
+    except subprocess.TimeoutExpired:
+        return {'ran': True, 'import_run_id': import_run_id, 'returncode': None, 'error': 'timeout'}
+    except Exception as e:
+        return {'ran': True, 'import_run_id': import_run_id, 'returncode': None, 'error': str(e)[:300]}
+    finally:
+        connection.close()
+
+
+def _run_scraper(job_id, source, args, run_token=None):
     with connection.cursor() as cur:
         cur.execute(
             'UPDATE "SyncJob" SET "Status" = %s, "StartedAt" = NOW() WHERE "JobID" = %s',
@@ -100,6 +163,16 @@ def _run_scraper(job_id, source, args):
     env = os.environ.copy()
     env['PYTHONIOENCODING'] = 'utf-8'
 
+    # Phase 3.6, Slice 3 fix: run the verifier step only if the scrape
+    # itself succeeded AND the source is one that needs this wrapper to
+    # trigger it at all (manual.py handles this itself). `will_verify`
+    # decides whether a SECOND, separate update happens below, after the
+    # scrape's own Status/FinishedAt/ErrorMessage/stdout_tail are already
+    # written -- a SyncJob must never sit at 'running' for the whole
+    # duration of a step (affiliation_verifier.py, up to 30 min) the job
+    # list doesn't need to block on.
+    will_verify = False
+
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True,
@@ -107,22 +180,34 @@ def _run_scraper(job_id, source, args):
             env=env, timeout=600, cwd=str(PROJECT_ROOT),
         )
         ok = result.returncode == 0
+
+        if not ok:
+            verification = {'ran': False, 'reason': 'scrape_did_not_succeed'}
+        elif source not in ('scholar', 'orcid'):
+            verification = {'ran': False, 'reason': 'not_applicable_for_source'}
+        else:
+            will_verify = True
+            verification = {'status': 'queued'}
+
+        # Same idle-connection reasoning as everywhere else in this file --
+        # closed right before the write that actually matters.
+        connection.close()
         with connection.cursor() as cur:
             cur.execute('''
                 UPDATE "SyncJob"
                 SET "Status" = %s,
                     "FinishedAt" = NOW(),
                     "ErrorMessage" = %s,
-                    "Metadata" = jsonb_set(
-                        COALESCE("Metadata", '{}'::jsonb),
-                        '{stdout_tail}',
-                        to_jsonb(%s::text)
+                    "Metadata" = COALESCE("Metadata", '{}'::jsonb) || jsonb_build_object(
+                        'stdout_tail', %s,
+                        'verification', %s::jsonb
                     )
                 WHERE "JobID" = %s
             ''', [
                 'completed' if ok else 'failed',
                 None if ok else (result.stderr or '')[-500:],
                 (result.stdout or '')[-2000:],
+                __import__('json').dumps(verification),
                 job_id,
             ])
     except subprocess.TimeoutExpired:
@@ -132,6 +217,7 @@ def _run_scraper(job_id, source, args):
                 '"ErrorMessage" = %s WHERE "JobID" = %s',
                 ['failed', 'Timeout (10min)', job_id],
             )
+        return
     except Exception as e:
         with connection.cursor() as cur:
             cur.execute(
@@ -139,6 +225,36 @@ def _run_scraper(job_id, source, args):
                 '"ErrorMessage" = %s WHERE "JobID" = %s',
                 ['failed', str(e), job_id],
             )
+        return
+
+    if not will_verify:
+        return
+
+    # Phase 3.6, Slice 3 fix: the scrape's own Status/FinishedAt are
+    # ALREADY committed above -- everything from here on touches ONLY
+    # Metadata.verification, via a plain merge (COALESCE(...) || ...)
+    # that can never clobber Status/FinishedAt/ErrorMessage. A problem
+    # anywhere in this block (including inside _maybe_verify_after_scrape,
+    # though it already never raises) must never flip an already-correct
+    # 'completed' SyncJob to 'failed' -- so it is caught here, separately
+    # from the scrape's own except blocks above, and simply logged.
+    try:
+        final_verification = _maybe_verify_after_scrape(run_token)
+    except Exception as e:
+        final_verification = {'ran': False, 'reason': f'unexpected_error: {e}'[:300]}
+
+    try:
+        connection.close()
+        with connection.cursor() as cur:
+            cur.execute('''
+                UPDATE "SyncJob"
+                SET "Metadata" = COALESCE("Metadata", '{}'::jsonb) || jsonb_build_object(
+                    'verification', %s::jsonb
+                )
+                WHERE "JobID" = %s
+            ''', [__import__('json').dumps(final_verification), job_id])
+    except Exception:
+        pass
 
 
 @api_view(['POST'])
@@ -186,12 +302,21 @@ def trigger_sync(request):
             status=status.HTTP_409_CONFLICT,
         )
 
+    # Phase 3.6, Slice 3: generated here (not read back from the scraper's
+    # own output) so _run_scraper() can look up exactly the ImportRun THIS
+    # invocation creates afterwards, without relying on "the most recent
+    # ImportRun for this user" -- a concurrent sync for the same researcher
+    # would race that lookup. Passed to every source uniformly; manual.py
+    # accepts and ignores it (see its own --run-token no-op comment).
+    run_token = str(uuid.uuid4())
+
     if source == 'scholar':
         args = [scholar_id, str(target_user_id)]
     elif source == 'orcid':
         args = ['--orcid', orcid_id, '--user', str(target_user_id)]
     else:
         args = ['--uid', str(target_user_id)]
+    args += ['--run-token', run_token]
 
     # Pass --force through: the scraper enforces the same cooldown itself,
     # so without it the script refuses to call SerpAPI even if the API
@@ -220,7 +345,7 @@ def trigger_sync(request):
         job_id = cur.fetchone()[0]
 
     threading.Thread(
-        target=_run_scraper, args=(job_id, source, args), daemon=True,
+        target=_run_scraper, args=(job_id, source, args, run_token), daemon=True,
     ).start()
 
     return Response({

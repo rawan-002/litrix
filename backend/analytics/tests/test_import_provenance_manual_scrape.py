@@ -16,17 +16,35 @@
 # per-test to an injected test config -- never the real ~6-researcher
 # production list. openalex_by_doi/openalex_search_paper are monkeypatched
 # per-test; no real network call is made anywhere in this file.
+import builtins
 import os
 import sys
 import json
 import threading
 import psycopg2
+# Aliased -- main() below already defines its own local `patch()` helper
+# (the OpenAlex monkeypatch function), which would otherwise shadow this.
+from unittest.mock import patch as mock_patch
 
 BACKEND = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, BACKEND)
 sys.path.insert(0, os.path.join(BACKEND, "scrapers"))
 
 import manual  # noqa: E402 -- backend/scrapers/manual.py
+
+# Phase 3.6, Slice 3: main() now also calls
+# _maybe_verify_created_or_updated_papers() at the end of every
+# successful run. That function opens a connection via
+# affiliation_verifier.DB_KWARGS, which (unlike manual.db here, hardcoded
+# to ::1:5433/litrix_mt_test) is built from the real ambient environment
+# at affiliation_verifier.py's OWN import time -- letting it run for real
+# in this file risks reaching a completely different database. Disabled
+# for this whole script's run; its own behavior has dedicated, fully
+# mocked unit tests in test_manual_auto_verify_trigger.py. The REAL
+# function is saved here so Test 17 below can restore it for just that
+# one test (it needs the real lazy-import behavior, not this no-op).
+_REAL_MAYBE_VERIFY_CREATED_OR_UPDATED_PAPERS = manual._maybe_verify_created_or_updated_papers
+manual._maybe_verify_created_or_updated_papers = lambda import_run_id: None
 
 TABLES = ["ResearchPaper", "Authors", "Researcher", "ImportRun",
           "PaperImportRecord", "PaperFieldProvenance", "Journals", "Tenant", "Users"]
@@ -739,6 +757,103 @@ def main():
     results['14_force_flag_accepted_no_op'] = t14_pass
     print(f"\nTest 14 (--force accepted as no-op): exit_code={exit_code_14} (expected 0/None) "
           f"paper_created={rp14 is not None} -> {'PASS' if t14_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 15 (Phase 3.6, Slice 3): --uid X --run-token TOKEN runs
+    # normally (no crash from an unrecognized argument) -- same
+    # no-op-acceptance reasoning as --force (Test 14). manual.py doesn't
+    # use the token itself (see its own --run-token help text).
+    # ------------------------------------------------------------------
+    user_15 = create_test_user(tenant_a)
+    t15_title = f"{MARKER} T15 run-token flag accepted"
+    cfg_15 = {user_15: researcher_config("Test Fifteen", [paper_meta(t15_title, year=2024)])}
+    patch(search=lambda t, y, ln: None)
+    exit_code_15 = run_manual_main(["--uid", str(user_15), "--run-token", "tok-t15-noop"], cfg_15)
+    unpatch()
+
+    rp15 = paper_row(t15_title)
+    if rp15:
+        created_paper_ids.append(rp15[0])
+    run15_id = latest_run_id(cur, tenant_a)
+    if run15_id and run15_id not in created_run_ids:
+        created_run_ids.append(run15_id)
+    t15_pass = (exit_code_15 in (0, None) and rp15 is not None)
+    results['15_run_token_flag_accepted_no_op'] = t15_pass
+    print(f"\nTest 15 (--run-token accepted as no-op): exit_code={exit_code_15} (expected 0/None) "
+          f"paper_created={rp15 is not None} -> {'PASS' if t15_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 16 (Phase 3.6, Slice 3): ConfigurationSnapshot stores the
+    # unified 'user' key ALONGSIDE the original 'uid' key, unchanged --
+    # backward compatibility for any existing reader of the old key.
+    # ------------------------------------------------------------------
+    user_16 = create_test_user(tenant_a)
+    t16_title = f"{MARKER} T16 unified snapshot key"
+    cfg_16 = {user_16: researcher_config("Test Sixteen", [paper_meta(t16_title, year=2024)])}
+    patch(search=lambda t, y, ln: None)
+    run_manual_main(["--uid", str(user_16)], cfg_16)
+    unpatch()
+
+    rp16 = paper_row(t16_title)
+    if rp16:
+        created_paper_ids.append(rp16[0])
+    run16_id = latest_run_id(cur, tenant_a)
+    if run16_id and run16_id not in created_run_ids:
+        created_run_ids.append(run16_id)
+    cur.execute(
+        'SELECT "ConfigurationSnapshot"->>\'user\', "ConfigurationSnapshot"->>\'uid\' '
+        'FROM "ImportRun" WHERE "ImportRunID" = %s', (run16_id,),
+    )
+    stored_user_16, stored_uid_16 = cur.fetchone() if run16_id else (None, None)
+    t16_pass = stored_user_16 == str(user_16) and stored_uid_16 == str(user_16)
+    results['16_configuration_snapshot_has_both_user_and_uid_keys'] = t16_pass
+    print(f"\nTest 16 ('user' + 'uid' both stored): user={stored_user_16!r} uid={stored_uid_16!r} "
+          f"(both expected '{user_16}') -> {'PASS' if t16_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 17 (Phase 3.6, Slice 3 fix, 2026-12-02): if affiliation_verifier
+    # can't even be IMPORTED (simulating its own module-level DB-config
+    # loader calling sys.exit() -> SystemExit, not a plain Exception)
+    # during manual.py's lazy `import affiliation_verifier`, the run
+    # still completes normally and its ImportRun stays COMPLETED -- never
+    # FAILED. Restores the REAL _maybe_verify_created_or_updated_papers
+    # for just this one test (every other test here uses the no-op
+    # override installed at the top of this file).
+    # ------------------------------------------------------------------
+    user_17 = create_test_user(tenant_a)
+    t17_title = f"{MARKER} T17 verifier import failure tolerated"
+    cfg_17 = {user_17: researcher_config("Test Seventeen", [paper_meta(t17_title, year=2024)])}
+    t17_oa = fake_oa(doi="10.9999/test-manual-t17", pub_year=2024, work_id="Wman17")
+    patch(search=lambda t, y, ln: t17_oa)
+
+    original_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == 'affiliation_verifier':
+            raise SystemExit(1)
+        return original_import(name, *args, **kwargs)
+
+    manual._maybe_verify_created_or_updated_papers = _REAL_MAYBE_VERIFY_CREATED_OR_UPDATED_PAPERS
+    try:
+        with mock_patch('builtins.__import__', side_effect=fake_import):
+            exit_code_17 = run_manual_main(["--uid", str(user_17)], cfg_17)
+    finally:
+        manual._maybe_verify_created_or_updated_papers = lambda import_run_id: None
+    unpatch()
+
+    rp17 = paper_row(t17_title)
+    if rp17:
+        created_paper_ids.append(rp17[0])
+    run17_id = latest_run_id(cur, tenant_a)
+    if run17_id and run17_id not in created_run_ids:
+        created_run_ids.append(run17_id)
+    cur.execute('SELECT "Status" FROM "ImportRun" WHERE "ImportRunID" = %s', (run17_id,))
+    run17_status = cur.fetchone()[0] if run17_id else None
+    t17_pass = (exit_code_17 in (0, None) and rp17 is not None and run17_status == 'COMPLETED')
+    results['17_verifier_import_system_exit_tolerated_run_stays_completed'] = t17_pass
+    print(f"\nTest 17 (affiliation_verifier import raises SystemExit, tolerated): "
+          f"exit_code={exit_code_17} (expected 0/None) paper_created={rp17 is not None} "
+          f"run_status={run17_status!r} (expected 'COMPLETED') -> {'PASS' if t17_pass else 'FAIL'}")
 
     conn.commit()
 

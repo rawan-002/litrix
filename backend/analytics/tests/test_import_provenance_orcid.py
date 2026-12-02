@@ -776,6 +776,33 @@ def main():
     print(f"\nTest 13 (direct upsert_work call, sync_all_researchers style): paper_id={paper_id_13} "
           f"was_new={was_new_13} tenant={tenant13} (expected {tenant_b}) -> {'PASS' if t13_pass else 'FAIL'}")
 
+    # ------------------------------------------------------------------
+    # Test 14 (Phase 3.6, Slice 3): --run-token is stored verbatim in this
+    # run's own ImportRun.ConfigurationSnapshot -- the mechanism accounts/
+    # sync_views.py's post-scrape verification step looks this ImportRun
+    # up by, instead of "the most recent ImportRun for this user".
+    # ------------------------------------------------------------------
+    user_14 = create_test_user(tenant_a)
+    t14_title = f"{MARKER} T14 run-token propagation"
+    t14_work = fake_work(t14_title, doi="10.9999/test-orcid-t14", openalex_id="Wt14")
+    patch(owbai=lambda aid: [t14_work])
+    run_orcid_main(["--openalex-id", "Wt14", "--user", str(user_14), "--run-token", "tok-t14-abc"])
+    unpatch()
+
+    run_id_14 = latest_run_id(cur, tenant_a, 'OPENALEX')
+    if run_id_14:
+        created_run_ids.append(run_id_14)
+    cur.execute('SELECT "ConfigurationSnapshot"->>\'run_token\' FROM "ImportRun" WHERE "ImportRunID" = %s',
+                (run_id_14,))
+    stored_run_token_14 = cur.fetchone()[0] if run_id_14 else None
+    rp14 = paper_row(t14_title)
+    if rp14:
+        created_paper_ids.append(rp14[0])
+    t14_pass = stored_run_token_14 == "tok-t14-abc"
+    results['14_run_token_stored_in_configuration_snapshot'] = t14_pass
+    print(f"\nTest 14 (--run-token stored in ConfigurationSnapshot): stored={stored_run_token_14!r} "
+          f"(expected 'tok-t14-abc') -> {'PASS' if t14_pass else 'FAIL'}")
+
     conn.commit()
 
     # ------------------------------------------------------------------

@@ -1,6 +1,7 @@
 import json
 import logging
 import threading
+import uuid
 
 from django.contrib.auth.hashers import make_password, check_password
 from django.db import connection, transaction
@@ -65,6 +66,14 @@ def _kickoff_initial_sync(
     else:
         return None  # No academic IDs — nothing to sync.
 
+    # Phase 3.6, Slice 3: same reasoning as sync_views.trigger_sync()'s own
+    # run_token -- lets _run_scraper() look up exactly the ImportRun THIS
+    # invocation creates, so the new researcher's papers get an automatic
+    # affiliation-verify pass too, instead of staying NULL until someone
+    # happens to run a tenant-wide sweep.
+    run_token = str(uuid.uuid4())
+    args += ['--run-token', run_token]
+
     with connection.cursor() as cur:
         # %s::jsonb is required: psycopg2 binds the dumped string as TEXT,
         # and Postgres won't implicitly cast TEXT → JSONB on INSERT (you'd
@@ -89,7 +98,7 @@ def _kickoff_initial_sync(
     # owner of _run_scraper.
     from .sync_views import _run_scraper
     threading.Thread(
-        target=_run_scraper, args=(job_id, source, args), daemon=True,
+        target=_run_scraper, args=(job_id, source, args, run_token), daemon=True,
     ).start()
     return job_id
 

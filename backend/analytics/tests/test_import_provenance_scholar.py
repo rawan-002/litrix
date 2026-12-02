@@ -137,9 +137,9 @@ def main():
         scholar.openalex_enrich = original_enrich
         scholar.check_cooldown = original_cooldown
 
-    def run_main(scholar_id, user_id):
+    def run_main(scholar_id, user_id, extra_args=None):
         old_argv = sys.argv
-        sys.argv = ["scholar.py", scholar_id, str(user_id)]
+        sys.argv = ["scholar.py", scholar_id, str(user_id)] + list(extra_args or [])
         exit_code = None
         try:
             scholar.main()
@@ -578,6 +578,40 @@ def main():
     print(f"\nTest 9 (duplicate SourceRecordID in one run, no hang): hung={t9_hung} (expected False) "
           f"run_status={run9_status} (expected COMPLETED) papers_created={len(rp9_rows)} (expected 1) "
           f"pir_count_for_key={pir9_count} (expected 1) -> {'PASS' if t9_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 10 (Phase 3.6, Slice 3): --run-token is stored verbatim in this
+    # run's own ImportRun.ConfigurationSnapshot -- the mechanism accounts/
+    # sync_views.py's post-scrape verification step looks this ImportRun
+    # up by, instead of "the most recent ImportRun for this user". Also
+    # confirms 'user' is now stored alongside it (scholar.py previously
+    # passed no config_snapshot at all).
+    # ------------------------------------------------------------------
+    t10_title = f"{MARKER_TITLE} T10 run-token propagation"
+    patch(
+        fetch=lambda sid: ([fake_article(t10_title, year=2024, cites_id="t10cites")], []),
+        enrich=lambda title, authors: (None, None, None),
+    )
+    run_main("fake-scholar-10", user_a, extra_args=["--run-token", "tok-t10-xyz"])
+    unpatch()
+
+    run10_id = latest_run_id(cur, tenant_a)
+    if run10_id:
+        created_run_ids.append(run10_id)
+    cur.execute('SELECT "PaperID" FROM "ResearchPaper" WHERE "Title"=%s', (t10_title,))
+    rp10_row = cur.fetchone()
+    if rp10_row:
+        created_paper_ids.append(rp10_row[0])
+    cur.execute(
+        'SELECT "ConfigurationSnapshot"->>\'run_token\', "ConfigurationSnapshot"->>\'user\' '
+        'FROM "ImportRun" WHERE "ImportRunID" = %s', (run10_id,),
+    )
+    stored_run_token_10, stored_user_10 = cur.fetchone() if run10_id else (None, None)
+    t10_pass = stored_run_token_10 == "tok-t10-xyz" and stored_user_10 == str(user_a)
+    results['10_run_token_and_user_stored_in_configuration_snapshot'] = t10_pass
+    print(f"\nTest 10 (--run-token + 'user' stored in ConfigurationSnapshot): "
+          f"run_token={stored_run_token_10!r} (expected 'tok-t10-xyz') "
+          f"user={stored_user_10!r} (expected '{user_a}') -> {'PASS' if t10_pass else 'FAIL'}")
 
     conn.commit()
 
