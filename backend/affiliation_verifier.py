@@ -117,6 +117,15 @@ ALBAHA_NAME_PATTERNS = [
     rf'al[\s\-]?{_BAHA}\s+univ',            # Al-Baha / Al Baha / Albaha (+typos) University/Univ.
     rf'univ\w*\s+of\s+al[\s\-]?{_BAHA}',    # University of Al-Baha
     rf'al[\s\-]?{_BAHA}\s+(?:college|faculty)',  # Al-Baha College/Faculty (some records name it so)
+    # Department Attribution Slice 3 (r3): "AI-Baha"/"AI Baha" -- a capital-I OCR/typo
+    # confusion of lowercase "l" in "Al-Baha" (the two glyphs are
+    # identical in many fonts/scans). Deliberately NARROWER than the
+    # "al[\s\-]?{_BAHA}" patterns above -- only accepted immediately
+    # before "univ..." (word-boundaried on "univ", same as the Al- form),
+    # never before "college"/"faculty" -- so a bare "AI-Baha" (no
+    # following university) and an unrelated "AI ..." string (no "baha"
+    # immediately after) never match.
+    rf'\bai[\s\-]?{_BAHA}\s+univ',          # AI-Baha / AI Baha University (OCR/typo variant)
     r'جامع[ةه]\s*الباح[ةه]',                # جامعة الباحة (+ ة/ه variants)
     r'كلي[ةه].{0,40}الباح[ةه]',             # كلية ... الباحة
 ]
@@ -162,7 +171,12 @@ VERIFIER_VERSION = '3.0.0'
 # pair ('0403jak37' / 'I52207611'). Changes what detect_albaha_in_text()
 # matches, so it's a decision-logic change like r1 -- bumped for the same
 # audit reason, still never read by fetch_pending_papers()'s resume clause.
-LOGIC_REVISION = '3.0.0-r2'
+# r3 (Department Attribution Slice 3): added the "AI-Baha"/"AI Baha"
+# OCR/typo pattern (capital-I confusion of lowercase "l") to
+# ALBAHA_NAME_PATTERNS, accepted only immediately before "univ...".
+# Another detect_albaha_in_text() matching change, same audit treatment
+# as r1/r2.
+LOGIC_REVISION = '3.0.0-r3'
 
 # Logging
 logging.basicConfig(

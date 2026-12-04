@@ -59,6 +59,25 @@ class DetectAlbahaUnicodeNormalizationTests(unittest.TestCase):
         self.assertIsNone(av.detect_albaha_in_text(None))
 
 
+class AiBahaOcrTypoTests(unittest.TestCase):
+    """r3: "AI-Baha"/"AI Baha" -- a capital-I OCR/typo confusion of
+    lowercase "l" in "Al-Baha" -- accepted ONLY immediately before
+    "University" (word-boundaried), never bare, never before an
+    unrelated "AI ..." phrase."""
+
+    def test_ai_hyphen_baha_university_is_detected(self):
+        self.assertIsNotNone(av.detect_albaha_in_text('AI-Baha University, Saudi Arabia'))
+
+    def test_ai_space_baha_university_is_detected(self):
+        self.assertIsNotNone(av.detect_albaha_in_text('AI Baha University, Saudi Arabia'))
+
+    def test_bare_ai_baha_with_no_university_is_not_detected(self):
+        self.assertIsNone(av.detect_albaha_in_text('AI-Baha, Saudi Arabia'))
+
+    def test_unrelated_ai_phrase_is_not_detected(self):
+        self.assertIsNone(av.detect_albaha_in_text('AI Research Lab, MIT, USA'))
+
+
 def _authorship(name, institutions=None, raw_affiliation_strings=None):
     return {
         'author': {'display_name': name},
