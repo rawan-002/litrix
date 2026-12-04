@@ -42,7 +42,7 @@ DATABASE_URL-only -- no litrix_db.db(), no load_dotenv(), no Django
 fallback. CONTACT_EMAIL has no hardcoded default; both env vars are
 required before any OpenAlexClient is constructed.
 
-Run: cd backend && python tools/backfill_authors_affiliation.py [--apply] [--limit N] [--tenant-id N] [--resume-after-id N] [--re-run]
+Run: cd backend && python tools/backfill_authors_affiliation.py [--apply] [--limit N] [--tenant-id N] [--resume-after-id N] [--re-run] [--log-dir DIR]
 """
 from __future__ import annotations
 
@@ -197,6 +197,17 @@ def get_authorships_for_paper(cur, paper_id, doi, cached_authorships_jsonb, clie
     return result
 
 
+def _unique_log_path(log_dir, stem):
+    """Never silently overwrite an existing log file -- a real run's log
+    (and a second same-day run, test or real) must never clobber one that
+    already exists. If '{stem}.jsonl' is already there, append an HHMMSS
+    time suffix instead."""
+    candidate = log_dir / f'{stem}.jsonl'
+    if not candidate.exists():
+        return candidate
+    return log_dir / f"{stem}_{datetime.now().strftime('%H%M%S')}.jsonl"
+
+
 def process_author(cur, author_row, client, apply_mode, paper_cache, stats):
     authorships, source = get_authorships_for_paper(
         cur, author_row['PaperID'], author_row['DOI'], author_row['authorships_jsonb'],
@@ -256,6 +267,11 @@ def main():
     ap.add_argument('--limit', type=int, default=None)
     ap.add_argument('--resume-after-id', type=int, default=0)
     ap.add_argument('--re-run', action='store_true', help='Re-match rows that already have AffiliationRaw set.')
+    ap.add_argument('--log-dir', type=Path, default=None,
+                     help='Directory for the JSONL log. Defaults to backend/reports/ -- '
+                          'tests MUST pass an explicit tempfile.TemporaryDirectory() here, '
+                          'never the default, so a test run can never collide with a real '
+                          "run's log file.")
     args = ap.parse_args()
 
     conn = psycopg2.connect(dsn=os.environ['DATABASE_URL'], connect_timeout=15)
@@ -265,9 +281,11 @@ def main():
     rows = fetch_eligible_authors(cur, args.tenant_id, args.resume_after_id, args.limit, args.re_run)
     print(f"Mode: {'APPLY' if args.apply else 'DRY-RUN'} | eligible Authors rows: {len(rows)}")
 
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    log_dir = args.log_dir if args.log_dir else REPORTS_DIR
+    log_dir.mkdir(parents=True, exist_ok=True)
     today = date.today().isoformat()
-    log_path = REPORTS_DIR / f"backfill_authors_affiliation_{today}_{'apply' if args.apply else 'dryrun'}.jsonl"
+    stem = f"backfill_authors_affiliation_{today}_{'apply' if args.apply else 'dryrun'}"
+    log_path = _unique_log_path(log_dir, stem)
 
     stats = {'rawdata_log_rows_cached': 0, 'rawdata_log_bytes_added': 0, 'errors': 0}
     paper_cache = {}

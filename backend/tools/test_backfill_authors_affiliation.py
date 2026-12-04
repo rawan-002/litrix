@@ -17,8 +17,10 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from datetime import date
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ["DATABASE_URL"] = "postgresql://postgres@[::1]:5433/litrix_mt_test"
@@ -34,6 +36,48 @@ import backfill_authors_affiliation as script  # noqa: E402
 
 MARKER = "[TEST-BACKFILL-AFFIL]"
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Bug (2026-12-04): this suite used to call script.main() with no --log-dir,
+# so it wrote (and overwrote) the REAL backend/reports/backfill_authors_
+# affiliation_<today>_{apply,dryrun}.jsonl files -- once clobbering an
+# actual production run log. Every test now gets its own
+# tempfile.TemporaryDirectory() (see setUp/_run below), and this
+# setUpModule/tearDownModule pair is a second, independent safety net:
+# it snapshots every file's (mtime, size) under the REAL backend/reports/
+# directory before this module's tests run and asserts byte-for-byte
+# nothing changed afterward, so a future regression that reintroduces a
+# default-path write fails the suite immediately instead of silently
+# corrupting a real log again.
+REAL_REPORTS_DIR = Path(BACKEND) / 'reports'
+_reports_snapshot_before = None
+
+
+def _snapshot_reports_dir():
+    snap = {}
+    if REAL_REPORTS_DIR.exists():
+        for p in REAL_REPORTS_DIR.rglob('*'):
+            if p.is_file():
+                st = p.stat()
+                snap[str(p)] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
+def setUpModule():
+    global _reports_snapshot_before
+    _reports_snapshot_before = _snapshot_reports_dir()
+
+
+def tearDownModule():
+    after = _snapshot_reports_dir()
+    if after != _reports_snapshot_before:
+        added = sorted(set(after) - set(_reports_snapshot_before))
+        removed = sorted(set(_reports_snapshot_before) - set(after))
+        changed = sorted(k for k in after
+                          if k in _reports_snapshot_before and after[k] != _reports_snapshot_before[k])
+        raise AssertionError(
+            f'backend/reports/ was modified by this test suite -- '
+            f'added={added!r} removed={removed!r} changed={changed!r}'
+        )
 
 
 def raw_conn():
@@ -59,6 +103,9 @@ class BackfillAuthorsAffiliationTests(unittest.TestCase):
     tests never interfere with each other or leave residue."""
 
     def setUp(self):
+        self._tmp_log_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp_log_dir.cleanup)
+
         self.conn = raw_conn()
         self.cur = self.conn.cursor()
         self._counter = 0
@@ -144,8 +191,11 @@ class BackfillAuthorsAffiliationTests(unittest.TestCase):
     def _run(self, argv, mock_lookup=None):
         """Returns (summary_dict, mock_lookup_fn) -- main() now returns its
         own summary dict so tests can assert on it directly instead of
-        parsing the JSONL log file."""
-        full_argv = ['backfill_authors_affiliation.py'] + argv
+        parsing the JSONL log file. ALWAYS passes --log-dir pointed at this
+        test's own tempfile.TemporaryDirectory() (see setUp) -- never the
+        script's real backend/reports/ default -- so a test run can never
+        collide with, or overwrite, a real production log file."""
+        full_argv = ['backfill_authors_affiliation.py', '--log-dir', self._tmp_log_dir.name] + argv
         with patch.object(sys, 'argv', full_argv), \
              patch.object(script.OpenAlexClient, 'lookup_by_doi', side_effect=mock_lookup) as mock_fn:
             summary = script.main()

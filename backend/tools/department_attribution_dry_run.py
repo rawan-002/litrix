@@ -35,7 +35,7 @@ DATABASE_URL-only -- no litrix_db.db(), no load_dotenv(), no Django
 fallback, no OpenAlexClient at all (this script never makes a network
 call).
 
-Run: cd backend && python tools/department_attribution_dry_run.py [--tenant-id N] [--override-established-year DEPT_ID:YEAR ...] [--sample-size N]
+Run: cd backend && python tools/department_attribution_dry_run.py [--tenant-id N] [--override-established-year DEPT_ID:YEAR ...] [--sample-size N] [--out-dir DIR]
 """
 from __future__ import annotations
 
@@ -274,8 +274,15 @@ def build_report(tenant_id, overrides, resolutions, before_tv, before_all, after
 
 
 def write_report(report, out_dir):
+    """Never silently overwrite an existing report -- a real run's report
+    (and a second same-day run, test or real) must never clobber one that
+    already exists. If today's file is already there, append an HHMMSS
+    time suffix instead."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"department_attribution_dry_run_{date.today().isoformat()}.json"
+    stem = f'department_attribution_dry_run_{date.today().isoformat()}'
+    path = out_dir / f'{stem}.json'
+    if path.exists():
+        path = out_dir / f"{stem}_{datetime.now().strftime('%H%M%S')}.json"
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
     return path

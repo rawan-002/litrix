@@ -8,10 +8,13 @@
 # How to run this file:
 #   cd backend
 #   python tools/test_department_attribution_dry_run.py
+import glob
 import json
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ["DATABASE_URL"] = "postgresql://postgres@[::1]:5433/litrix_mt_test"
@@ -26,6 +29,44 @@ import department_attribution_dry_run as script  # noqa: E402
 
 MARKER = "[TEST-DEPTDRYRUN]"
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Bug (2026-12-04): this suite used to call script.main() with no --out-dir,
+# so it wrote (and overwrote) the REAL backend/reports/
+# department_attribution_dry_run_<today>.json file every run. Every test
+# now gets its own tempfile.TemporaryDirectory() (see setUp/_run/
+# _latest_report below), and this setUpModule/tearDownModule pair is a
+# second, independent safety net -- same discipline as
+# test_backfill_authors_affiliation.py's own guard.
+REAL_REPORTS_DIR = Path(BACKEND) / 'reports'
+_reports_snapshot_before = None
+
+
+def _snapshot_reports_dir():
+    snap = {}
+    if REAL_REPORTS_DIR.exists():
+        for p in REAL_REPORTS_DIR.rglob('*'):
+            if p.is_file():
+                st = p.stat()
+                snap[str(p)] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
+def setUpModule():
+    global _reports_snapshot_before
+    _reports_snapshot_before = _snapshot_reports_dir()
+
+
+def tearDownModule():
+    after = _snapshot_reports_dir()
+    if after != _reports_snapshot_before:
+        added = sorted(set(after) - set(_reports_snapshot_before))
+        removed = sorted(set(_reports_snapshot_before) - set(after))
+        changed = sorted(k for k in after
+                          if k in _reports_snapshot_before and after[k] != _reports_snapshot_before[k])
+        raise AssertionError(
+            f'backend/reports/ was modified by this test suite -- '
+            f'added={added!r} removed={removed!r} changed={changed!r}'
+        )
 
 SNAPSHOT_TABLES = ["ResearchPaper", "Authors", "Users", "Researcher",
                    "Department", "DepartmentAlias", "Works_In", "College"]
@@ -45,6 +86,9 @@ def _fake_authorships(entries):
 
 class DepartmentAttributionDryRunTests(unittest.TestCase):
     def setUp(self):
+        self._tmp_out_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp_out_dir.cleanup)
+
         self.conn = raw_conn()
         self.cur = self.conn.cursor()
         self._counter = 0
@@ -181,16 +225,25 @@ class DepartmentAttributionDryRunTests(unittest.TestCase):
         return snap
 
     def _run(self, argv):
-        full_argv = ['department_attribution_dry_run.py'] + argv
+        """ALWAYS passes --out-dir pointed at this test's own
+        tempfile.TemporaryDirectory() (see setUp) -- never the script's
+        real backend/reports/ default -- so a test run can never collide
+        with, or overwrite, a real production report file."""
+        full_argv = ['department_attribution_dry_run.py', '--out-dir', self._tmp_out_dir.name] + argv
         with patch.object(sys, 'argv', full_argv):
             script.main()
 
     def _latest_report(self):
-        import glob
-        from datetime import date
-        path = os.path.join(BACKEND, 'reports',
-                             f'department_attribution_dry_run_{date.today().isoformat()}.json')
-        with open(path, encoding='utf-8') as f:
+        # The script never overwrites an existing same-day file (it
+        # appends an _HHMMSS suffix instead -- see write_report()), so a
+        # test that calls _run() more than once accumulates more than one
+        # file in its own temp dir -- pick the most recently WRITTEN one
+        # (by mtime), matching this method's own name.
+        pattern = os.path.join(self._tmp_out_dir.name, 'department_attribution_dry_run_*.json')
+        matches = glob.glob(pattern)
+        self.assertTrue(matches, msg=f'no report file found under {pattern!r}')
+        latest = max(matches, key=os.path.getmtime)
+        with open(latest, encoding='utf-8') as f:
             return json.load(f)
 
     # -- tests --------------------------------------------------------------
