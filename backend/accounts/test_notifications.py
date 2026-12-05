@@ -80,19 +80,22 @@ def main():
     results = {}
     _counter = [0]
 
-    def create_user(tenant_id=1, is_active=True, email_verified=True, account_status=None):
-        # EmailVerified defaults to FALSE at the schema level (sprint1_foundation.sql)
-        # -- every test in this file needs real recipients, so this fixture sets it
-        # TRUE unless a test deliberately wants an ineligible user (Test 11).
+    def create_user(tenant_id=1, is_active=True, email_verified=True, account_status=None,
+                     has_password=True):
+        # EmailVerified defaults to FALSE and PasswordHash defaults to NULL at
+        # the schema level -- every test in this file needs real recipients,
+        # so this fixture sets both unless a test deliberately wants an
+        # ineligible user (Test 11).
         _counter[0] += 1
         n = _counter[0]
+        password_hash = 'x' * 60 if has_password else None
         cur.execute('''
             INSERT INTO "Users"
                 ("FirstName", "LastName", "UserType", "Litrix_ID", "TenantID",
-                 "IsActive", "EmailVerified", "AccountStatus")
-            VALUES (%s, %s, 'Researcher', %s, %s, %s, %s, %s) RETURNING "UserID"
+                 "IsActive", "EmailVerified", "AccountStatus", "PasswordHash")
+            VALUES (%s, %s, 'Researcher', %s, %s, %s, %s, %s, %s) RETURNING "UserID"
         ''', (MARKER, f"User{n}", f"Lit-NOTIF2TEST{n:03d}", tenant_id,
-              is_active, email_verified, account_status))
+              is_active, email_verified, account_status, password_hash))
         uid = cur.fetchone()[0]
         created_user_ids.append(uid)
         conn.commit()
@@ -367,21 +370,30 @@ def main():
     conn.commit()
 
     # ------------------------------------------------------------------
-    # Test 11: recipient eligibility is IsActive + EmailVerified, NEVER
-    # "AccountStatus" -- accounts.views.login() never reads AccountStatus
-    # at all, and production (TenantID 1) has real log-in-capable accounts
-    # at AccountStatus values other than 'Active' (confirmed distribution:
-    # Pending=102, Active=4, PendingProfile=1, all IsActive=TRUE). Exercise
-    # exactly those three AccountStatus values, each paired with
-    # IsActive/EmailVerified combinations that should and shouldn't qualify,
-    # to prove AccountStatus itself has zero effect on either
-    # can_receive_notifications() or create_notification()'s own guard.
+    # Test 11: recipient eligibility is IsActive + EmailVerified + a set
+    # password -- exactly "can actually log in" per accounts.views.login()
+    # (confirmed by reading it: it checks user.password/check_password(),
+    # is_active, email_verified, and nothing else -- no other AllowAny view
+    # issues a JWT, so there's no passwordless/SSO path to account for) --
+    # and NEVER "AccountStatus", which login() never reads at all.
+    # Production (TenantID 1) has real log-in-capable accounts at
+    # AccountStatus values other than 'Active' (confirmed distribution:
+    # Pending=102, Active=4, PendingProfile=1, all IsActive=TRUE), AND a
+    # real account with IsActive=TRUE, EmailVerified=TRUE but
+    # PasswordHash IS NULL that can NOT log in (e.g. invited but never
+    # finished setting a password). Exercise all of it: the three
+    # AccountStatus values, IsActive/EmailVerified combinations that
+    # should and shouldn't qualify, AND the PasswordHash-NULL case, to
+    # prove AccountStatus has zero effect and PasswordHash IS NOT NULL is
+    # a hard requirement on both can_receive_notifications() and
+    # create_notification()'s own guard.
     # ------------------------------------------------------------------
-    u11_pending = create_user(account_status='Pending')                       # IsActive+Verified -> True
-    u11_active = create_user(account_status='Active')                        # IsActive+Verified -> True
-    u11_pending_profile = create_user(account_status='PendingProfile')       # IsActive+Verified -> True
+    u11_pending = create_user(account_status='Pending')                       # IsActive+Verified+pw -> True
+    u11_active = create_user(account_status='Active')                        # IsActive+Verified+pw -> True
+    u11_pending_profile = create_user(account_status='PendingProfile')       # IsActive+Verified+pw -> True
     u11_inactive = create_user(account_status='Active', is_active=False)      # gated by IsActive
     u11_unverified = create_user(account_status='Active', email_verified=False)  # gated by EmailVerified
+    u11_no_password = create_user(account_status='Active', has_password=False)   # gated by PasswordHash
     conn.commit()
 
     eligible_checks = {
@@ -390,12 +402,16 @@ def main():
         'pending_profile_status_eligible': can_receive_notifications(cur, u11_pending_profile) is True,
         'inactive_ineligible_despite_active_status': can_receive_notifications(cur, u11_inactive) is False,
         'unverified_ineligible_despite_active_status': can_receive_notifications(cur, u11_unverified) is False,
+        'no_password_ineligible_despite_active_and_verified': (
+            can_receive_notifications(cur, u11_no_password) is False
+        ),
     }
 
     # create_notification() must mirror the same guard: a write for an
     # ineligible user is a silent no-op, never an exception.
     notif.create_notification(cur, 1, u11_pending_profile, 'invitation_accepted', 't', 'm')
     notif.create_notification(cur, 1, u11_inactive, 'invitation_accepted', 't', 'm')
+    notif.create_notification(cur, 1, u11_no_password, 'invitation_accepted', 't', 'm')
     conn.commit()
     eligible_checks['create_notification_writes_for_pending_profile'] = (
         len(notif_row(u11_pending_profile, 'invitation_accepted')) == 1
@@ -403,9 +419,12 @@ def main():
     eligible_checks['create_notification_noops_for_inactive'] = (
         len(notif_row(u11_inactive, 'invitation_accepted')) == 0
     )
+    eligible_checks['create_notification_noops_for_no_password'] = (
+        len(notif_row(u11_no_password, 'invitation_accepted')) == 0
+    )
 
     t11_pass = all(eligible_checks.values())
-    results['11_recipient_eligibility_is_isactive_and_emailverified_not_accountstatus'] = t11_pass
+    results['11_recipient_eligibility_is_isactive_emailverified_and_password_not_accountstatus'] = t11_pass
     print(f"\nTest 11 (eligibility ignores AccountStatus): {eligible_checks} -> {'PASS' if t11_pass else 'FAIL'}")
 
     # ------------------------------------------------------------------

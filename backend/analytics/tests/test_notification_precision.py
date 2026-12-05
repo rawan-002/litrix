@@ -107,19 +107,21 @@ def main():
     now = datetime.now(dt_timezone.utc)
 
     def create_user(account_status='Active', is_active=True, email_verified=True,
-                     user_type='Researcher', tenant_id=1):
-        # EmailVerified defaults to FALSE at the schema level -- set TRUE here
-        # unless a test deliberately wants an ineligible recipient (Test 2),
-        # since create_notification() now no-ops for anyone it's False for.
+                     has_password=True, user_type='Researcher', tenant_id=1):
+        # EmailVerified and PasswordHash default to FALSE/NULL at the schema
+        # level -- set both here unless a test deliberately wants an
+        # ineligible recipient (Test 2), since create_notification() now
+        # no-ops for anyone who isn't IsActive+EmailVerified+has a password.
         _counter[0] += 1
         n = _counter[0]
+        password_hash = 'x' * 60 if has_password else None
         cur.execute('''
             INSERT INTO "Users"
                 ("FirstName", "LastName", "UserType", "Litrix_ID", "TenantID",
-                 "IsActive", "EmailVerified", "AccountStatus")
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING "UserID"
+                 "IsActive", "EmailVerified", "AccountStatus", "PasswordHash")
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING "UserID"
         ''', (MARKER, f"User{n}", user_type, f"Lit-NOTIFPREC{n:03d}", tenant_id,
-              is_active, email_verified, account_status))
+              is_active, email_verified, account_status, password_hash))
         uid = cur.fetchone()[0]
         created_user_ids.append(uid)
         conn.commit()
@@ -176,25 +178,31 @@ def main():
           f"not_submitted={r1_not_submitted} submitted={r1_submitted} -> {'PASS' if t1_pass else 'FAIL'}")
 
     # ------------------------------------------------------------------
-    # Test 2: eligibility is IsActive + EmailVerified -- NOT "AccountStatus".
+    # Test 2: eligibility is IsActive + EmailVerified + a set password --
+    # exactly "can actually log in" -- NOT "AccountStatus".
     # accounts.views.login() never reads AccountStatus at all (confirmed by
     # reading it directly), and production (TenantID 1) has real,
     # log-in-capable accounts sitting at AccountStatus values other than
-    # 'Active' (Pending=102, Active=4, PendingProfile=1, all IsActive=TRUE).
-    # So a 'Pending'/'PendingProfile' user who IS active+verified must be
-    # INCLUDED; an 'Active'-status user who is inactive, or unverified,
-    # must be EXCLUDED despite the "nice" AccountStatus value.
+    # 'Active' (Pending=102, Active=4, PendingProfile=1, all IsActive=TRUE),
+    # AND a real account with IsActive=TRUE, EmailVerified=TRUE but
+    # PasswordHash IS NULL that can NOT log in. So a 'Pending'/
+    # 'PendingProfile' user who IS active+verified+has a password must be
+    # INCLUDED; an 'Active'-status user who is inactive, unverified, or has
+    # no password at all, must be EXCLUDED despite the "nice" AccountStatus
+    # value.
     # ------------------------------------------------------------------
     admin2 = create_user(user_type='Admin')
     r2_pending_eligible = create_user(account_status='Pending')
     r2_pending_profile_eligible = create_user(account_status='PendingProfile')
     r2_inactive = create_user(account_status='Active', is_active=False)
     r2_unverified = create_user(account_status='Active', email_verified=False)
+    r2_no_password = create_user(account_status='Active', has_password=False)
     camp2 = create_campaign(admin2)
     create_submission(camp2, r2_pending_eligible, 'pending')
     create_submission(camp2, r2_pending_profile_eligible, 'pending')
     create_submission(camp2, r2_inactive, 'pending')
     create_submission(camp2, r2_unverified, 'pending')
+    create_submission(camp2, r2_no_password, 'pending')
 
     recipients2 = _resolve_audience(cur, 1, {'campaign_id': camp2}, campaign_id=camp2)
     recipient_ids2 = {uid for uid, _ in recipients2}
@@ -203,11 +211,13 @@ def main():
         and r2_pending_profile_eligible in recipient_ids2
         and r2_inactive not in recipient_ids2
         and r2_unverified not in recipient_ids2
+        and r2_no_password not in recipient_ids2
     )
-    results['2_resolve_audience_gates_on_isactive_and_emailverified_not_accountstatus'] = t2_pass
+    results['2_resolve_audience_gates_on_can_log_in_not_accountstatus'] = t2_pass
     print(f"\nTest 2 (eligibility ignores AccountStatus): recipients={recipient_ids2} "
           f"pending_eligible={r2_pending_eligible} pending_profile_eligible={r2_pending_profile_eligible} "
-          f"inactive={r2_inactive} unverified={r2_unverified} -> {'PASS' if t2_pass else 'FAIL'}")
+          f"inactive={r2_inactive} unverified={r2_unverified} no_password={r2_no_password} "
+          f"-> {'PASS' if t2_pass else 'FAIL'}")
 
     # ------------------------------------------------------------------
     # Test 3: campaign_close() expires that campaign's still-live
