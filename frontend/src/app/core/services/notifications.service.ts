@@ -4,12 +4,17 @@ import { tap } from 'rxjs';
 import { environment } from '../../../environments/environment';
 
 
+export interface NotificationMetadata {
+  target_url?: string | null;
+  [key: string]: unknown;
+}
+
 export interface Notification {
   NotificationID: number;
   Type: string;
   Title: string;
   Message: string;
-  Metadata: any;
+  Metadata: NotificationMetadata;
   IsRead: boolean;
   CreatedAt: string;
   ReadAt: string | null;

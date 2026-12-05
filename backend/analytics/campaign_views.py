@@ -28,6 +28,7 @@ from rest_framework.response import Response
 
 from .serializers import ReportCampaignSerializer
 from accounts.views import audit
+from accounts.notifications import expire_campaign_notifications
 
 
 # Going through connection.cursor() (not the ORM), psycopg2 sometimes hands
@@ -398,6 +399,8 @@ def _archive(request, campaign_id):
                 [campaign_id],
             )
 
+            expire_campaign_notifications(cur, campaign_id)
+
     audit(
         request.user.user_id, request.user.tenant_id,
         'campaign.archive', 'ReportCampaign', campaign_id,
@@ -573,6 +576,8 @@ def campaign_close(request, campaign_id):
                    WHERE "CampaignID" = %s''',
                 [campaign_id],
             )
+
+            expire_campaign_notifications(cur, campaign_id)
 
     audit(
         request.user.user_id, request.user.tenant_id,

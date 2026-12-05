@@ -113,8 +113,9 @@ def main():
         _counter[0] += 1
         n = _counter[0]
         cur.execute('''
-            INSERT INTO "Users" ("FirstName", "LastName", "UserType", "Litrix_ID", "TenantID")
-            VALUES (%s, %s, 'Researcher', %s, %s) RETURNING "UserID"
+            INSERT INTO "Users" ("FirstName", "LastName", "UserType", "Litrix_ID", "TenantID",
+                                  "IsActive", "EmailVerified")
+            VALUES (%s, %s, 'Researcher', %s, %s, TRUE, TRUE) RETURNING "UserID"
         ''', (MARKER, f"User{n}", f"Lit-AFFILTEST{n:03d}", tenant_id))
         uid = cur.fetchone()[0]
         created_user_ids.append(uid)

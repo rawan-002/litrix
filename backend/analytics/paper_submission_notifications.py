@@ -5,23 +5,21 @@ Submission & Approval workflow.
 Research summary (this phase's own report, section A/B/C, captured here
 so the reasoning travels with the code):
 
-  - There is no existing shared "notify" helper anywhere in this
-    project -- every one of the 4 existing INSERT INTO "Notification"
-    call sites (accounts/views.py x2, analytics/my_reports_views.py,
-    accounts/management/commands/send_due_notifications.py) writes its
-    own raw SQL inline. This module follows that same convention: a
-    dedicated, feature-scoped helper, not a new generic abstraction.
+  - Notifications Overhaul: every "Notification" write in this project,
+    this module included, goes through the single shared
+    accounts.notifications.create_notification() helper (expiry rules +
+    campaign dedupe live there, not duplicated per call site).
   - "Notification" (TenantID, UserID, Type, Title, Message, Metadata
-    JSONB, IsRead, CreatedAt, ReadAt) is read DIRECTLY by
+    JSONB, IsRead, CreatedAt, ReadAt, ExpiresAt) is read DIRECTLY by
     accounts/notification_views.list_notifications() -- no worker, no
     cron, no ScheduledNotification row involved. send_due_notifications.py
     only fans ScheduledNotification (the CAMPAIGN "schedule for later"
-    feature) out into Notification rows; it is unrelated to a direct,
-    synchronous INSERT like every one of those 4 existing call sites
-    (and this module) performs, and is not configured as a cron/worker
-    anywhere in this repo today (grep-confirmed against Procfile and
-    render.yaml) regardless. Writing directly to "Notification" needs
-    NO additional infrastructure.
+    feature) out into Notification rows (also via create_notification()
+    now); it is unrelated to a direct, synchronous insert like this
+    module performs, and is not configured as a cron/worker anywhere in
+    this repo today (grep-confirmed against Procfile and render.yaml)
+    regardless. Writing directly to "Notification" needs NO additional
+    infrastructure.
   - Existing notification Title/Message text is English throughout,
     confirmed by two explicit comments at the call sites ("Welcome
     notification (English, like the rest of the UI)" /
@@ -58,6 +56,8 @@ import json
 import logging
 
 from django.db import connection, transaction
+
+from accounts.notifications import create_notification, expire_actionable_notification
 
 logger = logging.getLogger(__name__)
 
@@ -100,14 +100,6 @@ def _permission_holder_user_ids(cur, tenant_id, permission_code):
         (tenant_id, permission_code),
     )
     return [r[0] for r in cur.fetchall()]
-
-
-def _insert_notification(cur, tenant_id, user_id, ntype, title, message, metadata):
-    cur.execute(
-        '''INSERT INTO "Notification" ("TenantID", "UserID", "Type", "Title", "Message", "Metadata")
-           VALUES (%s, %s, %s, %s, %s, %s::jsonb)''',
-        (tenant_id, user_id, ntype, title, message, json.dumps(metadata)),
-    )
 
 
 def notify_new_submission(submission_id: int) -> None:
@@ -165,12 +157,17 @@ def notify_new_submission(submission_id: int) -> None:
                     "submissionId": submission_id,
                     "submissionType": submission_type,
                     "researcherId": researcher_id,
-                    "link": f"/admin/paper-submissions/{submission_id}",
                 }
+                # target_url intentionally left unset: no admin paper-
+                # submissions review page exists in the frontend yet (the
+                # pre-overhaul "link": "/admin/paper-submissions/{id}" value
+                # here pointed at a route that was never built -- confirmed
+                # by reading app.routes.ts -- so it's dropped rather than
+                # carried forward as a newly-clickable dead link).
                 for recipient_id in recipients:
-                    _insert_notification(
+                    create_notification(
                         cur, tenant_id, recipient_id, TYPE_SUBMISSION_CREATED,
-                        notif_title, notif_message, metadata,
+                        notif_title, notif_message, metadata=metadata,
                     )
     except Exception:
         # NEVER propagate -- the submission itself already committed
@@ -199,6 +196,7 @@ def notify_decision(submission_id: int, decision: str, reason: str = None) -> No
                 tenant_id, researcher_id, paper_id, doi = row
 
                 metadata = {"submissionId": submission_id, "decision": decision}
+                target_url = "/me"  # overridden below for APPROVED when litrix_id resolves
 
                 if decision == "APPROVED":
                     cur.execute('SELECT "Litrix_ID" FROM "Users" WHERE "UserID" = %s', (researcher_id,))
@@ -210,7 +208,8 @@ def notify_decision(submission_id: int, decision: str, reason: str = None) -> No
                         title_row = cur.fetchone()
                         title_text = title_row[0] if title_row else None
                     metadata["paperId"] = paper_id
-                    metadata["link"] = f"/profile/{litrix_id}" if litrix_id else None
+                    if litrix_id:
+                        target_url = f"/profile/{litrix_id}"
                     notif_title = "Your paper submission was approved"
                     notif_message = (
                         f'"{title_text}" was approved and added to your profile.' if title_text
@@ -225,10 +224,15 @@ def notify_decision(submission_id: int, decision: str, reason: str = None) -> No
                                     decision, submission_id)
                     return
 
-                _insert_notification(
+                create_notification(
                     cur, tenant_id, researcher_id,
                     TYPE_SUBMISSION_APPROVED if decision == "APPROVED" else TYPE_SUBMISSION_REJECTED,
-                    notif_title, notif_message, metadata,
+                    notif_title, notif_message, metadata=metadata, target_url=target_url,
                 )
+
+                # The "needs review" notice(s) sent to the reviewer/holders
+                # at submission time are no longer actionable now that this
+                # submission has been decided.
+                expire_actionable_notification(cur, TYPE_SUBMISSION_CREATED, "submissionId", submission_id)
     except Exception:
         logger.exception("notify_decision(%s) failed for SubmissionID %s", decision, submission_id)

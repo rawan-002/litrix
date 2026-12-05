@@ -42,7 +42,7 @@
   } @else if (svc.notifications().length === 0) {
     <div class="bg-white rounded-2xl shadow-card p-20 text-center">
       <div class="w-20 h-20 mx-auto rounded-full bg-ink-50 flex items-center justify-center mb-5">
-        <span class="text-3xl text-ink-300">⚑</span>
+        <app-icon name="bell" [size]="32" class="text-ink-300"></app-icon>
       </div>
       <p class="text-base text-ink-500">No notifications</p>
       <p class="text-sm text-ink-400 mt-2">
@@ -54,29 +54,30 @@
       @for (n of svc.notifications(); track n.NotificationID) {
         <div class="group px-7 py-5 hover:bg-accent-light/50 transition cursor-pointer flex items-start gap-4"
              [class.bg-blue-50]="!n.IsRead"
-             (click)="markRead(n.NotificationID)">
+             (click)="open(n)">
           <div class="w-12 h-12 rounded-full bg-ink-900 text-white text-base
                       flex items-center justify-center flex-shrink-0
                       group-hover:bg-accent transition-colors">
-            {{ iconFor(n.Type) }}
+            <app-icon [name]="iconFor(n.Type)" [size]="20"></app-icon>
           </div>
           <div class="flex-1 min-w-0">
             <div class="flex items-baseline justify-between gap-3">
-              <h3 class="text-base font-medium text-ink-900 truncate
+              <h3 dir="auto" class="text-base font-medium text-ink-900 truncate
                          group-hover:text-accent transition-colors">{{ n.Title }}</h3>
-              <span class="text-xs text-ink-400 flex-shrink-0">
+              <span class="text-xs text-ink-400 flex-shrink-0" [title]="absoluteDate(n.CreatedAt)">
                 {{ formatDate(n.CreatedAt) }}
               </span>
             </div>
             @if (n.Message) {
-              <p class="text-sm text-ink-500 mt-1.5 leading-relaxed">{{ n.Message }}</p>
+              <p dir="auto" class="text-sm text-ink-500 mt-1.5 leading-relaxed">{{ n.Message }}</p>
             }
           </div>
           @if (!n.IsRead) {
             <div class="w-2.5 h-2.5 rounded-full bg-blue-500 flex-shrink-0 mt-2.5"></div>
           }
           <button (click)="delete(n.NotificationID); $event.stopPropagation()"
-                  class="opacity-0 group-hover:opacity-100 text-ink-300 hover:text-red-600
+                  class="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100
+                         text-ink-300 hover:text-red-600
                          hover:bg-red-50 rounded-full p-1.5 transition flex-shrink-0"
                   title="Delete" aria-label="Delete notification">
             <app-icon name="x" [size]="16"></app-icon>

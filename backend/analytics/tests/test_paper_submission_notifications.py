@@ -19,6 +19,7 @@
 import os
 import sys
 import json
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import psycopg2
@@ -133,8 +134,8 @@ def main():
         n = _counter[0]
         cur.execute('''
             INSERT INTO "Users" ("FirstName", "LastName", "UserType", "Litrix_ID", "TenantID", "RoleID",
-                                  "IsActive")
-            VALUES (%s, %s, 'Researcher', %s, %s, %s, TRUE) RETURNING "UserID"
+                                  "IsActive", "EmailVerified")
+            VALUES (%s, %s, 'Researcher', %s, %s, %s, TRUE, TRUE) RETURNING "UserID"
         ''', (MARKER, f"User{n}", f"Lit-NOTIFTEST{n:03d}", tenant_id, role_id))
         uid = cur.fetchone()[0]
         created_user_ids.append(uid)
@@ -326,10 +327,12 @@ def main():
     # Test 5: a notification INSERT failure never fails the submission
     # itself -- the whole point of transaction.on_commit() + this
     # module's own internal try/except. Simulated by patching
-    # notifications._insert_notification() to raise.
+    # notifications.create_notification() (the Notifications Overhaul's
+    # shared write path that replaced this module's own
+    # now-removed _insert_notification()) to raise.
     # ------------------------------------------------------------------
     researcher5, reviewer5 = make_researcher_reviewer_pair(tenant_a)
-    with patch.object(notifications, '_insert_notification', side_effect=RuntimeError("DB is on fire")):
+    with patch.object(notifications, 'create_notification', side_effect=RuntimeError("DB is on fire")):
         resp5 = submit(researcher5, tenant_a, f"{MARKER_DOI_PREFIX}t5", f"{MARKER} T5")
     cur.execute('SELECT "SubmissionID" FROM "PaperSubmission" WHERE "SubmissionID" = %s',
                 (resp5.data.get("submissionId"),))
@@ -363,6 +366,50 @@ def main():
     print(f"\nTest 6 (rollback -> no notification): status={resp6.status_code} "
           f"error={resp6.data.get('error')} reviewer_notified={len(notified6_reviewer)} "
           f"-> {'PASS' if t6_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 7 (Notifications Overhaul): approving a submission expires the
+    # TYPE_SUBMISSION_CREATED "needs review" notice(s) that went out to the
+    # reviewer/holders at submission time -- it's no longer actionable once
+    # decided. Reuses Test 1's already-approved-equivalent fixtures isn't
+    # possible (Test 1 never decides), so this drives its own submit+approve.
+    # ------------------------------------------------------------------
+    researcher7, reviewer7 = make_researcher_reviewer_pair(tenant_a)
+    resp7_sub = submit(researcher7, tenant_a, f"{MARKER_DOI_PREFIX}t7", f"{MARKER} T7")
+    sub7_id = resp7_sub.data["submissionId"]
+
+    cur.execute(
+        'SELECT "ExpiresAt" FROM "Notification" WHERE "UserID" = %s AND "Type" = %s',
+        (reviewer7, notifications.TYPE_SUBMISSION_CREATED),
+    )
+    expires_before_decision = [r[0] for r in cur.fetchall()]
+
+    req = make_request(rf, f'/api/paper-submissions/{sub7_id}/approve/', {}, FakeUser(reviewer7, tenant_a))
+    with patch.object(views, 'affiliation_auto_verify'):
+        resp7 = views.approve_submission(req, sub7_id)
+    paper7_id = resp7.data.get("createdPaperId")
+    if paper7_id:
+        created_paper_ids.append(paper7_id)
+
+    cur.execute(
+        'SELECT "ExpiresAt" FROM "Notification" WHERE "UserID" = %s AND "Type" = %s',
+        (reviewer7, notifications.TYPE_SUBMISSION_CREATED),
+    )
+    expires_after_decision = [r[0] for r in cur.fetchall()]
+
+    t7_pass = (
+        resp7.status_code == 200
+        and len(expires_before_decision) == 1
+        and len(expires_after_decision) == 1
+        # Before the decision, the default 30-day expiry -- clearly in the
+        # future and clearly NOT "now". After, it must have been pulled
+        # forward to (approximately) now.
+        and expires_after_decision[0] < expires_before_decision[0]
+        and expires_after_decision[0] <= datetime.now(timezone.utc) + timedelta(seconds=5)
+    )
+    results['7_approved_decision_expires_the_reviewer_needs_review_notice'] = t7_pass
+    print(f"\nTest 7 (approve expires reviewer's created-notice): before={expires_before_decision} "
+          f"after={expires_after_decision} -> {'PASS' if t7_pass else 'FAIL'}")
 
     conn.commit()
 

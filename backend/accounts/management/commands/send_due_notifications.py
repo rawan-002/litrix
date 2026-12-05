@@ -8,9 +8,16 @@ Usage:
     python manage.py send_due_notifications --limit 10  # process at most N rows
 
 Deployment:
-    Run this every 1–5 minutes via cron / Task Scheduler / Render Cron.
-    The query uses FOR UPDATE SKIP LOCKED so two concurrent runs cannot
-    double-deliver — whichever process gets a row first sends it.
+    NOT currently scheduled anywhere in this repo (confirmed: no mention in
+    render.yaml or backend/Procfile, no cron, no worker service) -- it only
+    runs when someone invokes it by hand. To actually deliver campaign_open/
+    reminder/final notifications on schedule, add it (and
+    purge_expired_notifications, see that command's own docstring) as a
+    Render Cron Job -- a periodic one-shot invocation, distinct from the
+    Background Worker type render.yaml's draft already uses for the
+    long-running --loop process_paper_metadata_jobs process. Run every
+    1–5 minutes. The query uses FOR UPDATE SKIP LOCKED so two concurrent
+    runs cannot double-deliver — whichever process gets a row first sends it.
 
 TargetAudience JSON spec (any combination):
     {"all_researchers": true}      → every active Researcher in tenant
@@ -29,6 +36,9 @@ import logging
 
 from django.core.management.base import BaseCommand
 from django.db import connection, transaction
+
+from accounts.notifications import create_notification
+from accounts.notification_helpers import can_receive_where
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +153,10 @@ class Command(BaseCommand):
 # ----------------------------------------------------------------------
 def _resolve_audience(cur, tenant_id, audience, campaign_id=None):
     """
-    Translate a TargetAudience JSON spec into a list of UserIDs.
+    Translate a TargetAudience JSON spec into a list of
+    (UserID, SubmissionID) tuples. SubmissionID is populated ONLY by the
+    campaign-scoped branch (used by _fan_out() to build a precise
+    /my-reports/<id> deep link) and is None from every other branch.
 
     The spec is intentionally permissive — multiple keys can coexist
     (e.g. {"user_type": "Researcher", "department_ids": [3]} = active
@@ -152,8 +165,16 @@ def _resolve_audience(cur, tenant_id, audience, campaign_id=None):
         2. campaign_id → if RelatedCampaignID is set on the notification,
            we resolve to that campaign's exact submissions list.
            This ensures reminders go to the SAME people who got the
-           original campaign-open notification.
+           original campaign-open notification -- MINUS anyone who has
+           already submitted (Status = 'submitted'): a "you haven't
+           submitted" reminder is wrong once they have.
         3. department_ids / department_id / user_type / role / all_researchers
+
+    Every branch also excludes accounts that can't actually log in --
+    see accounts.notification_helpers.can_receive_where() for exactly what
+    that means and why it's IsActive + EmailVerified, NOT "AccountStatus"
+    (which login() never checks at all -- production has real,
+    log-in-capable accounts sitting at non-'Active' AccountStatus values).
     """
     if audience is None:
         audience = {}
@@ -168,27 +189,28 @@ def _resolve_audience(cur, tenant_id, audience, campaign_id=None):
     explicit = audience.get('user_ids')
     if explicit:
         cur.execute(
-            '''SELECT "UserID" FROM "Users"
-               WHERE "TenantID" = %s AND "IsActive" = TRUE
-                 AND "UserID" = ANY(%s)''',
+            f'''SELECT "UserID" FROM "Users"
+                WHERE "TenantID" = %s AND {can_receive_where()}
+                  AND "UserID" = ANY(%s)''',
             [tenant_id, explicit],
         )
-        return [r[0] for r in cur.fetchall()]
+        return [(r[0], None) for r in cur.fetchall()]
 
     # ---- 2. Campaign-scoped (mirrors the audience that opened it) -----
     if campaign_id:
         cur.execute(
-            '''SELECT s."UserID" FROM "ReportSubmission" s
-               JOIN "Users" u ON u."UserID" = s."UserID"
-               WHERE s."CampaignID" = %s
-                 AND u."IsActive"   = TRUE
-                 AND u."TenantID"   = %s''',
+            f'''SELECT s."UserID", s."SubmissionID" FROM "ReportSubmission" s
+                JOIN "Users" u ON u."UserID" = s."UserID"
+                WHERE s."CampaignID" = %s
+                  AND s."Status"     != 'submitted'
+                  AND {can_receive_where('u.')}
+                  AND u."TenantID"   = %s''',
             [campaign_id, tenant_id],
         )
-        return [r[0] for r in cur.fetchall()]
+        return [(r[0], r[1]) for r in cur.fetchall()]
 
     # ---- 3. Generic filters -------------------------------------------
-    where  = ['u."TenantID" = %s', 'u."IsActive" = TRUE']
+    where  = ['u."TenantID" = %s', can_receive_where('u.')]
     params = [tenant_id]
 
     if audience.get('all_researchers') or audience.get('user_type') == 'Researcher':
@@ -216,38 +238,31 @@ def _resolve_audience(cur, tenant_id, audience, campaign_id=None):
             WHERE {' AND '.join(where)}''',
         params,
     )
-    return [r[0] for r in cur.fetchall()]
+    return [(r[0], None) for r in cur.fetchall()]
 
 
 # ----------------------------------------------------------------------
 # Fan-out
 # ----------------------------------------------------------------------
-def _fan_out(cur, tenant_id, user_ids, title, body, ntype, campaign_id):
+def _fan_out(cur, tenant_id, recipients, title, body, ntype, campaign_id):
     """
-    Bulk-insert one Notification row per recipient.
+    One create_notification() call per recipient -- see
+    accounts/notifications.py for why every "Notification" write in this
+    project, this one included, goes through that single helper: expiry
+    and dedupe rules only exist in ONE place, not duplicated into a second,
+    bulk-insert-shaped code path. `recipients` is a list of
+    (UserID, SubmissionID) tuples from _resolve_audience() -- SubmissionID
+    builds a precise /my-reports/<id> deep link when present (the
+    campaign-scoped branch), and target_url is left unset otherwise.
 
-    We chunk into 500-row INSERTs to keep parameter counts reasonable
-    when broadcasting to large audiences (e.g. all researchers).
+    This project's audiences are tenant-scoped (at most a few hundred
+    researchers), so a per-row call here trades a small amount of raw
+    insert throughput for having exactly one write path.
     """
-    metadata = json.dumps({
-        'campaign_id': campaign_id,
-        'source':      'scheduled_notification',
-    })
-    CHUNK = 500
-
-    for i in range(0, len(user_ids), CHUNK):
-        chunk = user_ids[i:i + CHUNK]
-        # Build a VALUES clause with placeholders
-        placeholders = ','.join(
-            ['(%s, %s, %s, %s, %s, %s::jsonb)'] * len(chunk)
-        )
-        params = []
-        for uid in chunk:
-            params.extend([tenant_id, uid, ntype, title, body, metadata])
-
-        cur.execute(
-            f'''INSERT INTO "Notification"
-                   ("TenantID", "UserID", "Type", "Title", "Message", "Metadata")
-                VALUES {placeholders}''',
-            params,
+    for user_id, submission_id in recipients:
+        target_url = f'/my-reports/{submission_id}' if submission_id is not None else None
+        create_notification(
+            cur, tenant_id, user_id, ntype, title, body,
+            metadata={'source': 'scheduled_notification'},
+            campaign_id=campaign_id, target_url=target_url,
         )

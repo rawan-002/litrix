@@ -12,8 +12,6 @@ which is why IsAuthenticated alone is enough.
     DELETE /api/my-reports/<sub_id>/decisions/<id>/ — remove a decision (pre-submit)
     POST   /api/my-reports/<sub_id>/submit/         — final submit
 """
-import json
-
 from django.db import connection, transaction
 from django.utils import timezone
 from rest_framework import status
@@ -21,6 +19,7 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
 from accounts.views import audit
+from accounts.notifications import create_notification, expire_user_campaign_notifications
 
 
 def _ownership_or_404(cur, submission_id, user_id):
@@ -436,25 +435,25 @@ def submit_submission(request, submission_id):
             full_name = (request.user.get_full_name()
                          or request.user.full_name_ar
                          or request.user.email)
-            cur.execute(
-                '''INSERT INTO "Notification"
-                       ("TenantID", "UserID", "Type", "Title",
-                        "Message", "Metadata")
-                   VALUES (%s, %s, 'campaign.submission_received',
-                           %s, %s, %s::jsonb)''',
-                [
-                    tenant_id, admin_id,
-                    f'Report received from {full_name}',
-                    f'{full_name} submitted their report for "{c_title}".'
-                    + (' (Late)' if is_late else ''),
-                    json.dumps({
-                        'campaign_id':   campaign_id,
-                        'submission_id': submission_id,
-                        'researcher_id': request.user.user_id,
-                        'is_late':       bool(is_late),
-                    }),
-                ],
+            create_notification(
+                cur, tenant_id, admin_id, 'campaign.submission_received',
+                f'Report received from {full_name}',
+                f'{full_name} submitted their report for "{c_title}".'
+                + (' (Late)' if is_late else ''),
+                metadata={
+                    'campaign_id':   campaign_id,
+                    'submission_id': submission_id,
+                    'researcher_id': request.user.user_id,
+                    'is_late':       bool(is_late),
+                },
+                # No per-campaign admin detail route exists today -- the
+                # list page is the closest real destination.
+                target_url='/admin/research-reports',
             )
+
+            # The submitting researcher no longer needs to see their own
+            # campaign_open/reminder/final rows for THIS campaign.
+            expire_user_campaign_notifications(cur, request.user.user_id, campaign_id)
 
     audit(
         request.user.user_id, request.user.tenant_id,

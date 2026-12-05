@@ -1,6 +1,7 @@
 import { Component, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { NotificationsService } from '../../core/services/notifications.service';
+import { Router } from '@angular/router';
+import { NotificationsService, Notification } from '../../core/services/notifications.service';
 import { IconComponent } from '../../shared/icon/icon.component';
 
 
@@ -12,6 +13,7 @@ import { IconComponent } from '../../shared/icon/icon.component';
 })
 export class NotificationsComponent {
   protected svc = inject(NotificationsService);
+  private router = inject(Router);
 
   readonly loading = signal(true);
   readonly filter = signal<'all' | 'unread'>('all');
@@ -45,6 +47,24 @@ export class NotificationsComponent {
     this.svc.delete(id).subscribe();
   }
 
+  // Open a notification: always mark it read; navigate only when
+  // Metadata.target_url is a safe internal path -- the backend already
+  // only ever writes a path that starts with "/" and not "//"
+  // (accounts/notifications.py:create_notification), but this re-validates
+  // independently rather than trusting that blindly, per the requirement
+  // that the frontend itself gates navigation.
+  open(n: Notification) {
+    this.markRead(n.NotificationID);
+    const url = n.Metadata?.target_url;
+    if (this.isSafeTarget(url)) {
+      this.router.navigateByUrl(url);
+    }
+  }
+
+  isSafeTarget(url: unknown): url is string {
+    return typeof url === 'string' && url.startsWith('/') && !url.startsWith('//');
+  }
+
   formatDate(s: string): string {
     const d = new Date(s);
     const now = new Date();
@@ -61,10 +81,19 @@ export class NotificationsComponent {
     });
   }
 
+  // Full absolute timestamp for the relative date's tooltip.
+  absoluteDate(s: string): string {
+    return new Date(s).toLocaleString('en-US', {
+      year: 'numeric', month: 'short', day: 'numeric',
+      hour: 'numeric', minute: '2-digit',
+    });
+  }
+
   iconFor(type: string): string {
-    if (type.startsWith('registration')) return '✓';
-    if (type.startsWith('sync')) return '↻';
-    if (type.startsWith('paper')) return '▤';
-    return '⚑';
+    if (type.startsWith('registration') || type === 'invitation_accepted') return 'user-check';
+    if (type.startsWith('campaign')) return 'clipboard-list';
+    if (type.startsWith('affiliation_review')) return 'shield-check';
+    if (type.startsWith('paper_submission')) return 'file-text';
+    return 'bell';
   }
 }

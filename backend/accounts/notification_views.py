@@ -3,11 +3,13 @@ from django.db import connection
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from .notification_helpers import NOT_EXPIRED_SQL
+
 
 @api_view(['GET'])
 def list_notifications(request):
     only_unread = request.GET.get('unread') == 'true'
-    where = ['"UserID" = %s']
+    where = ['"UserID" = %s', NOT_EXPIRED_SQL]
     params = [request.user.user_id]
     if only_unread:
         where.append('"IsRead" = FALSE')
@@ -23,7 +25,8 @@ def list_notifications(request):
         cols = [c[0] for c in cur.description]
         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
         cur.execute(
-            'SELECT COUNT(*) FROM "Notification" WHERE "UserID" = %s AND "IsRead" = FALSE',
+            f'SELECT COUNT(*) FROM "Notification" '
+            f'WHERE "UserID" = %s AND "IsRead" = FALSE AND {NOT_EXPIRED_SQL}',
             [request.user.user_id],
         )
         unread_count = cur.fetchone()[0]

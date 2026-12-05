@@ -24,6 +24,7 @@ from .notification_views import (
     list_notifications, mark_notification_read, mark_all_read,
     delete_notification,
 )
+from .notifications import create_notification
 
 
 # A dedicated subclass (not a @scope decorator) so this view file owns its
@@ -699,14 +700,11 @@ def _provision_invited_user(request, d, metadata, pwd_hash, email, invite):
             )
 
             # Welcome notification (English, like the rest of the UI).
-            cur.execute('''
-                INSERT INTO "Notification"
-                  ("TenantID", "UserID", "Type", "Title", "Message")
-                VALUES (%s, %s, 'invitation_accepted', %s, %s)
-            ''', [
-                tenant_id, new_user_id, 'Welcome to Litrix',
+            create_notification(
+                cur, tenant_id, new_user_id, 'invitation_accepted',
+                'Welcome to Litrix',
                 f'Your account has been created as {user_type}. You can now log in.',
-            ])
+            )
 
     # Kick off the initial publication sync if we have an academic ID — same
     # helper the manual-approval path uses.
@@ -1156,11 +1154,11 @@ def approve_registration(request, request_id):
                 WHERE "RequestID" = %s
             ''', [request.user.user_id, request_id])
 
-            cur.execute('''
-                INSERT INTO "Notification" ("TenantID", "UserID", "Type", "Title", "Message")
-                VALUES (%s, %s, 'registration_approved', %s, %s)
-            ''', [tenant_id, new_user_id, 'Welcome to Litrix',
-                  'Your registration has been approved. You can now log in.'])
+            create_notification(
+                cur, tenant_id, new_user_id, 'registration_approved',
+                'Welcome to Litrix',
+                'Your registration has been approved. You can now log in.',
+            )
 
     from .email_service import send_registration_approved
     send_registration_approved(email)
