@@ -1361,6 +1361,12 @@ def fetch_pending_papers(
         params.append(user_id)
 
     if department_id is not None:
+        # TODO: NOT year-aware (department-attribution scope change,
+        # 2026-12-05) -- filters on the author's CURRENT department, unlike
+        # v_department_stats/v_publication_trends/v_paper_details, which now
+        # redirect a pre-EstablishedYear paper to its PredecessorDepartmentID
+        # via department_for_paper(). Deliberately deferred: this is an
+        # operational/admin review filter, not a displayed statistic.
         where.append(
             'EXISTS (SELECT 1 FROM "Authors" a '
             'JOIN "Works_In" w ON w."UserID" = a."UserID" '

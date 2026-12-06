@@ -179,37 +179,57 @@ def _dept_cards_windowed(years, albaha_only=False):
     jelig = ('(COALESCE(rp."VenueType", j."VenueType") IS NULL '
              'OR (COALESCE(rp."VenueType", j."VenueType") NOT ILIKE \'Conference%%\' '
              'AND COALESCE(rp."VenueType", j."VenueType") NOT IN (\'Book\', \'BookChapter\', \'Preprint\')))')
+    # COUNTING, not access (this is a dashboard-serialization helper, no
+    # permission concept): total_papers/q1-q4/scopus/isi/venue-split and
+    # total_citations are attributed via department_for_paper() (dept_papers/
+    # dept_citations CTEs below), same rule as v_department_stats. The
+    # researcher roster is not read here at all (department_id is the only
+    # key), so there is nothing current-Works_In-based left to preserve.
     sql = f'''
         WITH dept_citations AS (
-            SELECT dept AS did, SUM(cites) AS total_citations FROM (
-                SELECT DISTINCT w."DepartmentID" AS dept, rp_all."PaperID" AS pid,
+            SELECT department_for_paper(dept, pub_year) AS did, SUM(cites) AS total_citations FROM (
+                SELECT DISTINCT w."DepartmentID" AS dept, rp_all."PubYear" AS pub_year, rp_all."PaperID" AS pid,
                        ({yk}) AS cites
                 FROM "Works_In" w
                 JOIN "Authors" a ON a."UserID" = w."UserID"
                 JOIN "ResearchPaper" rp_all ON rp_all."PaperID" = a."PaperID"
                 WHERE w."IsCurrentPosition" = TRUE{affil_rpall}
-            ) ded GROUP BY dept
+            ) ded GROUP BY department_for_paper(dept, pub_year)
+        ),
+        dept_papers AS (
+            SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
+                COUNT(DISTINCT rp."PaperID") AS total_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1' AND {jelig}) AS total_q1_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q2' AND {jelig}) AS total_q2_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q3' AND {jelig}) AS total_q3_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q4' AND {jelig}) AS total_q4_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS total_scopus_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS total_isi_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") ILIKE 'Conference%%') AS conference_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."PaperID" IS NOT NULL AND {jelig}) AS journal_papers
+            FROM "Works_In" w
+            JOIN "Authors" a ON a."UserID" = w."UserID"
+            JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID" AND rp."PubYear" = ANY(%s){affil_rp}
+            LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
+            LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
+                WHERE "JournalID" = rp."JournalID"
+                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
+            WHERE w."IsCurrentPosition" = TRUE
+            GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")
         )
         SELECT d."DepartmentID" AS department_id,
-            COUNT(DISTINCT rp."PaperID") AS total_papers,
-            COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1' AND {jelig}) AS total_q1_papers,
-            COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q2' AND {jelig}) AS total_q2_papers,
-            COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q3' AND {jelig}) AS total_q3_papers,
-            COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q4' AND {jelig}) AS total_q4_papers,
-            COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS total_scopus_papers,
-            COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS total_isi_papers,
-            COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") ILIKE 'Conference%%') AS conference_papers,
-            COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."PaperID" IS NOT NULL AND {jelig}) AS journal_papers,
+            COALESCE(MAX(dp.total_papers), 0) AS total_papers,
+            COALESCE(MAX(dp.total_q1_papers), 0) AS total_q1_papers,
+            COALESCE(MAX(dp.total_q2_papers), 0) AS total_q2_papers,
+            COALESCE(MAX(dp.total_q3_papers), 0) AS total_q3_papers,
+            COALESCE(MAX(dp.total_q4_papers), 0) AS total_q4_papers,
+            COALESCE(MAX(dp.total_scopus_papers), 0) AS total_scopus_papers,
+            COALESCE(MAX(dp.total_isi_papers), 0) AS total_isi_papers,
+            COALESCE(MAX(dp.conference_papers), 0) AS conference_papers,
+            COALESCE(MAX(dp.journal_papers), 0) AS journal_papers,
             COALESCE(MAX(dc.total_citations), 0) AS total_citations
         FROM "Department" d
-        LEFT JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID" AND w."IsCurrentPosition" = TRUE
-        LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher'
-        LEFT JOIN "Authors" a ON a."UserID" = u."UserID"
-        LEFT JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID" AND rp."PubYear" = ANY(%s){affil_rp}
-        LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-        LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-            WHERE "JournalID" = rp."JournalID"
-            ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
+        LEFT JOIN dept_papers dp ON dp.department_id = d."DepartmentID"
         LEFT JOIN dept_citations dc ON dc.did = d."DepartmentID"
         GROUP BY d."DepartmentID"
     '''

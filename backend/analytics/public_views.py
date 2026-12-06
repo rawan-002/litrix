@@ -230,27 +230,51 @@ def departments_list(request, tenant_slug=None):
         # Citations need their own CTE: when co-authors share a department,
         # the Authors JOIN duplicates the (dept, paper) row, so a plain SUM
         # would multiply. COUNT(DISTINCT PaperID) is fine; SUM is not — hence
-        # one row per (dept, paper) in dept_papers, then SUM that.
+        # one row per (dept, paper) in dept_citations, then SUM that.
+        #
+        # COUNTING, not access (this whole module is AllowAny, no permission
+        # concept at all): papers_count/q1_papers/total_citations are
+        # attributed via department_for_paper() - same rule as
+        # v_department_stats. researchers_count stays current-Works_In-based.
+        # Each CTE keeps its own pre-existing filter set exactly as before
+        # (paper_counts never filtered NOT_RETRACTED/AFFILIATION_VERIFIED;
+        # dept_citations always did) - only the department attribution changed.
         cur.execute(f'''
-            WITH dept_papers AS (
+            WITH paper_counts AS (
                 SELECT DISTINCT
-                    d."DepartmentID",
+                    department_for_paper(w."DepartmentID", rp."PubYear") AS "DepartmentID",
+                    rp."PaperID",
+                    rp."PubYear",
+                    jr."Quartile",
+                    rp."VenueType"
+                FROM "Works_In" w
+                JOIN "Authors" a ON a."UserID" = w."UserID"
+                JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+                LEFT JOIN LATERAL (
+                    SELECT "Quartile"
+                    FROM "JournalRankings"
+                    WHERE "JournalID" = rp."JournalID"
+                    ORDER BY "RankingYear" DESC NULLS LAST, "Source"
+                    LIMIT 1
+                ) jr ON TRUE
+                WHERE w."IsCurrentPosition" = TRUE
+            ),
+            dept_citations AS (
+                SELECT DISTINCT
+                    department_for_paper(w."DepartmentID", rp."PubYear") AS "DepartmentID",
                     rp."PaperID",
                     COALESCE(
                         (rp."RawData_Log"->'cited_by'->>'value')::int,
                         (rp."RawData_Log"->>'cited_by_count')::int,
                         0
                     ) AS cites
-                FROM "Department" d
-                JOIN "Works_In" w
-                    ON w."DepartmentID" = d."DepartmentID"
-                   AND w."IsCurrentPosition" = TRUE
+                FROM "Works_In" w
                 JOIN "Authors" a
                     ON a."UserID" = w."UserID"
                 JOIN "ResearchPaper" rp
                     ON rp."PaperID" = a."PaperID"
                 WHERE rp."PubYear" = ANY(%s)
-                  AND d."TenantID" = %s
+                  AND w."IsCurrentPosition" = TRUE
                   AND rp."TenantID" = %s
                   AND {NOT_RETRACTED_SQL}
               AND {AFFILIATION_VERIFIED_SQL}
@@ -259,38 +283,29 @@ def departments_list(request, tenant_slug=None):
                 d."DepartmentID",
                 d."DepartmentName",
                 COUNT(DISTINCT w."UserID")                              AS researchers_count,
-                COUNT(DISTINCT a."PaperID")
-                    FILTER (WHERE rp."PubYear" = ANY(%s))               AS papers_count,
-                COUNT(DISTINCT a."PaperID")
-                    FILTER (WHERE jr."Quartile" = 'Q1'
-                              AND rp."PubYear" = ANY(%s)
-                              AND (rp."VenueType" IS NULL
-                                   OR (rp."VenueType" NOT ILIKE 'Conference%%'
-                                       AND rp."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint'))))   AS q1_papers,
+                COUNT(DISTINCT pc."PaperID")
+                    FILTER (WHERE pc."PubYear" = ANY(%s))               AS papers_count,
+                COUNT(DISTINCT pc."PaperID")
+                    FILTER (WHERE pc."Quartile" = 'Q1'
+                              AND pc."PubYear" = ANY(%s)
+                              AND (pc."VenueType" IS NULL
+                                   OR (pc."VenueType" NOT ILIKE 'Conference%%'
+                                       AND pc."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint'))))   AS q1_papers,
                 COALESCE(
-                    (SELECT SUM(cites) FROM dept_papers dp
-                     WHERE dp."DepartmentID" = d."DepartmentID"),
+                    (SELECT SUM(cites) FROM dept_citations dc
+                     WHERE dc."DepartmentID" = d."DepartmentID"),
                     0
                 )                                                       AS total_citations
             FROM "Department" d
             LEFT JOIN "Works_In" w
                 ON w."DepartmentID" = d."DepartmentID"
                AND w."IsCurrentPosition" = TRUE
-            LEFT JOIN "Authors" a
-                ON a."UserID" = w."UserID"
-            LEFT JOIN "ResearchPaper" rp
-                ON rp."PaperID" = a."PaperID"
-            LEFT JOIN LATERAL (
-                SELECT "Quartile"
-                FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source"
-                LIMIT 1
-            ) jr ON TRUE
+            LEFT JOIN paper_counts pc
+                ON pc."DepartmentID" = d."DepartmentID"
             WHERE d."TenantID" = %s
             GROUP BY d."DepartmentID", d."DepartmentName"
             ORDER BY papers_count DESC, d."DepartmentName"
-        ''', [years, tenant_id, tenant_id, years, years, tenant_id])
+        ''', [years, tenant_id, years, years, tenant_id])
         rows = cur.fetchall()
     return response.Response({
         'results': [
@@ -621,7 +636,10 @@ def papers_list(request, tenant_slug=None):
     params: list[Any] = [tenant_id]
     filters_sql: list[str] = ['rp."TenantID" = %s']
     if dept_id and dept_id.isdigit():
-        filters_sql.append('w."DepartmentID" = %s')
+        # COUNTING, not access (AllowAny, no permission concept here):
+        # filters on the paper's ATTRIBUTED department, same rule as
+        # v_department_stats.
+        filters_sql.append('department_for_paper(w."DepartmentID", rp."PubYear") = %s')
         params.append(int(dept_id))
     if year and year.isdigit():
         filters_sql.append('rp."PubYear" = %s')
@@ -930,10 +948,20 @@ def kpis(request, tenant_slug=None):
         year = datetime.now().year
 
     dept_id = request.query_params.get('department_id')
-    dept_filter = ""
+    # Two filters, not one: `dept_filter_people` restricts a plain headcount
+    # (current Works_In membership - unaffected by the paper-year rule).
+    # `dept_filter_papers` restricts anything that counts a PAPER toward a
+    # department (published_count/pubs_in_year/unique_papers) - these are
+    # COUNTING sites, so they filter on the paper's ATTRIBUTED department
+    # (department_for_paper()), same rule as v_department_stats. This module
+    # is AllowAny with no permission concept, so there is no "access" site
+    # here at all.
+    dept_filter_people = ""
+    dept_filter_papers = ""
     dept_params: list = []
     if dept_id and dept_id.isdigit():
-        dept_filter = ' AND w."DepartmentID" = %s'
+        dept_filter_people = ' AND w."DepartmentID" = %s'
+        dept_filter_papers = ' AND department_for_paper(w."DepartmentID", rp."PubYear") = %s'
         dept_params = [int(dept_id)]
 
     with connection.cursor() as cur:
@@ -943,7 +971,7 @@ def kpis(request, tenant_slug=None):
             FROM "Users" u
             LEFT JOIN "Works_In" w
                 ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
-            WHERE u."UserType" = 'Researcher' AND u."TenantID" = %s{dept_filter}
+            WHERE u."UserType" = 'Researcher' AND u."TenantID" = %s{dept_filter_people}
         ''', [tenant_id] + dept_params)
         total_faculty = cur.fetchone()[0] or 0
 
@@ -957,7 +985,7 @@ def kpis(request, tenant_slug=None):
                 ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
             WHERE rp."PubYear" = %s
               AND rp."TenantID" = %s
-              AND u."UserType" = 'Researcher'{dept_filter}
+              AND u."UserType" = 'Researcher'{dept_filter_papers}
               AND {NOT_RETRACTED_SQL}
               AND {AFFILIATION_VERIFIED_SQL}
         ''', [year, tenant_id, *dept_params])
@@ -971,7 +999,7 @@ def kpis(request, tenant_slug=None):
             LEFT JOIN "Works_In" w
                 ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
             WHERE rp."PubYear" = %s
-              AND rp."TenantID" = %s{dept_filter}
+              AND rp."TenantID" = %s{dept_filter_papers}
               AND {NOT_RETRACTED_SQL}
               AND {AFFILIATION_VERIFIED_SQL}
         ''', [year, tenant_id, *dept_params])
@@ -993,7 +1021,7 @@ def kpis(request, tenant_slug=None):
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                 LEFT JOIN "Works_In" w
                     ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
-                WHERE rp."TenantID" = %s{dept_filter}
+                WHERE rp."TenantID" = %s{dept_filter_papers}
             )
             SELECT
                 COUNT(*)                            AS total_pubs,
@@ -1267,15 +1295,18 @@ def export_excel(request, tenant_slug=None):
             with connection.cursor() as cur:
                 cur.execute(f'''
                     WITH dept_papers AS (
-                        SELECT DISTINCT d."DepartmentID", rp."PaperID",
+                        -- COUNTING, not access (AllowAny export, no permission
+                        -- concept): attributed via department_for_paper(),
+                        -- same rule as v_department_stats.
+                        SELECT DISTINCT
+                            department_for_paper(w."DepartmentID", rp."PubYear") AS "DepartmentID",
+                            rp."PaperID",
                             {venue_case_rp} AS venue,
                             jr."Quartile" AS quartile,
                             COALESCE(
                                 (rp."RawData_Log"->'cited_by'->>'value')::int,
                                 (rp."RawData_Log"->>'cited_by_count')::int, 0) AS cites
-                        FROM "Department" d
-                        JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID"
-                                         AND w."IsCurrentPosition" = TRUE
+                        FROM "Works_In" w
                         JOIN "Authors" a ON a."UserID" = w."UserID"
                         JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
                         LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
@@ -1285,7 +1316,7 @@ def export_excel(request, tenant_slug=None):
                             ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
                         ) jr ON TRUE
                         WHERE rp."PubYear" = %s
-                          AND d."TenantID" = %s
+                          AND w."IsCurrentPosition" = TRUE
                           AND rp."TenantID" = %s
                           AND {NOT_RETRACTED_SQL}
                           AND {AFFILIATION_VERIFIED_SQL}
@@ -1308,7 +1339,7 @@ def export_excel(request, tenant_slug=None):
                     WHERE d."TenantID" = %s
                     GROUP BY d."DepartmentID", d."DepartmentName"
                     ORDER BY 5 DESC NULLS LAST
-                ''', [year, tenant_id, tenant_id, tenant_id])
+                ''', [year, tenant_id, tenant_id])
                 for ri, row in enumerate(cur.fetchall(), 2):
                     for ci, v in enumerate(row, 1):
                         ws.cell(row=ri, column=ci, value=v or 0)

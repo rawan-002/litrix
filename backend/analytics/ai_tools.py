@@ -480,7 +480,14 @@ def get_department_stats(department_id=None, *, tenant_id):
 
     `department_id` is a backend-only scope fence (never in the tool's
     model-facing schema) - restricts the result to that one department, for
-    a HoD-scoped caller."""
+    a HoD-scoped caller.
+
+    COUNTING, not access: papers are attributed via department_for_paper()
+    (year-based redirect to a predecessor department), same rule as
+    v_department_stats/compare_departments. The researcher roster
+    (`researchers`) stays current-Works_In-based, same split as
+    v_department_stats (that's "which department is this PERSON in today",
+    unaffected by this rule)."""
     if department_id:
         where = ' WHERE d."DepartmentID" = %s AND d."TenantID" = %s'
         params = [department_id, tenant_id]
@@ -489,22 +496,31 @@ def get_department_stats(department_id=None, *, tenant_id):
         params = [tenant_id]
     with connection.cursor() as cur:
         cur.execute(f'''
+            WITH dept_papers AS (
+                SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
+                    COUNT(DISTINCT rp."PaperID") AS papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (
+                        WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS scopus_papers
+                FROM "Works_In" w
+                JOIN "Authors" a ON a."UserID" = w."UserID"
+                JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"{AAV}
+                LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
+                    WHERE "JournalID" = rp."JournalID"
+                    ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
+                WHERE w."IsCurrentPosition" = TRUE
+                GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")
+            )
             SELECT
                 d."DepartmentName",
                 COUNT(DISTINCT u."UserID") AS researchers,
-                COUNT(DISTINCT rp."PaperID") AS papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (
-                    WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS scopus_papers
+                COALESCE(dp.papers, 0) AS papers,
+                COALESCE(dp.scopus_papers, 0) AS scopus_papers
             FROM "Department" d
             LEFT JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID" AND w."IsCurrentPosition" = TRUE
             LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher'
-            LEFT JOIN "Authors" a ON a."UserID" = u."UserID"
-            LEFT JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"{AAV}
-            LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
+            LEFT JOIN dept_papers dp ON dp.department_id = d."DepartmentID"
             {where}
-            GROUP BY d."DepartmentName"
+            GROUP BY d."DepartmentID", d."DepartmentName", dp.papers, dp.scopus_papers
             ORDER BY papers DESC NULLS LAST
         ''', params)
         rows = cur.fetchall()
@@ -588,26 +604,40 @@ def compare_departments(*, tenant_id):
     University-scope only (see ai_views.py's _ALL_ONLY_TOOLS) - ranking
     departments against each other inherently exposes every department's
     numbers, which a HoD-scoped caller must never receive.
+
+    COUNTING, not access: papers (incl. q1_papers) are attributed via
+    department_for_paper() - same rule as v_department_stats/
+    get_department_stats. `researchers` stays current-Works_In-based.
     """
     with connection.cursor() as cur:
         cur.execute(f'''
+            WITH dept_papers AS (
+                SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
+                    COUNT(DISTINCT rp."PaperID") AS papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (
+                        WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS scopus_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1'{_JELIG}) AS q1_papers
+                FROM "Works_In" w
+                JOIN "Authors" a ON a."UserID" = w."UserID"
+                JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"{AAV}
+                LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
+                    WHERE "JournalID" = rp."JournalID"
+                    ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
+                WHERE w."IsCurrentPosition" = TRUE
+                GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")
+            )
             SELECT
                 d."DepartmentID", d."DepartmentName",
                 COUNT(DISTINCT u."UserID") AS researchers,
-                COUNT(DISTINCT rp."PaperID") AS papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (
-                    WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS scopus_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1'{_JELIG}) AS q1_papers
+                COALESCE(dp.papers, 0) AS papers,
+                COALESCE(dp.scopus_papers, 0) AS scopus_papers,
+                COALESCE(dp.q1_papers, 0) AS q1_papers
             FROM "Department" d
             LEFT JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID" AND w."IsCurrentPosition" = TRUE
             LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher'
-            LEFT JOIN "Authors" a ON a."UserID" = u."UserID"
-            LEFT JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"{AAV}
-            LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
+            LEFT JOIN dept_papers dp ON dp.department_id = d."DepartmentID"
             WHERE d."TenantID" = %s
-            GROUP BY d."DepartmentID", d."DepartmentName"
+            GROUP BY d."DepartmentID", d."DepartmentName", dp.papers, dp.scopus_papers, dp.q1_papers
         ''', [tenant_id])
         rows = cur.fetchall()
 

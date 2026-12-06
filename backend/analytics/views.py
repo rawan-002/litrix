@@ -675,6 +675,16 @@ def overview(request):
         # citation aggregation lives in its own CTE to avoid the cartesian blowup
         # of joining authors→papers→citations; each dept-researcher contributes
         # once.
+        #
+        # COUNTING, not access: total_papers/q1-q4/scopus/isi/venue-split and
+        # total_citations are attributed via department_for_paper() (dept_papers/
+        # dept_citations CTEs below), same rule as v_department_stats. The
+        # researcher roster (total_researchers/active_researchers) stays
+        # current-Works_In-based -- that's "which department is this PERSON in
+        # today", unaffected by this rule. hod_dept_id's HAVING filter compares
+        # against the ATTRIBUTED department (not the raw current one) so a HoD
+        # whose department is the PREDECESSOR correctly gains the pre-redirect
+        # papers it's now owed, instead of never seeing them.
         year_keys_dept = _cites_expr('rp_all', years)
         # Quartile is a JOURNAL ranking: gate Q1-Q4 (and journal_papers) on venue
         # so Conference proceedings / Book chapters are excluded. COALESCE:
@@ -684,10 +694,12 @@ def overview(request):
                  'AND COALESCE(rp."VenueType", j."VenueType") NOT IN (\'Book\', \'BookChapter\', \'Preprint\')))')
         cur.execute(f'''
             WITH dept_citations AS (
-                SELECT dept AS "DepartmentID", SUM(cites) AS total_citations
+                SELECT department_for_paper(dept, pub_year) AS "DepartmentID",
+                       SUM(cites) AS total_citations
                 FROM (
                     SELECT DISTINCT
                         w."DepartmentID"     AS dept,
+                        rp_all."PubYear"     AS pub_year,
                         rp_all."PaperID"     AS pid,
                         ({year_keys_dept})   AS cites
                     FROM "Works_In" w
@@ -695,7 +707,41 @@ def overview(request):
                     JOIN "ResearchPaper" rp_all ON rp_all."PaperID" = a."PaperID"
                     WHERE w."IsCurrentPosition" = TRUE{AFFIL_CLAUSE_RPALL}
                 ) ded
-                GROUP BY dept
+                GROUP BY department_for_paper(dept, pub_year)
+            ),
+            dept_papers AS (
+                SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
+                    COUNT(DISTINCT rp."PaperID") AS total_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1' {jelig}) AS total_q1_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q2' {jelig}) AS total_q2_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q3' {jelig}) AS total_q3_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q4' {jelig}) AS total_q4_papers,
+                    COUNT(DISTINCT rp."PaperID")
+                        FILTER (WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS total_scopus_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS total_isi_papers,
+                    -- Venue split: 'Conference Proceedings' folds into Conference;
+                    -- Book chapters are their own type; NULL folds into Journal (same
+                    -- rule as v_department_stats after 20260702_venue_gate_quartile_kpis).
+                    COUNT(DISTINCT rp."PaperID")
+                        FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") ILIKE 'Conference%%') AS conference_papers,
+                    COUNT(DISTINCT rp."PaperID")
+                        FILTER (WHERE rp."PaperID" IS NOT NULL
+                                AND (COALESCE(rp."VenueType", j."VenueType") IS NULL
+                                     OR (COALESCE(rp."VenueType", j."VenueType") NOT ILIKE 'Conference%%'
+                                         AND COALESCE(rp."VenueType", j."VenueType") NOT IN ('Book', 'BookChapter', 'Preprint')))) AS journal_papers,
+                    COUNT(DISTINCT rp."PaperID")
+                        FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = 'Book') AS book_papers,
+                    COUNT(DISTINCT rp."PaperID")
+                        FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = 'BookChapter') AS book_chapter_papers,
+                    COUNT(DISTINCT rp."PaperID")
+                        FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = 'Preprint') AS preprint_papers
+                FROM "Works_In" w
+                JOIN "Authors" a ON a."UserID" = w."UserID"
+                JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID" AND rp."PubYear" = ANY(%s){AFFIL_CLAUSE}
+                LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
+                LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
+                WHERE w."IsCurrentPosition" = TRUE
+                GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")
             )
             SELECT
                 d."DepartmentID"   AS department_id,
@@ -703,39 +749,24 @@ def overview(request):
                 d."CollegeID"      AS college_id,
                 COUNT(DISTINCT u."UserID") AS total_researchers,
                 COUNT(DISTINCT u."UserID") FILTER (WHERE r."LastSyncedAt" IS NOT NULL) AS active_researchers,
-                COUNT(DISTINCT rp."PaperID") AS total_papers,
+                COALESCE(MAX(dp.total_papers), 0) AS total_papers,
                 COALESCE(MAX(dc.total_citations), 0) AS total_citations,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1' {jelig}) AS total_q1_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q2' {jelig}) AS total_q2_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q3' {jelig}) AS total_q3_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q4' {jelig}) AS total_q4_papers,
-                COUNT(DISTINCT rp."PaperID")
-                    FILTER (WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS total_scopus_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS total_isi_papers,
-                -- Venue split: 'Conference Proceedings' folds into Conference;
-                -- Book chapters are their own type; NULL folds into Journal (same
-                -- rule as v_department_stats after 20260702_venue_gate_quartile_kpis).
-                COUNT(DISTINCT rp."PaperID")
-                    FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") ILIKE 'Conference%%') AS conference_papers,
-                COUNT(DISTINCT rp."PaperID")
-                    FILTER (WHERE rp."PaperID" IS NOT NULL
-                            AND (COALESCE(rp."VenueType", j."VenueType") IS NULL
-                                 OR (COALESCE(rp."VenueType", j."VenueType") NOT ILIKE 'Conference%%'
-                                     AND COALESCE(rp."VenueType", j."VenueType") NOT IN ('Book', 'BookChapter', 'Preprint')))) AS journal_papers,
-                COUNT(DISTINCT rp."PaperID")
-                    FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = 'Book') AS book_papers,
-                COUNT(DISTINCT rp."PaperID")
-                    FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = 'BookChapter') AS book_chapter_papers,
-                COUNT(DISTINCT rp."PaperID")
-                    FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = 'Preprint') AS preprint_papers
+                COALESCE(MAX(dp.total_q1_papers), 0) AS total_q1_papers,
+                COALESCE(MAX(dp.total_q2_papers), 0) AS total_q2_papers,
+                COALESCE(MAX(dp.total_q3_papers), 0) AS total_q3_papers,
+                COALESCE(MAX(dp.total_q4_papers), 0) AS total_q4_papers,
+                COALESCE(MAX(dp.total_scopus_papers), 0) AS total_scopus_papers,
+                COALESCE(MAX(dp.total_isi_papers), 0) AS total_isi_papers,
+                COALESCE(MAX(dp.conference_papers), 0) AS conference_papers,
+                COALESCE(MAX(dp.journal_papers), 0) AS journal_papers,
+                COALESCE(MAX(dp.book_papers), 0) AS book_papers,
+                COALESCE(MAX(dp.book_chapter_papers), 0) AS book_chapter_papers,
+                COALESCE(MAX(dp.preprint_papers), 0) AS preprint_papers
             FROM "Department" d
             LEFT JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID" AND w."IsCurrentPosition" = TRUE
             LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher'
             LEFT JOIN "Researcher" r ON r."UserID" = u."UserID"
-            LEFT JOIN "Authors" a ON a."UserID" = u."UserID"
-            LEFT JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID" AND rp."PubYear" = ANY(%s){AFFIL_CLAUSE}
-            LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-            LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
+            LEFT JOIN dept_papers dp ON dp.department_id = d."DepartmentID"
             LEFT JOIN dept_citations dc ON dc."DepartmentID" = d."DepartmentID"
             WHERE d."TenantID" = %s
             GROUP BY d."DepartmentID", d."DepartmentName", d."CollegeID"
@@ -756,29 +787,35 @@ def overview(request):
         # several co-authored faculty isn't double-counted - and per-year
         # citations per department (same per-paper graph source as the KPI,
         # so the affiliation filter applies) share one round-trip via two
-        # CTEs + a FULL OUTER JOIN on (dept, year). Each CTE's inner
-        # query/filters/params are unchanged from the two separate queries
-        # this replaced; only the round-trip is shared. COALESCE(...,0) on
-        # the join just recreates the same zero-default the two separate
-        # dicts' .get(did, {}).get(y, 0) callers already relied on below.
+        # CTEs + a FULL OUTER JOIN on (dept, year). COALESCE(...,0) on the
+        # join just recreates the same zero-default the two separate dicts'
+        # .get(did, {}).get(y, 0) callers already relied on below.
+        #
+        # COUNTING, not access: `dept` is the paper's ATTRIBUTED department
+        # (department_for_paper()), same rule as v_publication_trends. The
+        # hod_dept_id filter compares against the attributed dept too, so a
+        # HoD whose department is the PREDECESSOR correctly gains the
+        # pre-redirect years it's now owed.
         cur.execute(f'''
             WITH papers_q AS (
-                SELECT w."DepartmentID" AS dept, rp."PubYear" AS yr,
+                SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS dept,
+                       rp."PubYear" AS yr,
                        COUNT(DISTINCT rp."PaperID") AS papers
                 FROM "Works_In" w
                 JOIN "Authors" a ON a."UserID" = w."UserID"
                 JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
                 WHERE w."IsCurrentPosition" = TRUE
                   AND rp."PubYear" = ANY(%s)
-                  AND (%s::int IS NULL OR w."DepartmentID" = %s::int)
+                  AND (%s::int IS NULL OR department_for_paper(w."DepartmentID", rp."PubYear") = %s::int)
                   AND rp."TenantID" = %s{AFFIL_CLAUSE}
-                GROUP BY w."DepartmentID", rp."PubYear"
+                GROUP BY department_for_paper(w."DepartmentID", rp."PubYear"), rp."PubYear"
             ),
             cites_q AS (
-                SELECT dept, yr, SUM(cites) AS citations
+                SELECT department_for_paper(dept, pub_year) AS dept, yr, SUM(cites) AS citations
                 FROM (
                     SELECT DISTINCT
                         w."DepartmentID"      AS dept,
+                        rp."PubYear"          AS pub_year,
                         rp."PaperID"          AS pid,
                         year_kv.key::int      AS yr,
                         (year_kv.value)::int  AS cites
@@ -791,10 +828,10 @@ def overview(request):
                     WHERE w."IsCurrentPosition" = TRUE
                       AND year_kv.value ~ '^[0-9]+$'
                       AND year_kv.key::int = ANY(%s)
-                      AND (%s::int IS NULL OR w."DepartmentID" = %s::int)
+                      AND (%s::int IS NULL OR department_for_paper(w."DepartmentID", rp."PubYear") = %s::int)
                       AND rp."TenantID" = %s{AFFIL_CLAUSE}
                 ) ded
-                GROUP BY dept, yr
+                GROUP BY department_for_paper(dept, pub_year), yr
             )
             SELECT COALESCE(p.dept, c.dept) AS dept,
                    COALESCE(p.yr, c.yr)     AS yr,

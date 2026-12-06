@@ -384,36 +384,60 @@ def export_excel(request):
                 # the overview dashboard. DISTINCT on (dept, paper) keeps a paper
                 # co-authored by two members of the same department from being
                 # double-counted for that department.
+                #
+                # COUNTING, not access: dept_cites/dept_papers attribute every
+                # paper via department_for_paper() (year-based redirect to a
+                # predecessor department), same rule as v_department_stats.
+                # COUNT(DISTINCT u."UserID") (the researcher roster) stays
+                # current-Works_In-based. `scoped`'s `d."DepartmentID" = %s`
+                # filter is unaffected -- it already selects which department's
+                # OUTPUT ROW to return, and dp/dc are joined to that row by the
+                # attributed id, so a HoD whose department is the PREDECESSOR
+                # correctly gains the pre-redirect papers it's now owed.
                 dept_sql = (
                     'WITH dept_cites AS ('
-                    '    SELECT dept AS "DepartmentID", SUM(cites) AS cites FROM ('
-                    '        SELECT DISTINCT w."DepartmentID" AS dept, rp2."PaperID" AS pid, '
+                    '    SELECT department_for_paper(dept, pub_year) AS "DepartmentID", SUM(cites) AS cites FROM ('
+                    '        SELECT DISTINCT w."DepartmentID" AS dept, rp2."PubYear" AS pub_year, rp2."PaperID" AS pid, '
                     f'               {_cites_expr("rp2", [year])} AS cites '
                     '        FROM "Works_In" w '
                     '        JOIN "Authors" a2 ON a2."UserID" = w."UserID" '
                     '        JOIN "ResearchPaper" rp2 ON rp2."PaperID" = a2."PaperID" '
                     '        WHERE w."IsCurrentPosition" = TRUE' + AFFIL_RP2 +
-                    '    ) ded GROUP BY dept'
+                    '    ) ded GROUP BY department_for_paper(dept, pub_year)'
+                    '), '
+                    'dept_papers AS ('
+                    '    SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS "DepartmentID", '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Journal\') AS journal_papers, '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Conference\') AS conference_papers, '
+                    '        COUNT(DISTINCT rp."PaperID") AS total_papers, '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q1\'' + _JELIG + ') AS q1, '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q2\'' + _JELIG + ') AS q2, '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q3\'' + _JELIG + ') AS q3, '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q4\'' + _JELIG + ') AS q4 '
+                    '    FROM "Works_In" w '
+                    '    JOIN "Authors" a ON a."UserID" = w."UserID" '
+                    '    JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID" AND rp."PubYear" = %s' + AFFIL + ' '
+                    '    LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID" '
+                    '    LEFT JOIN LATERAL (SELECT "Quartile", "ImpactFactor" FROM "JournalRankings" '
+                    '      WHERE "JournalID" = rp."JournalID" ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE '
+                    '    WHERE w."IsCurrentPosition" = TRUE '
+                    '    GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")'
                     ') '
                     'SELECT '
                     '    d."DepartmentName", '
                     '    COUNT(DISTINCT u."UserID"), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Journal\'), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Conference\'), '
-                    '    COUNT(DISTINCT rp."PaperID"), '
+                    '    COALESCE(MAX(dp.journal_papers), 0), '
+                    '    COALESCE(MAX(dp.conference_papers), 0), '
+                    '    COALESCE(MAX(dp.total_papers), 0), '
                     '    COALESCE(MAX(dc.cites), 0) AS citations, '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q1\'' + _JELIG + '), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q2\'' + _JELIG + '), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q3\'' + _JELIG + '), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q4\'' + _JELIG + ') '
+                    '    COALESCE(MAX(dp.q1), 0), '
+                    '    COALESCE(MAX(dp.q2), 0), '
+                    '    COALESCE(MAX(dp.q3), 0), '
+                    '    COALESCE(MAX(dp.q4), 0) '
                     'FROM "Department" d '
                     'LEFT JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID" AND w."IsCurrentPosition" = TRUE '
                     'LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = \'Researcher\' '
-                    'LEFT JOIN "Authors" a ON a."UserID" = u."UserID" '
-                    'LEFT JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID" AND rp."PubYear" = %s' + AFFIL + ' '
-                    'LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID" '
-                    'LEFT JOIN LATERAL (SELECT "Quartile", "ImpactFactor" FROM "JournalRankings" '
-                    '  WHERE "JournalID" = rp."JournalID" ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE '
+                    'LEFT JOIN dept_papers dp ON dp."DepartmentID" = d."DepartmentID" '
                     'LEFT JOIN dept_cites dc ON dc."DepartmentID" = d."DepartmentID" '
                 )
                 dept_params = [str(year), year]

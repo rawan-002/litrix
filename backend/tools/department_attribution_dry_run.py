@@ -35,7 +35,14 @@ DATABASE_URL-only -- no litrix_db.db(), no load_dotenv(), no Django
 fallback, no OpenAlexClient at all (this script never makes a network
 call).
 
-Run: cd backend && python tools/department_attribution_dry_run.py [--tenant-id N] [--override-established-year DEPT_ID:YEAR ...] [--sample-size N] [--out-dir DIR]
+--rules year-only (added 2026-12-05, scope change): an independent code
+path implementing ONLY the pure year rule -- member's current department,
+redirected to PredecessorDepartmentID when PubYear < EstablishedYear --
+with zero calls to matcher.py (see resolve_one_year_only()/
+fetch_year_only_rows()). --rules full (default) is the original Rule
+1/2a/2b logic above, completely unchanged.
+
+Run: cd backend && python tools/department_attribution_dry_run.py [--rules full|year-only] [--tenant-id N] [--override-established-year DEPT_ID:YEAR ...] [--sample-size N] [--out-dir DIR]
 """
 from __future__ import annotations
 
@@ -190,6 +197,57 @@ def resolve_one(row, departments, aliases, current_dept):
     }
 
 
+def fetch_year_only_rows(cur, tenant_id):
+    """Minimal per-Authors-row fetch for --rules year-only: no AffiliationRaw,
+    no RawData_Log/authorships, no name/ORCID/OpenAlex columns at all -- this
+    mode never calls matcher.py."""
+    cur.execute(
+        '''
+        SELECT a."AuthorLinkID", a."PaperID", a."UserID",
+               rp."PubYear", rp."AffiliationVerified"
+        FROM "Authors" a
+        JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+        JOIN "Users" u ON u."UserID" = a."UserID"
+        WHERE a."UserID" IS NOT NULL AND u."TenantID" = %s
+        ''',
+        (tenant_id,),
+    )
+    columns = [c.name for c in cur.description]
+    return [dict(zip(columns, row)) for row in cur.fetchall()]
+
+
+def resolve_one_year_only(row, departments, current_dept):
+    """The pure year rule, independent of resolve_one()/matcher.py:
+    department of a paper-author = member's current department, EXCEPT if
+    that department has an EstablishedYear and a PredecessorDepartmentID and
+    the paper's PubYear < EstablishedYear -> the predecessor department.
+    One hop only (mirrors department_for_paper() in
+    20261205b_department_attribution_year_rule.sql). Zero calls to matcher.py.
+    """
+    dept_info = departments.get(current_dept) if current_dept is not None else None
+    pub_year = row['PubYear']
+    if (dept_info and dept_info['EstablishedYear'] is not None
+            and dept_info['PredecessorDepartmentID'] is not None
+            and pub_year is not None and pub_year < dept_info['EstablishedYear']):
+        dept_id, basis = dept_info['PredecessorDepartmentID'], 'predecessor_by_year'
+    elif current_dept is not None:
+        dept_id, basis = current_dept, 'current_department'
+    else:
+        dept_id, basis = None, 'unresolved'
+
+    return {
+        'author_link_id': row['AuthorLinkID'],
+        'paper_id': row['PaperID'],
+        'user_id': row['UserID'],
+        'pub_year': row['PubYear'],
+        'affiliation_verified': row['AffiliationVerified'],
+        'department_id': dept_id,
+        'basis': basis,
+        'sub_basis': None,
+        'all_matched_department_ids': [],
+    }
+
+
 def compute_before_counts(cur, tenant_id):
     """Today's Works_In-based counting, distinct (DepartmentID, PaperID)
     pairs, split by AffiliationVerified."""
@@ -251,7 +309,7 @@ def build_sample(resolutions, target_size):
     return sample
 
 
-def build_report(tenant_id, overrides, resolutions, before_tv, before_all, after_tv, after_all, sample):
+def build_report(tenant_id, overrides, resolutions, before_tv, before_all, after_tv, after_all, sample, rules='full'):
     basis_counts = defaultdict(int)
     for r in resolutions:
         basis_counts[r['basis']] += 1
@@ -261,6 +319,7 @@ def build_report(tenant_id, overrides, resolutions, before_tv, before_all, after
     return {
         'generated_at': datetime.now(timezone.utc).isoformat(),
         'tenant_id': tenant_id,
+        'rules': rules,
         'overrides_applied': {str(k): v for k, v in overrides.items()},
         'before_counts_by_department_verified_true': {str(k): v for k, v in before_tv.items()},
         'after_counts_by_department_verified_true': {str(k): v for k, v in after_tv.items()},
@@ -325,6 +384,11 @@ def main():
 
     ap = argparse.ArgumentParser()
     ap.add_argument('--tenant-id', type=int, default=1)
+    ap.add_argument('--rules', choices=['full', 'year-only'], default='full',
+                     help="'full' (default) = Rule 1 (AffiliationRaw/authorships via matcher.py) "
+                          "+ Rule 2a/2b, unchanged. 'year-only' = the pure year rule alone "
+                          "(current department, redirected to PredecessorDepartmentID when "
+                          "PubYear < EstablishedYear) -- zero calls to matcher.py.")
     ap.add_argument('--override-established-year', action='append', default=[],
                      metavar='DEPT_ID:YEAR', help='Repeatable, e.g. --override-established-year 4:2015')
     ap.add_argument('--sample-size', type=int, default=20)
@@ -339,17 +403,23 @@ def main():
         cur = conn.cursor()
 
         departments = apply_overrides(load_departments(cur, args.tenant_id), overrides)
-        aliases = load_aliases(cur, args.tenant_id)
         current_departments = load_current_departments(cur, args.tenant_id)
-        rows = fetch_authorship_rows(cur, args.tenant_id)
 
-        resolutions = [resolve_one(row, departments, aliases, current_departments.get(row['UserID']))
-                       for row in rows]
+        if args.rules == 'year-only':
+            rows = fetch_year_only_rows(cur, args.tenant_id)
+            resolutions = [resolve_one_year_only(row, departments, current_departments.get(row['UserID']))
+                           for row in rows]
+        else:
+            aliases = load_aliases(cur, args.tenant_id)
+            rows = fetch_authorship_rows(cur, args.tenant_id)
+            resolutions = [resolve_one(row, departments, aliases, current_departments.get(row['UserID']))
+                           for row in rows]
 
         before_tv, before_all = compute_before_counts(cur, args.tenant_id)
         after_tv, after_all = compute_after_counts(resolutions)
         sample = build_sample(resolutions, args.sample_size)
-        report = build_report(args.tenant_id, overrides, resolutions, before_tv, before_all, after_tv, after_all, sample)
+        report = build_report(args.tenant_id, overrides, resolutions, before_tv, before_all, after_tv, after_all,
+                               sample, rules=args.rules)
 
         path = write_report(report, args.out_dir)
         print_human_summary(report)
