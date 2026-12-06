@@ -1,0 +1,64 @@
+name: Scheduled notifications
+
+# Render has no payment method on this account, so its Cron Job tier isn't
+# available -- this workflow is the substitute. It runs the two management
+# commands accounts/management/commands/send_due_notifications.py and
+# purge_expired_notifications.py, whose own docstrings already say "NOT
+# currently scheduled anywhere in this repo ... to run on a schedule, add
+# it as a Render Cron Job" -- this is that missing schedule, just on a
+# different runner.
+#
+# SETUP (one-time): add two repository secrets
+#   (Settings -> Secrets and variables -> Actions -> New repository secret),
+#   pointing at the SAME production values Render's web service uses:
+#     DATABASE_URL        -- the Neon connection string
+#     DJANGO_SECRET_KEY    -- the Django secret key
+#   These are the ONLY two env vars settings.py requires to even import
+#   successfully for a `manage.py` command run against production (DEBUG
+#   defaults to False, which is what we want here -- it's what makes the
+#   DB connection require SSL, matching Neon -- and ALLOWED_HOSTS/CORS are
+#   HTTP-request-only concerns a management command never reaches).
+#   Until both secrets are set, the job fails fast with a clear message
+#   rather than silently no-op-ing, since purge_expired_notifications
+#   --apply is a real DELETE and a half-configured run should be loud.
+
+on:
+  schedule:
+    - cron: '0 * * * *'   # every hour, UTC
+  workflow_dispatch:        # manual "Run workflow" button in the Actions tab
+
+concurrency:
+  group: scheduled-notifications
+  # Queue, don't cancel: these commands write to the DB (FOR UPDATE SKIP
+  # LOCKED claims, then a real DELETE). Killing one mid-run is harmless --
+  # the surrounding transaction rolls back -- but letting a second run
+  # start is still better avoided than relied on being harmless every time.
+  cancel-in-progress: false
+
+jobs:
+  notifications:
+    name: Send due notifications + purge expired
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Send due notifications, then purge expired ones
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+        run: |
+          if [ -z "$DATABASE_URL" ] || [ -z "$DJANGO_SECRET_KEY" ]; then
+            echo "::error::DATABASE_URL and/or DJANGO_SECRET_KEY secrets are not set -- see this workflow's SETUP comment."
+            exit 1
+          fi
+          python manage.py send_due_notifications && python manage.py purge_expired_notifications --apply
