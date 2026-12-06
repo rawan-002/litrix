@@ -24,8 +24,11 @@ name: Scheduled notifications
 
 on:
   schedule:
-    - cron: '0 * * * *'   # every hour, UTC
+    - cron: '7 * * * *'   # every hour, UTC (:07 -- GitHub delays/drops runs scheduled exactly on the hour)
   workflow_dispatch:        # manual "Run workflow" button in the Actions tab
+
+permissions:
+  contents: read   # least privilege -- this job never writes to the repo
 
 concurrency:
   group: scheduled-notifications
