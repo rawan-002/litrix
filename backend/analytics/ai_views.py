@@ -85,6 +85,19 @@ _SCOPED_TOOLS = {
 # 'dept' can still use (fenced to their own department).
 _ALL_ONLY_TOOLS = {'compare_departments'}
 
+# A tool that only ever answers "what about ME" - user_id is forcibly
+# injected the same way tenant_id always is (see _run_tool_call), never
+# accepted from the model, so it's safe at EVERY scope level including
+# 'none' (a Researcher has no other aggregate-shaped tool access at all).
+_SELF_SCOPED_TOOLS = {'get_my_stats'}
+
+# The Researcher ('none')-scope fallback for institution-wide totals - only
+# meaningful there, since 'dept'/'all' already have the richer
+# get_overview_stats/get_department_stats for the same question. Hidden at
+# those two scopes so the model never has two different tools that could
+# plausibly answer the same "university total" question.
+_NONE_SCOPE_ONLY_TOOLS = {'get_public_institution_totals'}
+
 
 def _resolve_scope(request):
     """('all', None, tenant_id) for institution-wide roles
@@ -124,7 +137,28 @@ def _resolve_scope(request):
     return 'none', None, tenant_id
 
 
-def _system_prompt(scope_level='all'):
+def _caller_identity(user):
+    """Display name + role label only - NEVER email or any id, per the
+    explicit requirement that 'I/my/me' resolve to get_my_stats without the
+    system prompt carrying anything the model doesn't need. Deliberately
+    mirrors ONLY the first two tiers of User.get_full_name() (Scholar
+    display name, then a genuine English first/last) and skips its THIRD
+    tier - falling back to self.email - since an email is exactly what this
+    must never leak into a Groq request. get_role() is a plain role-name
+    string ('Admin'/'Dean'/'HoD'/'Researcher') or None for a role-less user.
+    """
+    name = user.scholar_display_name
+    if not name:
+        en = f'{user.first_name or ""} {user.last_name or ""}'.strip()
+        if en and en.isascii() and any(c.isalpha() for c in en):
+            name = en
+    role = user.get_role()
+    if name and role:
+        return f'{name} ({role})'
+    return name or role or None
+
+
+def _system_prompt(scope_level='all', identity=None):
     # The model has no real clock - without this it silently falls back to
     # a guess from its training data (observed: Llama 3.3 defaulted to
     # 2024 for "this year", which quietly pulled every "current"/"recent"
@@ -139,16 +173,33 @@ def _system_prompt(scope_level='all'):
     if scope_level == 'none':
         # The aggregate tools are already absent from this conversation's
         # tool schema (see _tool_schema) - this just makes the resulting
-        # refusal read as an intentional permission boundary instead of "I
-        # don't have a tool for that", which would sound like a bug.
+        # refusal read as an intentional boundary instead of "I don't have a
+        # tool for that". Rewritten (2026-12-06) after a live refusal
+        # claimed "no permission" for find_researcher, which was NEVER
+        # actually gated - the old wording's blanket "you don't have
+        # permission" framing let the model over-apply it to tools that
+        # were simply never restricted in the first place. Now names
+        # exactly what's out of scope AND what the user CAN still ask.
         scope_note = (
-            " The signed-in user does not have permission to view "
-            "institution-wide or department-wide statistics in this "
-            "platform, so those tools are not available to you right now - "
-            "if asked for totals, rankings, or department stats, say "
-            "plainly that you don't have permission to share that data and "
-            "suggest asking an administrator or department head. You CAN "
-            "still look up a specific named researcher."
+            " The signed-in user is a Researcher with no institution-wide "
+            "or department-wide statistics access, so get_overview_stats, "
+            "get_department_stats, get_top_researchers, "
+            "get_publication_trend, and compare_departments are not "
+            "available to you right now. If asked for one of those (a "
+            "university or department total, a department comparison, an "
+            "institution-wide top-researchers ranking), say SPECIFICALLY "
+            "which kind of number is out of scope for their role - never a "
+            "generic 'no permission'. Then say what they CAN ask instead: "
+            "their OWN stats (get_my_stats, for any 'I'/'my'/'me' "
+            "question), a specific named researcher (find_researcher/"
+            "get_researcher_topics - this is never permission-gated, it's "
+            "the exact same info this institution's public researcher "
+            "profile pages already show with no login at all), or, for an "
+            "institution-wide total specifically, call "
+            "get_public_institution_totals - check its 'available' field: "
+            "if true, give those totals as this institution's own public "
+            "dashboard numbers; if false, say this institution's public "
+            "dashboard isn't active right now rather than 'no permission'."
         )
     elif scope_level == 'dept':
         scope_note = (
@@ -164,9 +215,29 @@ def _system_prompt(scope_level='all'):
             "don't have permission to share that and they'd need an "
             "administrator for it."
         )
+    # Always present, even when identity resolution came up empty (no
+    # English/Scholar name AND no role) - the I/my/me -> get_my_stats
+    # mapping must hold for every signed-in user, not only ones with a
+    # displayable name, since get_my_stats is itself bound server-side to
+    # request.user regardless of what (if anything) is known to show here.
+    identity_note = (
+        f" You are chatting with {identity}. When they say 'I'/'my'/'me' "
+        f"(e.g. 'how many books do I have', 'my Q1 papers', 'my h-index'), "
+        f"call get_my_stats - it is already bound to exactly this person "
+        f"server-side, takes no arguments, and must never be confused with "
+        f"a question about a researcher literally named 'I' or 'me'."
+        if identity else
+        f" You are chatting with the signed-in user. When they say "
+        f"'I'/'my'/'me' (e.g. 'how many books do I have', 'my Q1 papers', "
+        f"'my h-index'), call get_my_stats - it is already bound to exactly "
+        f"this person server-side, takes no arguments, and must never be "
+        f"confused with a question about a researcher literally named 'I' "
+        f"or 'me'."
+    )
     return (
         f"You are Litrix AI, a research-analytics assistant for Al-Baha "
-        f"University's College of Computing & IT. Today's date is {today}. "
+        f"University's College of Computing & IT. Today's date is "
+        f"{today}.{identity_note} "
         f"Spelled out exactly so there's no ambiguity: 'this year' or 'this "
         f"year's papers' means you MUST call get_overview_stats with "
         f"years=[{year}] (or get_publication_trend for a range) - calling a "
@@ -297,9 +368,9 @@ def _tool_schema(scope_level='all'):
     if scope_level == 'none':
         tools = {k: v for k, v in TOOLS.items() if k not in _SCOPED_TOOLS and k not in _ALL_ONLY_TOOLS}
     elif scope_level == 'dept':
-        tools = {k: v for k, v in TOOLS.items() if k not in _ALL_ONLY_TOOLS}
+        tools = {k: v for k, v in TOOLS.items() if k not in _ALL_ONLY_TOOLS and k not in _NONE_SCOPE_ONLY_TOOLS}
     else:
-        tools = TOOLS
+        tools = {k: v for k, v in TOOLS.items() if k not in _NONE_SCOPE_ONLY_TOOLS}
     return [
         {
             'type': 'function',
@@ -395,7 +466,7 @@ def _call_groq_with_retry(messages, attempts=2, force_final=False, scope_level='
     raise last_exc
 
 
-def _run_tool_call(call, department_id=None, tenant_id=None):
+def _run_tool_call(call, department_id=None, tenant_id=None, user_id=None):
     name = call['function']['name']
     try:
         args = json.loads(call['function'].get('arguments') or '{}')
@@ -426,6 +497,14 @@ def _run_tool_call(call, department_id=None, tenant_id=None):
         # what department (if any) the model tried to ask for.
         args.pop('department_id', None)
         args['department_id'] = department_id
+    if name in _SELF_SCOPED_TOOLS:
+        # The model never sees user_id in its tool schema (get_my_stats
+        # takes no arguments at all), but strip it anyway before setting
+        # our own - defense in depth, same reasoning as tenant_id/
+        # department_id above. This is the actual "my own stats only"
+        # fence: it wins no matter what the model tried to pass.
+        args.pop('user_id', None)
+        args['user_id'] = user_id
     try:
         return spec['fn'](**args)
     except TypeError as e:
@@ -524,7 +603,7 @@ def _regrounded_reply(reply, messages, scope_level):
         return reply
 
 
-def answer_question(question, history, scope):
+def answer_question(question, history, scope, user_id=None, identity=None):
     if not GROQ_API_KEY:
         return {
             'reply': 'Litrix AI is not configured yet.',
@@ -532,7 +611,7 @@ def answer_question(question, history, scope):
         }
 
     scope_level, department_id, tenant_id = scope
-    messages = [{'role': 'system', 'content': _system_prompt(scope_level)}]
+    messages = [{'role': 'system', 'content': _system_prompt(scope_level, identity=identity)}]
     for turn in (history or [])[-HISTORY_TURNS:]:
         role = 'assistant' if turn.get('role') == 'assistant' else 'user'
         messages.append({'role': role, 'content': turn.get('text', '')})
@@ -547,7 +626,8 @@ def answer_question(question, history, scope):
                 messages.append({
                     'role': 'tool',
                     'tool_call_id': call['id'],
-                    'content': json.dumps(_run_tool_call(call, department_id=department_id, tenant_id=tenant_id)),
+                    'content': json.dumps(_run_tool_call(
+                        call, department_id=department_id, tenant_id=tenant_id, user_id=user_id)),
                 })
             rounds += 1
             choice = _call_groq_with_retry(
@@ -583,5 +663,7 @@ def chat(request):
 
     history = request.data.get('history') or []
     scope = _resolve_scope(request)
-    result = answer_question(question, history, scope)
+    user_id = getattr(request.user, 'user_id', None)
+    identity = _caller_identity(request.user)
+    result = answer_question(question, history, scope, user_id=user_id, identity=identity)
     return Response(result)

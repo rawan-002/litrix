@@ -475,6 +475,17 @@ def overview(request):
         # counted as a Q-ranked journal paper. Paper-level VenueType (fully
         # populated; NULL -> journal-eligible). scopus/isi are NOT gated.
         # %% because kpi_sql is passed to execute() with params.
+        #
+        # COUNTING, not access (2026-12-06): kpi_sql's HoD filter is
+        # attribution-aware via department_for_paper(), same rule
+        # v_department_stats/get_department_stats use — this KPI strip must
+        # report the SAME paper count as the Departments page for the same
+        # department, not a bare current-membership count. cit_sql below
+        # gets the identical treatment. pend_sql and top_papers_sql do NOT —
+        # those stay on current Works_In membership on purpose (a HoD must
+        # still see every pending/top paper their CURRENT team can act on,
+        # regardless of which department a paper's year-rule attribution
+        # lands it in).
         jelig = (' AND (rp."VenueType" IS NULL OR (rp."VenueType" NOT ILIKE '
                  '\'Conference%%\' AND rp."VenueType" NOT IN (\'Book\', \'BookChapter\', \'Preprint\')))')
         kpi_sql = (
@@ -502,8 +513,8 @@ def overview(request):
             kpi_sql += (
                 ' AND EXISTS (SELECT 1 FROM "Works_In" w2 '
                 '              WHERE w2."UserID" = a."UserID" '
-                '                AND w2."DepartmentID" = %s '
-                '                AND w2."IsCurrentPosition" = TRUE)'
+                '                AND w2."IsCurrentPosition" = TRUE '
+                '                AND department_for_paper(w2."DepartmentID", rp."PubYear") = %s)'
             )
             kpi_params.append(hod_dept_id)
         kpi_sql += ')'
@@ -568,8 +579,8 @@ def overview(request):
             cit_sql += (
                 ' AND EXISTS (SELECT 1 FROM "Works_In" w2 '
                 '              WHERE w2."UserID" = a."UserID" '
-                '                AND w2."DepartmentID" = %s '
-                '                AND w2."IsCurrentPosition" = TRUE)'
+                '                AND w2."IsCurrentPosition" = TRUE '
+                '                AND department_for_paper(w2."DepartmentID", rp."PubYear") = %s)'
             )
             cit_params.append(hod_dept_id)
         cit_sql += ')'

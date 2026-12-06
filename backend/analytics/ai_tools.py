@@ -17,6 +17,7 @@ from datetime import date
 
 from django.db import connection
 
+from .public_views import H_INDEX_PER_USER_SQL, _compute_kpis
 from .stats import _cites_expr, _default_focus_years, verified_affil_clause
 
 AAV = verified_affil_clause(True, 'rp')  # AffiliationVerified = TRUE, fixed on for chat
@@ -80,9 +81,36 @@ def _dept_author_exists_clause(alias, department_id, params):
     )
 
 
+def _dept_attributed_exists_clause(alias, department_id, params):
+    """EXISTS clause restricting `alias`'s paper to one department's
+    ATTRIBUTED authorship - via department_for_paper() (the year-based
+    redirect to a predecessor department for a paper published before the
+    department existed), the same COUNTING rule get_department_stats/
+    compare_departments already apply. Used by get_overview_stats/
+    get_publication_trend's department_id fence so a chat answer about "my
+    department" always matches the Departments page exactly, instead of the
+    plain current-membership count _dept_author_exists_clause (above)
+    computes - that sibling stays membership-only on purpose, for genuine
+    ACCESS sites (see its own docstring and
+    test_department_attribution_year_rule.py's ACCESS-vs-COUNTING proof).
+    `department_id` is NEVER model-supplied - see ai_views.py's scope
+    resolution; this is the backend-enforced HoD department fence, now
+    attribution-aware."""
+    if not department_id:
+        return ''
+    params.append(department_id)
+    return (
+        f' AND EXISTS (SELECT 1 FROM "Authors" a3 '
+        f'JOIN "Works_In" w3 ON w3."UserID" = a3."UserID" AND w3."IsCurrentPosition" = TRUE '
+        f'WHERE a3."PaperID" = {alias}."PaperID" '
+        f'AND department_for_paper(w3."DepartmentID", {alias}."PubYear") = %s)'
+    )
+
+
 def get_overview_stats(years=None, department_id=None, *, tenant_id):
-    """Institution-wide totals: papers, citations, Q1-4, Scopus/ISI, venue
-    split. `years` defaults to the full institutional window (2011-current).
+    """Institution-wide (or, if scoped, one department's) totals: papers,
+    citations, Q1-4, Scopus/ISI, venue split. `years` defaults to the full
+    institutional window (2011-current).
 
     Two separate queries by design, matching views.py::overview() exactly:
     paper counts are papers PUBLISHED in `years`, but citations are citations
@@ -92,11 +120,16 @@ def get_overview_stats(years=None, department_id=None, *, tenant_id):
 
     `department_id` is a backend-only scope fence (never in the tool's
     model-facing schema) - see ai_views.py's per-role scope resolution.
+    COUNTING, not access: when set, papers are attributed via
+    department_for_paper() (see _dept_attributed_exists_clause), same rule
+    get_department_stats/compare_departments use - a HoD's "how many papers
+    does my department have" chat answer must match their Departments page,
+    not a bare current-membership count.
     """
     years = years or _default_focus_years()
     with connection.cursor() as cur:
         params1 = [years, tenant_id]
-        dept_clause1 = _dept_author_exists_clause('rp', department_id, params1)
+        dept_clause1 = _dept_attributed_exists_clause('rp', department_id, params1)
         cur.execute(f'''
             SELECT
                 COUNT(DISTINCT rp."PaperID") AS papers,
@@ -123,7 +156,7 @@ def get_overview_stats(years=None, department_id=None, *, tenant_id):
 
         cites_expr = _cites_expr('rp', years)
         params2 = [str(y) for y in years] + [tenant_id]
-        dept_clause2 = _dept_author_exists_clause('rp', department_id, params2)
+        dept_clause2 = _dept_attributed_exists_clause('rp', department_id, params2)
         cur.execute(f'''
             SELECT COALESCE(SUM({cites_expr}), 0)
             FROM "ResearchPaper" rp
@@ -262,7 +295,20 @@ def find_researcher(name, *, tenant_id):
                   JOIN "ResearchPaper" rp2 ON rp2."PaperID" = a."PaperID"
                   WHERE a."UserID" = u."UserID"
                     AND rp2."AffiliationVerified" = TRUE) AS papers,
-                r."ResearchInterests"
+                r."ResearchInterests",
+                -- Q1 count: same journal-only eligibility (_JELIG) and alias
+                -- shape get_overview_stats/compare_departments use, confirmed
+                -- exposed at this same public-profile tier of data by
+                -- public_views.researcher_profile()'s stats.q1_papers - see
+                -- that endpoint's docstring for the data-tier justification.
+                (SELECT COUNT(DISTINCT rp."PaperID") FROM "Authors" a
+                  JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+                  LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
+                      WHERE "JournalID" = rp."JournalID"
+                      ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
+                  WHERE a."UserID" = u."UserID"
+                    AND rp."AffiliationVerified" = TRUE
+                    AND jr."Quartile" = 'Q1'{_JELIG}) AS q1_papers
             FROM "Users" u
             JOIN "Researcher" r ON r."UserID" = u."UserID"
             LEFT JOIN LATERAL (
@@ -295,6 +341,7 @@ def find_researcher(name, *, tenant_id):
                 # For a claim about what someone ACTUALLY publishes on, use
                 # get_researcher_topics' publication_derived_topics instead.
                 'listed_research_interests': json.loads(r[6]) if isinstance(r[6], str) else (r[6] or []),
+                'q1_papers': r[7],
             }
             for r in rows
         ],
@@ -538,14 +585,17 @@ def get_publication_trend(num_years=5, department_id=None, *, tenant_id):
     """Papers published per year for the last `num_years` years (incl. current).
 
     `department_id` is a backend-only scope fence (never in the tool's
-    model-facing schema) - see ai_views.py's per-role scope resolution."""
+    model-facing schema) - see ai_views.py's per-role scope resolution.
+    COUNTING, not access: when set, papers are attributed via
+    department_for_paper() (see _dept_attributed_exists_clause), same rule
+    get_department_stats/compare_departments use."""
     from datetime import datetime
     num_years = max(1, min(int(num_years or 5), 15))
     current = datetime.now().year
     years = list(range(current - num_years + 1, current + 1))
     with connection.cursor() as cur:
         params = [years, tenant_id]
-        dept_clause = _dept_author_exists_clause('rp', department_id, params)
+        dept_clause = _dept_attributed_exists_clause('rp', department_id, params)
         cur.execute(f'''
             SELECT rp."PubYear", COUNT(DISTINCT rp."PaperID")
             FROM "ResearchPaper" rp
@@ -721,6 +771,155 @@ def compare_departments(*, tenant_id):
     }
 
 
+def get_my_stats(*, user_id, tenant_id):
+    """The signed-in user's OWN stats - never anyone else's. `user_id` is
+    ALWAYS server-injected from request.user, never accepted from the model
+    (see ai_views.py's _SELF_SCOPED_TOOLS handling in _run_tool_call) - that
+    is what makes this tool safe to expose at every scope level, including
+    Researcher ('none'), which has no other aggregate-shaped tool access:
+    it can only ever answer a question about the caller themselves.
+
+    Same AAV (AffiliationVerified = TRUE) policy and venue/Q1-4 split as
+    get_overview_stats, plus a live h-index (via the same H_INDEX_PER_USER_SQL
+    public_views.py's researcher_profile() uses - one shared query, not a
+    second copy), a per-year breakdown, and a pending-verification count
+    (papers awaiting affiliation review - the same AffiliationVerified IS
+    NULL concept views.py's HoD dashboard pending_review metric uses,
+    scoped to this one author instead of a department).
+
+    `user_id` is always server-injected (see ai_views.py's
+    _SELF_SCOPED_TOOLS) and should never actually be None in practice, but
+    if it ever is - a request with no resolvable signed-in user reaching
+    this far - return a structured error immediately rather than running
+    "WHERE a.\"UserID\" = NULL" (which silently matches zero rows and would
+    misreport as "0 papers" instead of surfacing the real problem).
+    """
+    if user_id is None:
+        return {
+            'error': 'no signed-in user to look up',
+            'data_scope': 'self',
+            'source': 'get_my_stats',
+            'as_of': date.today().isoformat(),
+        }
+    with connection.cursor() as cur:
+        cur.execute(f'''
+            SELECT
+                COUNT(DISTINCT rp."PaperID") AS papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1'{_JELIG}) AS q1,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q2'{_JELIG}) AS q2,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q3'{_JELIG}) AS q3,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q4'{_JELIG}) AS q4,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS scopus,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Journal') AS journal,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" ILIKE 'Conference%%') AS conference,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Book') AS book,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'BookChapter') AS book_chapter,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Preprint') AS preprint
+            FROM "ResearchPaper" rp
+            JOIN "Authors" a ON a."PaperID" = rp."PaperID"
+            LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
+                WHERE "JournalID" = rp."JournalID"
+                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
+            WHERE a."UserID" = %s AND rp."TenantID" = %s{AAV}
+        ''', [user_id, tenant_id])
+        r = cur.fetchone()
+
+        cur.execute('''
+            SELECT COALESCE((
+                SELECT SUM(v::int) FROM jsonb_each_text(
+                    COALESCE(res."CitationsByYear", '{}'::jsonb)) AS kv(k, v)
+                WHERE v ~ '^[0-9]+$'
+            ), 0)
+            FROM "Researcher" res WHERE res."UserID" = %s
+        ''', [user_id])
+        citations_row = cur.fetchone()
+        citations = citations_row[0] if citations_row else 0
+
+        cur.execute(f'SELECT h_index FROM ({H_INDEX_PER_USER_SQL}) hi WHERE hi."UserID" = %s',
+                    [tenant_id, user_id])
+        h_row = cur.fetchone()
+        h_index = h_row[0] if h_row else 0
+
+        cur.execute(f'''
+            SELECT rp."PubYear", COUNT(DISTINCT rp."PaperID")
+            FROM "ResearchPaper" rp
+            JOIN "Authors" a ON a."PaperID" = rp."PaperID"
+            WHERE a."UserID" = %s AND rp."TenantID" = %s{AAV}
+            GROUP BY rp."PubYear"
+            ORDER BY rp."PubYear"
+        ''', [user_id, tenant_id])
+        by_year = [{'year': y, 'papers': c} for y, c in cur.fetchall() if y is not None]
+
+        # Pending-verification backlog - independent of the AAV toggle, same
+        # as views.py's pend_sql: a paper this user co-authored that hasn't
+        # been through affiliation review yet, regardless of outcome.
+        cur.execute('''
+            SELECT COUNT(DISTINCT rp."PaperID")
+            FROM "ResearchPaper" rp
+            JOIN "Authors" a ON a."PaperID" = rp."PaperID"
+            WHERE a."UserID" = %s AND rp."TenantID" = %s AND rp."AffiliationVerified" IS NULL
+        ''', [user_id, tenant_id])
+        pending_verification = cur.fetchone()[0]
+
+    return {
+        'papers': r[0], 'citations': citations, 'h_index': h_index,
+        'q1_papers': r[1], 'q2_papers': r[2], 'q3_papers': r[3], 'q4_papers': r[4],
+        'scopus_papers': r[5],
+        'journal_papers': r[6], 'conference_papers': r[7],
+        'book_papers': r[8], 'book_chapter_papers': r[9], 'preprint_papers': r[10],
+        'by_year': by_year,
+        'pending_verification': pending_verification,
+        'scope': 'Al-Baha affiliation confirmed (AffiliationVerified = TRUE) only, except pending_verification which is independent of that filter by definition',
+        'data_scope': 'self',
+        'source': 'get_my_stats',
+        'as_of': date.today().isoformat(),
+    }
+
+
+def get_public_institution_totals(*, tenant_id):
+    """Institution-wide totals at the SAME tier of data this tenant's own
+    public (no-login) dashboard already shows anyone with a link - via the
+    shared _compute_kpis() helper public_views.kpis() itself calls, never a
+    second copy of that SQL. Only wired up at Researcher ('none') scope
+    (see ai_views.py's _NONE_SCOPE_ONLY_TOOLS) - at 'dept'/'all' scope the
+    richer get_overview_stats/get_department_stats make this redundant.
+
+    'enabled' has no dedicated flag anywhere in the schema (confirmed - no
+    such column/setting exists), so this checks the exact same thing the
+    public dashboard route itself checks (Tenant.Status = 'active'): the one
+    case where this truthfully stays unavailable is a tenant whose own
+    public dashboard would also 404 right now.
+    """
+    from datetime import datetime
+    with connection.cursor() as cur:
+        cur.execute('SELECT "Status" FROM "Tenant" WHERE "TenantID" = %s', [tenant_id])
+        row = cur.fetchone()
+    if not row or row[0] != 'active':
+        return {
+            'available': False,
+            'reason': (
+                "this institution's public dashboard is not active, so the "
+                'same public-equivalent totals are not available here either'
+            ),
+            'data_scope': 'university',
+            'source': 'get_public_institution_totals',
+            'as_of': date.today().isoformat(),
+        }
+    kpis = _compute_kpis(tenant_id, datetime.now().year, department_id=None)
+    return {
+        'available': True,
+        **kpis,
+        'scope': (
+            "Same figures shown on this institution's public (no-login) "
+            'dashboard - not the richer internal stats available to '
+            'department heads/admins.'
+        ),
+        'data_scope': 'university',
+        'source': 'get_public_institution_totals',
+        'as_of': date.today().isoformat(),
+    }
+
+
 # Registry the chat loop walks to build the tool-call schema + dispatch a
 # model-requested call. Add a new tool by adding one entry here - never as
 # more inline branches in ai_views.py.
@@ -754,7 +953,7 @@ TOOLS = {
         'description': (
             "Look up ONE SPECIFIC named researcher (e.g. 'which department "
             "does Dr. Nizar Alsharif work in', 'who is Abdulkareem Alzahrani') "
-            "- returns their department, paper count, citations, and "
+            "- returns their department, paper count, q1_papers, citations, and "
             "listed_research_interests (self-reported tags, empty list if "
             "none recorded - say so plainly rather than 'not specified' if "
             "it's empty). listed_research_interests is NOT derived from "
@@ -862,6 +1061,38 @@ TOOLS = {
             "get_overview_stats for those). If the question asks about a "
             "notion of quality/performance not covered by these metrics, "
             "say so rather than substituting one of these metrics silently."
+        ),
+        'parameters': {'type': 'object', 'properties': {}},
+    },
+    'get_my_stats': {
+        'fn': get_my_stats,
+        'description': (
+            "The SIGNED-IN USER's OWN stats - use this for ANY question "
+            "using 'I'/'my'/'me' (e.g. 'how many books do I have', 'my Q1 "
+            "papers', 'what's my h-index', 'how many of my papers are "
+            "pending verification'). Takes NO arguments - it is always and "
+            "only about the person currently chatting, never a named third "
+            "party (use find_researcher for that) and never configurable "
+            "to another user. Returns paper count, venue split (incl. "
+            "books/book chapters), Q1-Q4, citations, h-index, a per-year "
+            "breakdown, and pending_verification (papers awaiting "
+            "affiliation review, not yet confirmed either way)."
+        ),
+        'parameters': {'type': 'object', 'properties': {}},
+    },
+    'get_public_institution_totals': {
+        'fn': get_public_institution_totals,
+        'description': (
+            "Institution-wide KPI totals at the SAME tier of data this "
+            "institution's own public (no-login) dashboard already shows "
+            "anyone with a link: % faculty published, avg publications per "
+            "faculty, avg citations per publication. Use this ONLY when "
+            "get_overview_stats is not available to you (Researcher scope) "
+            "and the question asks for a university-wide number. Check the "
+            "result's 'available' field first - if false, say plainly that "
+            "this institution's public dashboard is not active right now "
+            "and you don't have those totals, rather than refusing with "
+            "'no permission' (which would not be the real reason)."
         ),
         'parameters': {'type': 'object', 'properties': {}},
     },

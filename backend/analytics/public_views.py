@@ -928,26 +928,15 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
     })
 
 
-@_apply_decorators(public_endpoint)
-def kpis(request, tenant_slug=None):
+def _compute_kpis(tenant_id, year, department_id=None):
+    """Pure computation behind kpis() (below) - the SAME query/result shape
+    reused by the AI chat's get_public_institution_totals tool (see
+    ai_tools.py), so both report identical numbers from one query, never two
+    independently-maintained copies of the same SQL. Takes an already-
+    resolved tenant_id/department_id (int or None), never request params
+    directly, so callers that aren't HTTP views (the chat tool) don't need
+    to fake a request.
     """
-    GET /u/<tenant_slug>/kpis/?year=2026[&department_id=N]
-    Three NCAAA-style KPIs:
-        KPI-I-13: % faculty published (in year)
-        KPI-I-14: avg publications per faculty (in year)
-        KPI-I-15: avg citations per publication (all-time)
-    """
-    tenant_id, err = _resolve_tenant_or_404(tenant_slug)
-    if err is not None:
-        return err
-    from datetime import datetime
-    year_param = request.query_params.get('year')
-    try:
-        year = int(year_param) if year_param else datetime.now().year
-    except ValueError:
-        year = datetime.now().year
-
-    dept_id = request.query_params.get('department_id')
     # Two filters, not one: `dept_filter_people` restricts a plain headcount
     # (current Works_In membership - unaffected by the paper-year rule).
     # `dept_filter_papers` restricts anything that counts a PAPER toward a
@@ -959,10 +948,10 @@ def kpis(request, tenant_slug=None):
     dept_filter_people = ""
     dept_filter_papers = ""
     dept_params: list = []
-    if dept_id and dept_id.isdigit():
+    if department_id:
         dept_filter_people = ' AND w."DepartmentID" = %s'
         dept_filter_papers = ' AND department_for_paper(w."DepartmentID", rp."PubYear") = %s'
-        dept_params = [int(dept_id)]
+        dept_params = [department_id]
 
     with connection.cursor() as cur:
         # Total faculty (dept-scoped if a filter was given)
@@ -1036,9 +1025,9 @@ def kpis(request, tenant_slug=None):
     kpi_14 = (pubs_in_year / total_faculty)          if total_faculty > 0 else 0
     kpi_15 = (total_cites_all / total_pubs_all)      if total_pubs_all > 0 else 0
 
-    return response.Response({
+    return {
         'year': year,
-        'department_id': int(dept_id) if dept_id and dept_id.isdigit() else None,
+        'department_id': department_id,
         'kpi_13_percent_faculty_published': {
             'value': round(kpi_13, 1),
             'published_count': published_count,
@@ -1057,7 +1046,32 @@ def kpis(request, tenant_slug=None):
             'total_publications': total_pubs_all,
             'label': 'Avg Citations/Publication',
         },
-    })
+    }
+
+
+@_apply_decorators(public_endpoint)
+def kpis(request, tenant_slug=None):
+    """
+    GET /u/<tenant_slug>/kpis/?year=2026[&department_id=N]
+    Three NCAAA-style KPIs:
+        KPI-I-13: % faculty published (in year)
+        KPI-I-14: avg publications per faculty (in year)
+        KPI-I-15: avg citations per publication (all-time)
+    """
+    tenant_id, err = _resolve_tenant_or_404(tenant_slug)
+    if err is not None:
+        return err
+    from datetime import datetime
+    year_param = request.query_params.get('year')
+    try:
+        year = int(year_param) if year_param else datetime.now().year
+    except ValueError:
+        year = datetime.now().year
+
+    dept_id = request.query_params.get('department_id')
+    department_id = int(dept_id) if dept_id and dept_id.isdigit() else None
+
+    return response.Response(_compute_kpis(tenant_id, year, department_id))
 
 
 @_apply_decorators(public_endpoint)
