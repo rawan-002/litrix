@@ -1,11 +1,12 @@
 // Researcher profile page: identity header, KPI cards, citations chart, and
 // the full papers list with sort/filter. Reads the route id and fetches the
 // profile in one round-trip.
-import { Component, OnInit, Input, inject, signal, computed } from '@angular/core';
+import { Component, OnInit, Input, ViewChild, inject, signal, computed } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { LitrixApiService } from '../../services/litrix-api.service';
 import { AffiliationService } from '../../core/services/affiliation.service';
+import { AuthService } from '../../core/services/auth.service';
 import {
   ResearcherProfilePayload, ProfilePaper,
 } from '../../models/litrix.models';
@@ -15,21 +16,47 @@ import { CitationsChartComponent } from
   '../citations-chart/citations-chart.component';
 import { IconComponent } from '../../shared/icon/icon.component';
 import { isLatinName, joinEnglishName } from '../../shared/utils/researcher-name';
+import { AddPaperByDoiDialogComponent } from
+  '../add-paper-by-doi/add-paper-by-doi-dialog.component';
+import { MySubmissionsListComponent } from
+  '../my-submissions-list/my-submissions-list.component';
 
 @Component({
   selector: 'app-researcher-profile',
   standalone: true,
   imports: [
     CommonModule, RouterLink, PaperDetailModalComponent, CitationsChartComponent,
-    IconComponent,
+    IconComponent, AddPaperByDoiDialogComponent, MySubmissionsListComponent,
   ],
   templateUrl: './researcher-profile.component.html',
 })
 export class ResearcherProfileComponent implements OnInit {
   private readonly api = inject(LitrixApiService);
   private readonly affiliation = inject(AffiliationService);
+  private readonly auth = inject(AuthService);
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
+
+  // "Add paper by DOI" + "My submissions" are shown only when the viewer
+  // is looking at their OWN profile -- this component is also used to view
+  // anyone else's profile (via /profile/:litrixId), so this must never be
+  // true for a page someone else is viewing. Never true while still
+  // loading (both sides must be resolved first).
+  readonly isOwnProfile = computed(() => {
+    const mine = this.auth.user()?.litrix_id;
+    const viewed = this.data()?.identity?.litrix_id;
+    return !!mine && !!viewed && mine === viewed;
+  });
+
+  // The button and the list are NOT siblings in the same @if block (they
+  // sit far apart in the template), so a plain #templateRef wouldn't
+  // resolve across the two separate block view contexts -- ViewChild
+  // works regardless of where each ends up conditionally rendered.
+  @ViewChild(MySubmissionsListComponent) mySubmissionsList?: MySubmissionsListComponent;
+
+  onPaperSubmitted(): void {
+    this.mySubmissionsList?.load();
+  }
 
   readonly data    = signal<ResearcherProfilePayload | null>(null);
   readonly loading = signal<boolean>(true);

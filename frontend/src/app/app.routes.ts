@@ -150,6 +150,25 @@ export const routes: Routes = [
             .then((m) => m.QueueListComponent),
         canActivate: [permissionGuard('review_affiliation')],
       },
+      // Paper submissions by DOI (Phase 3.3). Same permission that gates
+      // backend reviewer/decide access (approve_paper_submissions,
+      // checked inline inside paper_submission_service.py) -- same "guard
+      // is a UX convenience only, never the real security boundary"
+      // posture as the affiliation-review/duplicate-papers routes above.
+      {
+        path: 'admin/paper-submissions',
+        loadComponent: () =>
+          import('./pages/admin/paper-submissions/paper-submissions-queue.component')
+            .then((m) => m.PaperSubmissionsQueueComponent),
+        canActivate: [permissionGuard('approve_paper_submissions')],
+      },
+      {
+        path: 'admin/paper-submissions/:submissionId',
+        loadComponent: () =>
+          import('./pages/admin/paper-submissions/paper-submission-detail.component')
+            .then((m) => m.PaperSubmissionDetailComponent),
+        canActivate: [permissionGuard('approve_paper_submissions')],
+      },
       {
         path: 'admin/sync',
         loadComponent: () =>

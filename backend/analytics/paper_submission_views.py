@@ -236,6 +236,37 @@ def _create_submission(request):
     )
 
 
+def _researcher_names_batch(cur, user_ids):
+    """One batched FirstName/LastName lookup for a set of ResearcherUserIDs
+    -- never N+1. Deliberately duplicated rather than imported from
+    paper_submission_service._researcher_display_name() or
+    paper_submission_notifications._display_name(): same "kept
+    byte-for-byte equivalent, not coupled" posture those two already use
+    for each other. A submitter's own name is never sensitive (unlike
+    ReviewerUserID, see _hide_reviewer_identity below) so this is attached
+    unconditionally, for every viewer/role."""
+    ids = sorted({uid for uid in user_ids if uid is not None})
+    if not ids:
+        return {}
+    cur.execute(
+        'SELECT "UserID", "FirstName", "LastName" FROM "Users" WHERE "UserID" = ANY(%s)',
+        (ids,),
+    )
+    return {
+        row[0]: (f"{row[1] or ''} {row[2] or ''}".strip() or "A researcher")
+        for row in cur.fetchall()
+    }
+
+
+def _attach_researcher_names(dicts_and_ids, names: dict) -> None:
+    """Mutates each dict in place, adding researcherUserId/researcherName
+    -- a reviewer/permission-holder needs to know who they're reviewing
+    for; the submitting researcher seeing their own name back is harmless."""
+    for d, researcher_user_id in dicts_and_ids:
+        d['researcherUserId'] = researcher_user_id
+        d['researcherName'] = names.get(researcher_user_id, "A researcher")
+
+
 def _hide_reviewer_identity(d: dict) -> dict:
     """Phase 3.3, Backend Slice 3: the submitting researcher must never
     learn WHO their reviewer is -- only that the submission has (or has
@@ -270,10 +301,12 @@ def _list_submissions(request):
             else:
                 rows = svc.list_submissions_for_researcher(cur, request.user.tenant_id, request.user.user_id,
                                                              limit, offset)
+            names = _researcher_names_batch(cur, (r.researcher_user_id for r in rows))
     except svc.SubmissionError as exc:
         return _error_response(exc)
 
     results = [r.to_dict(include_snapshot=False) for r in rows]
+    _attach_researcher_names(zip(results, (r.researcher_user_id for r in rows)), names)
     if role == 'researcher':
         # The researcher's own list -- every row's ResearcherUserID is
         # this same user by construction (list_submissions_for_researcher()'s
@@ -292,9 +325,11 @@ def get_submission(request, submission_id: int):
         if submission is None:
             return Response({'error': 'not_found'}, status=http.HTTP_404_NOT_FOUND)
         decision = svc.get_decision_info(cur, submission_id)
+        names = _researcher_names_batch(cur, [submission.researcher_user_id])
 
     data = submission.to_dict()
     data['decision'] = decision
+    _attach_researcher_names([(data, submission.researcher_user_id)], names)
     if request.user.user_id == submission.researcher_user_id:
         # The submitting researcher viewing their own submission --
         # never the reviewer's identity, only that it was (or wasn't yet)

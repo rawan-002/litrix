@@ -158,16 +158,18 @@ def notify_new_submission(submission_id: int) -> None:
                     "submissionType": submission_type,
                     "researcherId": researcher_id,
                 }
-                # target_url intentionally left unset: no admin paper-
-                # submissions review page exists in the frontend yet (the
-                # pre-overhaul "link": "/admin/paper-submissions/{id}" value
-                # here pointed at a route that was never built -- confirmed
-                # by reading app.routes.ts -- so it's dropped rather than
-                # carried forward as a newly-clickable dead link).
+                # The admin paper-submissions review page/route now exists
+                # (frontend "Add paper by DOI" release) -- every recipient
+                # here is either the server-resolved reviewer or an
+                # approve_paper_submissions holder, which is exactly who
+                # that route is gated for, so the link is always valid for
+                # whoever receives it.
+                target_url = f"/admin/paper-submissions/{submission_id}"
                 for recipient_id in recipients:
                     create_notification(
                         cur, tenant_id, recipient_id, TYPE_SUBMISSION_CREATED,
                         notif_title, notif_message, metadata=metadata,
+                        target_url=target_url,
                     )
     except Exception:
         # NEVER propagate -- the submission itself already committed

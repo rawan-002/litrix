@@ -185,30 +185,35 @@
           <h2 class="text-lg font-semibold text-ink-900">
             Publications <span class="text-ink-400 font-normal">({{ statsPapers().length }})</span>
           </h2>
-          <!-- Sort -->
-          <div class="flex items-center gap-1 bg-ink-100 rounded-full p-1">
-            <button (click)="setSort('year')"
-                    class="text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1 transition-colors"
-                    [class.bg-white]="sortField() === 'year'"
-                    [class.shadow-card]="sortField() === 'year'"
-                    [class.text-ink-700]="sortField() === 'year'"
-                    [class.text-ink-500]="sortField() !== 'year'">
-              Year
-              @if (sortField() === 'year') {
-                <span class="text-[10px]">{{ sortDir() === 'desc' ? '↓' : '↑' }}</span>
-              }
-            </button>
-            <button (click)="setSort('citations')"
-                    class="text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1 transition-colors"
-                    [class.bg-white]="sortField() === 'citations'"
-                    [class.shadow-card]="sortField() === 'citations'"
-                    [class.text-ink-700]="sortField() === 'citations'"
-                    [class.text-ink-500]="sortField() !== 'citations'">
-              Times Cited
-              @if (sortField() === 'citations') {
-                <span class="text-[10px]">{{ sortDir() === 'desc' ? '↓' : '↑' }}</span>
-              }
-            </button>
+          <div class="flex items-center gap-3 flex-wrap">
+            @if (isOwnProfile()) {
+              <app-add-paper-by-doi-dialog (submitted)="onPaperSubmitted()" />
+            }
+            <!-- Sort -->
+            <div class="flex items-center gap-1 bg-ink-100 rounded-full p-1">
+              <button (click)="setSort('year')"
+                      class="text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1 transition-colors"
+                      [class.bg-white]="sortField() === 'year'"
+                      [class.shadow-card]="sortField() === 'year'"
+                      [class.text-ink-700]="sortField() === 'year'"
+                      [class.text-ink-500]="sortField() !== 'year'">
+                Year
+                @if (sortField() === 'year') {
+                  <span class="text-[10px]">{{ sortDir() === 'desc' ? '↓' : '↑' }}</span>
+                }
+              </button>
+              <button (click)="setSort('citations')"
+                      class="text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1 transition-colors"
+                      [class.bg-white]="sortField() === 'citations'"
+                      [class.shadow-card]="sortField() === 'citations'"
+                      [class.text-ink-700]="sortField() === 'citations'"
+                      [class.text-ink-500]="sortField() !== 'citations'">
+                Times Cited
+                @if (sortField() === 'citations') {
+                  <span class="text-[10px]">{{ sortDir() === 'desc' ? '↓' : '↑' }}</span>
+                }
+              </button>
+            </div>
           </div>
         </div>
 
@@ -264,6 +269,10 @@
               publication(s) pending affiliation verification.
             </div>
           </div>
+        }
+
+        @if (isOwnProfile()) {
+          <app-my-submissions-list />
         }
 
         <!-- Publications list -->

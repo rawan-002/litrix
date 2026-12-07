@@ -1,0 +1,40 @@
+<div class="bg-white rounded-2xl border border-ink-100 overflow-hidden">
+  <div class="px-5 py-3 border-b border-ink-100">
+    <h3 class="text-sm font-semibold text-ink-900">My submissions</h3>
+  </div>
+
+  @if (loading()) {
+    <div class="text-center py-6 text-sm text-ink-400">Loading…</div>
+  } @else if (loadError()) {
+    <div class="px-5 py-4 text-sm text-red-700">{{ loadError() }}</div>
+  } @else if (submissions().length === 0) {
+    <div class="px-5 py-6 text-sm text-ink-400">No submissions yet.</div>
+  } @else {
+    <ul class="divide-y divide-ink-100">
+      @for (s of submissions(); track s.submissionId) {
+        <li class="px-5 py-3 flex items-center justify-between gap-3 flex-wrap">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span dir="auto" class="text-sm text-ink-900 truncate">{{ s.doi }}</span>
+              <span class="text-[10px] px-2 py-0.5 rounded-full bg-ink-100 text-ink-600 font-medium shrink-0">
+                {{ s.submissionType === 'CLAIM' ? 'Claim' : 'New' }}
+              </span>
+            </div>
+            @if (s.status === 'REJECTED' && rejectionReasons().get(s.submissionId)) {
+              <p class="text-xs text-red-600 mt-1">{{ rejectionReasons().get(s.submissionId) }}</p>
+            }
+          </div>
+          <span class="text-[11px] px-2.5 py-1 rounded-full font-medium shrink-0"
+                [class.bg-amber-50]="s.status === 'PENDING_REVIEW' || s.status === 'REVIEWER_UNASSIGNED'"
+                [class.text-amber-700]="s.status === 'PENDING_REVIEW' || s.status === 'REVIEWER_UNASSIGNED'"
+                [class.bg-green-50]="s.status === 'APPROVED'"
+                [class.text-green-700]="s.status === 'APPROVED'"
+                [class.bg-red-50]="s.status === 'REJECTED'"
+                [class.text-red-700]="s.status === 'REJECTED'">
+            {{ statusLabel(s.status) }}
+          </span>
+        </li>
+      }
+    </ul>
+  }
+</div>

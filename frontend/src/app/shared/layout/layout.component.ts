@@ -130,6 +130,15 @@ export class LayoutComponent implements OnInit {
       admin.push({ label: 'Affiliation Review', icon: 'shield-check', route: '/admin/affiliation-review' });
     }
 
+    // Phase 3.3 -- deliberately reuses approve_paper_submissions rather
+    // than a new permission: resolve_reviewer() (backend) only ever
+    // resolves a Dean/HoD, and both roles are already granted this
+    // permission (20261201_approve_paper_submissions_permission.sql), so
+    // every legitimate reviewer already holds it.
+    if (this.auth.hasPermission('approve_paper_submissions')) {
+      admin.push({ label: 'Paper Submissions', icon: 'file-text', route: '/admin/paper-submissions' });
+    }
+
     if (this.auth.hasPermission('manage_roles')) {
       admin.push({ label: 'Roles & Permissions', icon: 'shield-check', route: '/admin/roles' });
     }

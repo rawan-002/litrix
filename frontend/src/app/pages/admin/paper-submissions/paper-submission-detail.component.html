@@ -1,0 +1,164 @@
+<div class="max-w-3xl mx-auto px-4 py-8">
+  <a routerLink="/admin/paper-submissions" class="text-sm text-ink-500 hover:text-accent">
+    ← Back to queue
+  </a>
+
+  @if (loading()) {
+    <div class="text-center py-16 text-sm text-ink-400">Loading…</div>
+  } @else if (loadError()) {
+    <div class="mt-4 flex items-center gap-3 bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm">
+      <span class="inline-flex items-center justify-center w-5 h-5 rounded-full
+                   bg-red-100 text-red-700 font-semibold text-xs shrink-0">!</span>
+      <div class="text-red-800">
+        {{ loadError()?.message }}
+        @if (loadError()?.code) {
+          <span class="text-red-500 font-mono text-xs ml-1">({{ loadError()?.code }})</span>
+        }
+      </div>
+    </div>
+  } @else if (submission(); as s) {
+    <div class="mt-4 bg-white rounded-2xl border border-ink-100 p-6">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <h1 dir="auto" class="text-lg font-semibold text-ink-900 leading-snug">
+            {{ s.metadataSnapshot.paper_title || '(no title)' }}
+          </h1>
+          <p class="text-sm text-ink-500 mt-1">
+            {{ s.metadataSnapshot.journal }}
+            @if (s.metadataSnapshot.year) { <span class="text-ink-300">·</span> {{ s.metadataSnapshot.year }} }
+          </p>
+          <p dir="auto" class="text-sm text-ink-600 mt-1">{{ s.doi }}</p>
+        </div>
+        <span class="text-[11px] px-2.5 py-1 rounded-full font-medium shrink-0"
+              [class.bg-amber-50]="s.status === 'PENDING_REVIEW' || s.status === 'REVIEWER_UNASSIGNED'"
+              [class.text-amber-700]="s.status === 'PENDING_REVIEW' || s.status === 'REVIEWER_UNASSIGNED'"
+              [class.bg-green-50]="s.status === 'APPROVED'"
+              [class.text-green-700]="s.status === 'APPROVED'"
+              [class.bg-red-50]="s.status === 'REJECTED'"
+              [class.text-red-700]="s.status === 'REJECTED'">
+          {{ statusLabel(s.status) }}
+        </span>
+      </div>
+
+      <div class="mt-4 pt-4 border-t border-ink-100 grid grid-cols-2 gap-4 text-sm">
+        <div>
+          <div class="text-xs text-ink-400 uppercase tracking-wide">Submitted by</div>
+          <div dir="auto" class="text-ink-900 mt-0.5">{{ s.researcherName }}</div>
+        </div>
+        <div>
+          <div class="text-xs text-ink-400 uppercase tracking-wide">Type</div>
+          <div class="text-ink-900 mt-0.5">{{ s.submissionType === 'CLAIM' ? 'Claim existing paper' : 'New paper' }}</div>
+        </div>
+        <div>
+          <div class="text-xs text-ink-400 uppercase tracking-wide">Author position</div>
+          <div class="text-ink-900 mt-0.5">
+            @if (s.researcherNotInAuthorList) {
+              Not listed as an author
+            } @else if (s.submissionType === 'CLAIM') {
+              Claiming author #{{ s.claimedAuthorId }}
+            } @else {
+              Position {{ s.researcherAuthorOrder }}
+            }
+          </div>
+        </div>
+        @if (s.submissionType === 'CLAIM') {
+          <div>
+            <div class="text-xs text-ink-400 uppercase tracking-wide">Existing paper</div>
+            <div class="text-ink-900 mt-0.5">#{{ s.existingPaperId }}</div>
+          </div>
+        }
+      </div>
+
+      @if (s.metadataSnapshot.authors.length) {
+        <div class="mt-4 pt-4 border-t border-ink-100">
+          <div class="text-xs text-ink-400 uppercase tracking-wide mb-1.5">Authors (from the fetched metadata)</div>
+          <ul class="text-sm text-ink-700 space-y-0.5">
+            @for (a of s.metadataSnapshot.authors; track $index) {
+              <li dir="auto">{{ a.name }}</li>
+            }
+          </ul>
+        </div>
+      }
+
+      @if (s.decision) {
+        <div class="mt-4 pt-4 border-t border-ink-100 text-sm">
+          <div class="text-xs text-ink-400 uppercase tracking-wide">Decision</div>
+          <div class="text-ink-900 mt-0.5">
+            {{ s.decision.decision === 'APPROVED' ? 'Approved' : 'Rejected' }}
+            on {{ s.decision.decidedAt | date:'medium' }}
+          </div>
+          @if (s.decision.reason) {
+            <p class="text-ink-600 mt-1">{{ s.decision.reason }}</p>
+          }
+        </div>
+      }
+
+      @if (actionError()) {
+        <div class="mt-4 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+          {{ actionError()?.message }}
+          @if (actionError()?.code) {
+            <span class="text-red-500 font-mono ml-1">({{ actionError()?.code }})</span>
+          }
+        </div>
+      }
+
+      @if (approveResult()) {
+        <div class="mt-4 text-xs text-green-700 bg-green-50 border border-green-200 rounded-lg px-3 py-2">
+          Approved. Paper #{{ approveResult()?.createdPaperId }}.
+        </div>
+      }
+
+      @if (canDecide(s)) {
+        <div class="mt-5 flex gap-2">
+          <button (click)="approve()" [disabled]="approving()"
+                  class="px-4 py-1.5 rounded-lg bg-green-600 text-white text-sm font-medium
+                         hover:bg-green-700 transition-colors disabled:opacity-50">
+            {{ approving() ? 'Approving…' : 'Approve' }}
+          </button>
+          <button (click)="openRejectDialog()" [disabled]="approving()"
+                  class="px-4 py-1.5 rounded-lg bg-red-50 text-red-700 text-sm font-medium
+                         hover:bg-red-100 transition-colors disabled:opacity-50">
+            Reject
+          </button>
+        </div>
+      }
+    </div>
+  }
+</div>
+
+@if (showRejectDialog()) {
+  <div class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4"
+       (click)="closeRejectDialog()">
+    <div class="bg-white rounded-2xl shadow-xl max-w-md w-full p-5" (click)="$event.stopPropagation()">
+      <h2 class="text-sm font-semibold text-ink-900 mb-1">Reject this submission</h2>
+      <label class="block text-xs text-ink-500 mt-3 mb-1.5">Reason (required)</label>
+      <textarea rows="3" [value]="rejectReason()" (input)="rejectReason.set($any($event.target).value)"
+                [disabled]="rejecting()"
+                class="w-full px-3 py-2 rounded-lg border border-ink-200 text-sm focus:border-accent
+                       outline-none resize-none disabled:bg-ink-50"
+                placeholder="Explain why this submission is being rejected."></textarea>
+
+      @if (actionError()) {
+        <div class="mt-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+          {{ actionError()?.message }}
+          @if (actionError()?.code) {
+            <span class="text-red-500 font-mono ml-1">({{ actionError()?.code }})</span>
+          }
+        </div>
+      }
+
+      <div class="flex gap-2 mt-4">
+        <button (click)="confirmReject()" [disabled]="rejecting() || !rejectReason().trim()"
+                class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
+                       hover:bg-ink-700 transition-colors disabled:opacity-50">
+          {{ rejecting() ? 'Saving…' : 'Confirm reject' }}
+        </button>
+        <button (click)="closeRejectDialog()" [disabled]="rejecting()"
+                class="px-4 py-1.5 rounded-lg border border-ink-200 text-ink-500 text-xs
+                       hover:bg-ink-50 transition-colors disabled:opacity-50">
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
+}

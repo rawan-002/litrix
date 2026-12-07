@@ -1,0 +1,184 @@
+<button type="button" (click)="openDialog()"
+        class="px-3 py-1.5 rounded-full bg-ink-900 text-white text-xs font-medium
+               hover:bg-ink-700 transition-colors">
+  + Add paper by DOI
+</button>
+
+@if (open()) {
+  <div class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4"
+       (click)="closeDialog()">
+    <div class="bg-white rounded-2xl shadow-xl max-w-lg w-full p-5" (click)="$event.stopPropagation()">
+
+      @if (step() === 'input') {
+        <h2 class="text-sm font-semibold text-ink-900 mb-1">Add paper by DOI</h2>
+        <p class="text-xs text-ink-500 mb-3">Enter the paper's DOI to submit it for review.</p>
+        <input [value]="doiInput()" (input)="doiInput.set($any($event.target).value)"
+               placeholder="10.xxxx/xxxxx"
+               class="w-full px-3 py-2 rounded-lg border border-ink-200 text-sm focus:border-accent
+                      outline-none" />
+
+        @if (errorMessage()) {
+          <div class="mt-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+            {{ errorMessage() }}
+            @if (errorCode()) {
+              <span class="text-red-500 font-mono ml-1">({{ errorCode() }})</span>
+            }
+          </div>
+        }
+
+        <div class="flex gap-2 mt-4">
+          <button (click)="submitDoi()" [disabled]="!doiInput().trim()"
+                  class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
+                         hover:bg-ink-700 transition-colors disabled:opacity-50">
+            Continue
+          </button>
+          <button (click)="closeDialog()"
+                  class="px-4 py-1.5 rounded-lg border border-ink-200 text-ink-500 text-xs
+                         hover:bg-ink-50 transition-colors">
+            Cancel
+          </button>
+        </div>
+      }
+
+      @if (step() === 'checking') {
+        <h2 class="text-sm font-semibold text-ink-900 mb-3">Looking up this paper…</h2>
+        <div class="text-center py-8 text-sm text-ink-400">
+          @if (pollTimedOut()) {
+            <p>This is taking longer than usual.</p>
+            <div class="flex gap-2 justify-center mt-4">
+              <button (click)="retryAfterTimeout()"
+                      class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
+                             hover:bg-ink-700 transition-colors">
+                Try again
+              </button>
+            </div>
+          } @else {
+            Checking…
+          }
+        </div>
+      }
+
+      @if (step() === 'preview') {
+        <h2 class="text-sm font-semibold text-ink-900 mb-1">Confirm paper details</h2>
+
+        @if (metadataJob()?.result; as r) {
+          <p dir="auto" class="text-sm font-medium text-ink-900 mt-2 line-clamp-2">{{ r.paper_title }}</p>
+          <p class="text-xs text-ink-500 mt-1">
+            {{ r.journal }}
+            @if (r.year) { <span class="text-ink-300">·</span> {{ r.year }} }
+          </p>
+        }
+
+        @if (isClaim()) {
+          <p class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3">
+            This paper already exists in Litrix. Submitting will link you as an author,
+            not create a duplicate.
+          </p>
+          <label class="block text-xs text-ink-500 mt-3 mb-1.5">Which author position is yours?</label>
+          <div class="space-y-1.5 max-h-40 overflow-y-auto">
+            @for (a of pickableClaimAuthors(); track a.authorId) {
+              <button (click)="selectClaimedAuthorId(a.authorId)"
+                      class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
+                      [class.border-accent]="isSelectedClaimedId(a.authorId)"
+                      [class.bg-accent-light]="isSelectedClaimedId(a.authorId)"
+                      [class.border-ink-200]="!isSelectedClaimedId(a.authorId)">
+                <span dir="auto">{{ a.name }}</span>
+                <span class="text-ink-400">(position {{ a.authorOrder }})</span>
+              </button>
+            }
+            <button (click)="selectNotListed()"
+                    class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
+                    [class.border-accent]="isSelectedNotListed()"
+                    [class.bg-accent-light]="isSelectedNotListed()"
+                    [class.border-ink-200]="!isSelectedNotListed()">
+              I'm not in this list
+            </button>
+          </div>
+        } @else {
+          <label class="block text-xs text-ink-500 mt-3 mb-1.5">Which author position is yours?</label>
+          <div class="space-y-1.5 max-h-40 overflow-y-auto">
+            @for (a of metadataAuthors(); track $index) {
+              <button (click)="selectAuthorOrder($index + 1)"
+                      class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
+                      [class.border-accent]="isSelectedOrder($index + 1)"
+                      [class.bg-accent-light]="isSelectedOrder($index + 1)"
+                      [class.border-ink-200]="!isSelectedOrder($index + 1)">
+                <span dir="auto">{{ a.name }}</span>
+                <span class="text-ink-400">(position {{ $index + 1 }})</span>
+              </button>
+            }
+            <button (click)="selectNotListed()"
+                    class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
+                    [class.border-accent]="isSelectedNotListed()"
+                    [class.bg-accent-light]="isSelectedNotListed()"
+                    [class.border-ink-200]="!isSelectedNotListed()">
+              I'm not in this list
+            </button>
+          </div>
+        }
+
+        @if (errorMessage()) {
+          <div class="mt-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+            {{ errorMessage() }}
+            @if (errorCode()) {
+              <span class="text-red-500 font-mono ml-1">({{ errorCode() }})</span>
+            }
+          </div>
+        }
+
+        <div class="flex gap-2 mt-4">
+          <button (click)="confirmSubmit()" [disabled]="!canSubmit()"
+                  class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
+                         hover:bg-ink-700 transition-colors disabled:opacity-50">
+            Submit
+          </button>
+          <button (click)="closeDialog()"
+                  class="px-4 py-1.5 rounded-lg border border-ink-200 text-ink-500 text-xs
+                         hover:bg-ink-50 transition-colors">
+            Cancel
+          </button>
+        </div>
+      }
+
+      @if (step() === 'submitting') {
+        <div class="text-center py-8 text-sm text-ink-400">Submitting…</div>
+      }
+
+      @if (step() === 'success') {
+        <h2 class="text-sm font-semibold text-ink-900 mb-2">Submitted</h2>
+        <p class="text-sm text-ink-600">
+          @if (successStatus() === 'REVIEWER_UNASSIGNED') {
+            Your paper was submitted — we're still assigning a reviewer, so this
+            may take a little longer than usual.
+          } @else {
+            Your paper was submitted and is pending review.
+          }
+        </p>
+        <div class="flex gap-2 mt-4">
+          <button (click)="finish()"
+                  class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
+                         hover:bg-ink-700 transition-colors">
+            Close
+          </button>
+        </div>
+      }
+
+      @if (step() === 'blocked') {
+        <h2 class="text-sm font-semibold text-ink-900 mb-2">Can't submit this paper</h2>
+        <p class="text-sm text-red-700">
+          {{ errorMessage() }}
+          @if (errorCode()) {
+            <span class="text-red-500 font-mono ml-1">({{ errorCode() }})</span>
+          }
+        </p>
+        <div class="flex gap-2 mt-4">
+          <button (click)="closeDialog()"
+                  class="px-4 py-1.5 rounded-lg border border-ink-200 text-ink-500 text-xs
+                         hover:bg-ink-50 transition-colors">
+            Close
+          </button>
+        </div>
+      }
+    </div>
+  </div>
+}
