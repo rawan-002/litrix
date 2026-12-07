@@ -179,18 +179,26 @@ VERIFIER_VERSION = '3.0.0'
 LOGIC_REVISION = '3.0.0-r3'
 
 # Logging
-logging.basicConfig(
-    format='%(asctime)s [%(levelname)s] %(message)s',
-    datefmt='%H:%M:%S',
-    level=logging.INFO,
-)
+# Security fix (2026-12-07): basicConfig() configures the ROOT logger, not
+# just this module's -- calling it here, at import time, used to mean that
+# merely IMPORTING this module (researcher_views.py's in-process
+# `from affiliation_verifier import ...`, or scrapers/manual.py's lazy
+# import) silently turned on INFO-level logging for every third-party
+# library's logger in that same process, for the rest of its lifetime --
+# including httpx, whose default INFO request log line embeds the full
+# request URL (and citations/openalex_client.py puts api_key/mailto in the
+# query string). Deferred into main()'s own CLI entry point below, so only
+# a real `python affiliation_verifier.py ...` invocation enables it --
+# importing this module now has no logging side effect at all.
 log = logging.getLogger('verifier')
 
 # Phase 3.4 Slice 2: quiet pypdf/PyPDF2's own INFO-level chatter (e.g.
 # "Ignoring wrong pointing object", "Multiple definitions in dictionary at
 # byte ... for key /ProcSet") without touching our own 'verifier' logger's
-# level -- these libraries log through their own named loggers, which
-# `logging.basicConfig()` above would otherwise leave at the root level.
+# level -- these libraries log through their own named loggers, which a
+# CLI run's main()-time `logging.basicConfig()` would otherwise leave at
+# the root level. Safe to pin at import time (unlike basicConfig itself):
+# this only sets these two loggers' OWN level, never the root's.
 logging.getLogger('pypdf').setLevel(logging.ERROR)
 logging.getLogger('PyPDF2').setLevel(logging.ERROR)
 
@@ -1728,6 +1736,16 @@ def cmd_verify(conn, args):
 
 
 def main():
+    # CLI-only (see the module-level `log = logging.getLogger('verifier')`
+    # comment above for why this isn't at import time): configures the
+    # root logger so this script's own `log.info`/`log.warning` lines
+    # print when run directly.
+    logging.basicConfig(
+        format='%(asctime)s [%(levelname)s] %(message)s',
+        datefmt='%H:%M:%S',
+        level=logging.INFO,
+    )
+
     # Windows consoles default to cp1252 — wrap stdout/stderr in UTF-8 so the
     # box-drawing run summary and Arabic paper titles don't crash the run
     # (matches the repo's other pipeline scripts).

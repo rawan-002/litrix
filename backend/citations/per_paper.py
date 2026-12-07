@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 import time
@@ -9,6 +10,13 @@ from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import Json
 import httpx
+
+# Security fix (2026-12-07): same reasoning as citations/openalex_client.py
+# -- openalex_get() below puts a contact email in the query string on every
+# request, and httpx logs the full URL at INFO. Pinned regardless of
+# whatever the root logger is configured to.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 try:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)

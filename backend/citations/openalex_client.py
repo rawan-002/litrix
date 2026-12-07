@@ -13,10 +13,23 @@ exactly what happened running refresh_hybrid.py --apply --all on
 issuing them (returning None, same as "no match") once it's spent, instead
 of retrying into repeated 429s.
 """
+import logging
 import time
 import threading
 
 import httpx
+
+# Security fix (2026-12-07): httpx logs every request at INFO
+# ("HTTP Request: GET <url> ..."), and _get() below puts api_key/mailto
+# into the query string -- so if anything in this process has turned root
+# logging up to INFO (e.g. a stray `logging.basicConfig(level=INFO)`
+# elsewhere in the same process), that line would otherwise print the key
+# and contact email in full. Pinned here, at import, regardless of
+# whatever the root logger is configured to -- a logger's own level gates
+# a record before any handler sees it, so this holds even if some other
+# module later calls basicConfig() with level=INFO.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 class OpenAlexBudgetExceeded(Exception):
