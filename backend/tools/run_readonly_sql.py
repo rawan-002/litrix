@@ -26,6 +26,11 @@ first.
 Never prints DATABASE_URL, or any substring of it, under any circumstance
 -- including inside a caught exception's message, which is passed through
 _redact() first (see there for exactly what's scrubbed).
+
+A trailing comment block after the file's last real statement's ';' (a
+common way to end a .sql file) becomes its own empty sqlparse.split()
+fragment -- skipped before ever reaching cur.execute(), which would
+otherwise raise "can't execute an empty query" on it.
 """
 import os
 import re
@@ -72,6 +77,23 @@ def find_forbidden_keyword(statement_sql: str) -> str | None:
                 and token.value.upper() in FORBIDDEN_KEYWORDS:
             return token.value.upper()
     return None
+
+
+def is_empty_or_comment_only(statement_sql: str) -> bool:
+    """True when a sqlparse.split() fragment has no actual SQL to run --
+    a trailing comment block after the file's last real statement's ';',
+    or a comment block followed by a stray bare ';' with nothing else
+    (sqlparse.format(strip_comments=True) alone leaves that lone ';'
+    behind, so it's checked here too). Postgres raises "can't execute an
+    empty query" on either shape, so neither must ever reach
+    cur.execute()."""
+    for token in sqlparse.parse(statement_sql)[0].flatten():
+        if token.is_whitespace or token.ttype in T.Comment:
+            continue
+        if token.ttype is T.Punctuation and token.value == ';':
+            continue
+        return False
+    return True
 
 
 def first_comment_title(statement_sql: str) -> str:
@@ -125,7 +147,10 @@ def main():
     with open(path, encoding='utf-8') as f:
         sql = f.read()
 
-    statements = [s for s in sqlparse.split(sql) if s.strip()]
+    statements = [
+        s for s in sqlparse.split(sql)
+        if s.strip() and not is_empty_or_comment_only(s)
+    ]
     if not statements:
         print('ERROR: no statements found in file.')
         sys.exit(1)
