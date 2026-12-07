@@ -40,6 +40,8 @@ django.setup()
 from django.test import RequestFactory  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from analytics import paper_submission_views as views  # noqa: E402
+from analytics import paper_submission_service as svc  # noqa: E402
+from analytics import paper_submission_notifications as notifications  # noqa: E402
 from analytics import affiliation_auto_verify  # noqa: E402
 
 # Phase 3.6, Slice 2: approve_submission() also schedules a background
@@ -317,6 +319,57 @@ def main():
     results['4_notification_target_url_points_at_new_route'] = t4_pass
     print(f"\nTest 4 (notification target_url): expected={expected_target!r} "
           f"reviewer_got={reviewer_target!r} holder_got={holder_target!r} -> {'PASS' if t4_pass else 'FAIL'}")
+
+    conn.commit()
+
+    # ------------------------------------------------------------------
+    # Test 5 (display_name.py wiring): a researcher whose FirstName/
+    # LastName are the Arabic short form (common for Al-Baha data) must
+    # never show Arabic, or the email, in the paper-submission reviewer
+    # UI -- across all three call sites this phase fixed. With a
+    # ScholarDisplayName set, that English name wins; with none, every
+    # site falls back to "Researcher #<UserID>".
+    # ------------------------------------------------------------------
+    _counter[0] += 1
+    n5a = _counter[0]
+    cur.execute('''
+        INSERT INTO "Users" ("FirstName", "LastName", "ScholarDisplayName", "UserType",
+                              "Litrix_ID", "TenantID", "IsActive", "EmailVerified", "PasswordHash")
+        VALUES ('هاني', 'حرب', 'Hani Harb', 'Researcher', %s, %s, TRUE, TRUE, 'x') RETURNING "UserID"
+    ''', (f"Lit-FECTEST{n5a:03d}", tenant_a))
+    researcher_with_scholar_name = cur.fetchone()[0]
+    created_user_ids.append(researcher_with_scholar_name)
+
+    _counter[0] += 1
+    n5b = _counter[0]
+    cur.execute('''
+        INSERT INTO "Users" ("FirstName", "LastName", "ScholarDisplayName", "UserType",
+                              "Litrix_ID", "TenantID", "IsActive", "EmailVerified", "PasswordHash")
+        VALUES ('هاني', 'حرب', NULL, 'Researcher', %s, %s, TRUE, TRUE, 'x') RETURNING "UserID"
+    ''', (f"Lit-FECTEST{n5b:03d}", tenant_a))
+    researcher_arabic_only = cur.fetchone()[0]
+    created_user_ids.append(researcher_arabic_only)
+    conn.commit()
+
+    names_batch = views._researcher_names_batch(
+        cur, [researcher_with_scholar_name, researcher_arabic_only])
+    service_name_scholar = svc._researcher_display_name(cur, researcher_with_scholar_name)
+    service_name_arabic_only = svc._researcher_display_name(cur, researcher_arabic_only)
+    notif_name_scholar = notifications._display_name(cur, researcher_with_scholar_name)
+    notif_name_arabic_only = notifications._display_name(cur, researcher_arabic_only)
+
+    t5_pass = (
+        names_batch[researcher_with_scholar_name] == 'Hani Harb'
+        and names_batch[researcher_arabic_only] == f'Researcher #{researcher_arabic_only}'
+        and service_name_scholar == 'Hani Harb'
+        and service_name_arabic_only == ''  # AuthorNameRaw: never the placeholder, left empty
+        and notif_name_scholar == 'Hani Harb'
+        and notif_name_arabic_only == f'Researcher #{researcher_arabic_only}'
+    )
+    results['5_arabic_name_never_leaks_scholar_name_or_placeholder_used'] = t5_pass
+    print(f"\nTest 5 (display_name.py wiring): names_batch={names_batch} "
+          f"service=({service_name_scholar!r}, {service_name_arabic_only!r}) "
+          f"notif=({notif_name_scholar!r}, {notif_name_arabic_only!r}) -> {'PASS' if t5_pass else 'FAIL'}")
 
     conn.commit()
 

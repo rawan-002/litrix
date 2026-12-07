@@ -302,7 +302,7 @@ class ApproveSubmissionTests(unittest.TestCase):
             {"fetchone": (5000,)},                   # 3: INSERT ResearchPaper RETURNING PaperID
             {},                                       # 4: RELEASE SAVEPOINT
             {},                                       # 5: INSERT Authors (one author in snapshot)
-            {"fetchone": ("Test", "Researcher")},    # 6: _researcher_display_name -- FirstName/LastName
+            {"fetchone": (None, "Test", "Researcher")},  # 6: _researcher_display_name -- ScholarDisplayName/FirstName/LastName
             {},                                       # 7: INSERT Authors (self-added, researcherAuthorOrder=None)
             {"rowcount": 1},                         # 8: UPDATE PaperSubmission SET Status=APPROVED
             {},                                       # 9: INSERT PaperSubmissionReview

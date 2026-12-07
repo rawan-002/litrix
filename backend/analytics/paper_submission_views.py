@@ -64,6 +64,7 @@ from . import affiliation_auto_verify
 from . import import_provenance
 from . import paper_submission_notifications as notifications
 from . import paper_submission_service as svc
+from .display_name import resolve_display_name_or_placeholder
 from .paper_submission_serializers import CreateSubmissionSerializer, RejectSubmissionSerializer
 
 logger = logging.getLogger(__name__)
@@ -237,23 +238,24 @@ def _create_submission(request):
 
 
 def _researcher_names_batch(cur, user_ids):
-    """One batched FirstName/LastName lookup for a set of ResearcherUserIDs
-    -- never N+1. Deliberately duplicated rather than imported from
-    paper_submission_service._researcher_display_name() or
-    paper_submission_notifications._display_name(): same "kept
-    byte-for-byte equivalent, not coupled" posture those two already use
-    for each other. A submitter's own name is never sensitive (unlike
-    ReviewerUserID, see _hide_reviewer_identity below) so this is attached
-    unconditionally, for every viewer/role."""
+    """One batched display-name lookup for a set of ResearcherUserIDs --
+    never N+1. Uses display_name.resolve_display_name_or_placeholder()
+    (ScholarDisplayName -> ASCII FirstName+LastName -> "Researcher
+    #<UserID>") -- NOT plain FirstName/LastName concatenation, which
+    leaked the Arabic short form those columns often hold straight into
+    the reviewer UI (e.g. "هاني حرب" in /admin/paper-submissions). A
+    submitter's own name is never sensitive (unlike ReviewerUserID, see
+    _hide_reviewer_identity below) so this is attached unconditionally,
+    for every viewer/role."""
     ids = sorted({uid for uid in user_ids if uid is not None})
     if not ids:
         return {}
     cur.execute(
-        'SELECT "UserID", "FirstName", "LastName" FROM "Users" WHERE "UserID" = ANY(%s)',
+        'SELECT "UserID", "ScholarDisplayName", "FirstName", "LastName" FROM "Users" WHERE "UserID" = ANY(%s)',
         (ids,),
     )
     return {
-        row[0]: (f"{row[1] or ''} {row[2] or ''}".strip() or "A researcher")
+        row[0]: resolve_display_name_or_placeholder(row[1], row[2], row[3], row[0])
         for row in cur.fetchall()
     }
 

@@ -59,6 +59,8 @@ from django.db import connection, transaction
 
 from accounts.notifications import create_notification, expire_actionable_notification
 
+from .display_name import resolve_display_name_or_placeholder
+
 logger = logging.getLogger(__name__)
 
 TYPE_SUBMISSION_CREATED = "paper_submission.created"
@@ -67,18 +69,19 @@ TYPE_SUBMISSION_REJECTED = "paper_submission.rejected"
 
 
 def _display_name(cur, user_id):
-    """Plain FirstName/LastName concatenation -- deliberately NOT imported
-    from paper_submission_service._researcher_display_name(), same
-    "kept byte-for-byte equivalent, not coupled" posture that module's
-    own _find_journal_id() already documents for its own near-duplicate
-    of manual_paper_service._find_journal_id()."""
-    cur.execute('SELECT "FirstName", "LastName" FROM "Users" WHERE "UserID" = %s', (user_id,))
+    """Display name for notification title/message text, via the shared
+    display_name.resolve_display_name_or_placeholder() -- NOT this
+    function's own former plain FirstName/LastName concatenation, which
+    put the Arabic short form those columns often hold straight into
+    reviewer-facing notification text (e.g. "New submission from هاني
+    حرب"). Falls back to "Researcher #<UserID>" (never "A researcher",
+    never Arabic, never the email) when nothing English exists."""
+    cur.execute('SELECT "ScholarDisplayName", "FirstName", "LastName" FROM "Users" WHERE "UserID" = %s', (user_id,))
     row = cur.fetchone()
     if row is None:
-        return "A researcher"
-    first, last = row
-    name = f"{first or ''} {last or ''}".strip()
-    return name or "A researcher"
+        return f"Researcher #{user_id}"
+    scholar_display_name, first, last = row
+    return resolve_display_name_or_placeholder(scholar_display_name, first, last, user_id)
 
 
 def _permission_holder_user_ids(cur, tenant_id, permission_code):

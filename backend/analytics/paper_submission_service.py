@@ -39,6 +39,7 @@ from doi_pipeline.normalize import normalize_doi  # noqa: E402
 
 from . import import_provenance
 from . import paper_metadata_job_queue as job_queue
+from .display_name import resolve_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -398,21 +399,25 @@ def compute_suggested_author_order(result_payload, user_orcid):
 
 
 def _researcher_display_name(cur, user_id):
-    """Plain FirstName/LastName concatenation for a freshly-appended
-    Authors.AuthorNameRaw (the "I'm not in the list" case for both NEW and
-    CLAIM) -- NOT accounts.User.get_display_name()'s own richer fallback
-    chain (ScholarDisplayName, Arabic-short-form guard, etc.), since that
-    method lives on the ORM model and this module deliberately stays
-    plain-cursor/no-ORM throughout (see module docstring). A blank result
-    is possible (both names empty) and is accepted as-is -- AuthorNameRaw
-    is NOT NULL but allows an empty string elsewhere in this project's
-    Authors rows (e.g. manual_paper_service._link_author())."""
-    cur.execute('SELECT "FirstName", "LastName" FROM "Users" WHERE "UserID" = %s', (user_id,))
+    """Display name for a freshly-appended Authors.AuthorNameRaw (the "I'm
+    not in the list" case for both NEW and CLAIM), via
+    display_name.resolve_display_name() -- the SAME ScholarDisplayName ->
+    ASCII FirstName+LastName chain accounts.User.get_full_name() uses,
+    reimplemented over a plain cursor (this module deliberately stays
+    plain-cursor/no-ORM throughout -- see module docstring), as opposed to
+    this function's own former plain FirstName/LastName concatenation,
+    which stored the Arabic short form those columns often hold verbatim
+    into AuthorNameRaw. When neither yields a usable name, returns "" (NOT
+    "Researcher #<UserID>" -- that reviewer-UI placeholder belongs in a
+    display-only name, never written into a durable AuthorNameRaw column)
+    -- AuthorNameRaw is NOT NULL but allows an empty string elsewhere in
+    this project's Authors rows (e.g. manual_paper_service._link_author())."""
+    cur.execute('SELECT "ScholarDisplayName", "FirstName", "LastName" FROM "Users" WHERE "UserID" = %s', (user_id,))
     row = cur.fetchone()
     if row is None:
         return ""
-    first, last = row
-    return f"{first or ''} {last or ''}".strip()
+    scholar_display_name, first, last = row
+    return resolve_display_name(scholar_display_name, first, last) or ""
 
 
 def create_submission_from_job(cur, user, job_id, *, submission_type=SUBMISSION_TYPE_NEW,
