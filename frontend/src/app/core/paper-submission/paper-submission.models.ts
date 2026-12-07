@@ -55,6 +55,8 @@ export interface CheckDoiAuthor {
 export interface ExistingPaperPreview {
   paperId: number;
   title: string;
+  journal: string | null;
+  year: number | null;
   authors: CheckDoiAuthor[];
 }
 

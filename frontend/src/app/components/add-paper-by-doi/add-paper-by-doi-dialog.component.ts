@@ -54,12 +54,20 @@ export class AddPaperByDoiDialogComponent {
   readonly pollTimedOut = signal(false);
   readonly successStatus = signal<SubmissionStatus | null>(null);
 
+  readonly manualOrderInput = signal('');
+  readonly manualOrderError = signal<string | null>(null);
+
   readonly busy = computed(() => this.step() === 'checking' || this.step() === 'submitting');
   readonly isClaim = computed(() => this.checkDoiResult()?.existingPaper != null);
   readonly metadataAuthors = computed<MetadataAuthor[]>(() => this.metadataJob()?.result?.authors ?? []);
-  readonly pickableClaimAuthors = computed(() =>
-    (this.checkDoiResult()?.existingPaper?.authors ?? []).filter((a) => !a.hasUser),
-  );
+  // Bug fix (2026-12-07): this used to filter down to `!a.hasUser`, which
+  // for an Al-Baha paper (almost every Authors row already linked to a
+  // Users account) left an EMPTY list -- the exact "no authors shown"
+  // production symptom. The backend's list_claimable_authors() already
+  // returns the full, unfiltered, ordered list with a `hasUser` flag per
+  // row; an already-linked row is now rendered disabled in the template
+  // instead of being thrown away here.
+  readonly claimAuthors = computed(() => this.checkDoiResult()?.existingPaper?.authors ?? []);
   readonly canSubmit = computed(() => this.selection() !== null);
 
   openDialog(): void {
@@ -73,6 +81,8 @@ export class AddPaperByDoiDialogComponent {
     this.errorCode.set(null);
     this.pollTimedOut.set(false);
     this.successStatus.set(null);
+    this.manualOrderInput.set('');
+    this.manualOrderError.set(null);
   }
 
   closeDialog(): void {
@@ -109,6 +119,22 @@ export class AddPaperByDoiDialogComponent {
             : (resolvedJob.errorMessage || 'Fetching this paper’s details failed. Please try again.'),
         );
         this.errorCode.set(resolvedJob.errorCode);
+        this.step.set('input');
+        return;
+      }
+
+      // Bug fix (2026-12-07): a SUCCEEDED job can still come back with no
+      // usable title for this specific DOI (e.g. CrossRef matched on
+      // journal/ISSN alone) -- without this guard that silently reached
+      // 'preview' with a blank title, the exact production symptom. Only
+      // for NEW: a CLAIM's title comes from checkDoiResult().existingPaper,
+      // never from this job, so thin provider data can't blank it out.
+      // An empty AUTHORS list (title present) is deliberately NOT blocked
+      // here -- see the empty-authors manual-entry path in the template
+      // and confirmManualOrder() below.
+      if (!this.isClaim() && !resolvedJob.result?.paper_title) {
+        this.errorMessage.set("We couldn't read this paper's title from OpenAlex/CrossRef. Please try again.");
+        this.errorCode.set(null);
         this.step.set('input');
         return;
       }
@@ -161,6 +187,31 @@ export class AddPaperByDoiDialogComponent {
 
   selectNotListed(): void {
     this.selection.set({ kind: 'notListed' });
+  }
+
+  // Manual author-position entry -- only reachable when the metadata
+  // provider returned a title but NO authors at all (see the template's
+  // NEW-path empty-authors branch). A manually-typed position is wire-
+  // identical to one picked from a real list: both become
+  // `{kind:'order', value:n}` -> `researcherAuthorOrder: n` in
+  // confirmSubmit(), already generic, so no new AuthorSelection variant is
+  // needed. The backend's own CreateSubmissionSerializer already enforces
+  // a positive integer server-side (min_value=1) -- this is a client-side
+  // check only, to avoid an obviously-bad round trip.
+  confirmManualOrder(): void {
+    const raw = this.manualOrderInput().trim();
+    const n = Number(raw);
+    if (!raw || !Number.isInteger(n) || n < 1) {
+      this.manualOrderError.set('Enter a whole number of 1 or more.');
+      return;
+    }
+    this.manualOrderError.set(null);
+    this.selectAuthorOrder(n);
+  }
+
+  selectedManualOrder(): number | null {
+    const sel = this.selection();
+    return sel?.kind === 'order' ? sel.value : null;
   }
 
   // Template-friendly narrowing helpers -- the AuthorSelection union's

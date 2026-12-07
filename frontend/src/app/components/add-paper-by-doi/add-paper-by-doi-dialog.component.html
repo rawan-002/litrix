@@ -61,7 +61,15 @@
       @if (step() === 'preview') {
         <h2 class="text-sm font-semibold text-ink-900 mb-1">Confirm paper details</h2>
 
-        @if (metadataJob()?.result; as r) {
+        @if (isClaim()) {
+          @if (checkDoiResult()?.existingPaper; as ep) {
+            <p dir="auto" class="text-sm font-medium text-ink-900 mt-2 line-clamp-2">{{ ep.title }}</p>
+            <p class="text-xs text-ink-500 mt-1">
+              {{ ep.journal }}
+              @if (ep.year) { <span class="text-ink-300">·</span> {{ ep.year }} }
+            </p>
+          }
+        } @else if (metadataJob()?.result; as r) {
           <p dir="auto" class="text-sm font-medium text-ink-900 mt-2 line-clamp-2">{{ r.paper_title }}</p>
           <p class="text-xs text-ink-500 mt-1">
             {{ r.journal }}
@@ -76,15 +84,23 @@
           </p>
           <label class="block text-xs text-ink-500 mt-3 mb-1.5">Which author position is yours?</label>
           <div class="space-y-1.5 max-h-40 overflow-y-auto">
-            @for (a of pickableClaimAuthors(); track a.authorId) {
-              <button (click)="selectClaimedAuthorId(a.authorId)"
-                      class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
-                      [class.border-accent]="isSelectedClaimedId(a.authorId)"
-                      [class.bg-accent-light]="isSelectedClaimedId(a.authorId)"
-                      [class.border-ink-200]="!isSelectedClaimedId(a.authorId)">
-                <span dir="auto">{{ a.name }}</span>
-                <span class="text-ink-400">(position {{ a.authorOrder }})</span>
-              </button>
+            @for (a of claimAuthors(); track a.authorId) {
+              @if (a.hasUser) {
+                <div class="w-full text-left px-3 py-2 rounded-lg border border-ink-100 bg-ink-50 text-sm
+                            text-ink-400 cursor-default">
+                  <span dir="auto">{{ a.name }}</span>
+                  <span class="text-ink-300">(position {{ a.authorOrder }} · already linked)</span>
+                </div>
+              } @else {
+                <button (click)="selectClaimedAuthorId(a.authorId)"
+                        class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
+                        [class.border-accent]="isSelectedClaimedId(a.authorId)"
+                        [class.bg-accent-light]="isSelectedClaimedId(a.authorId)"
+                        [class.border-ink-200]="!isSelectedClaimedId(a.authorId)">
+                  <span dir="auto">{{ a.name }}</span>
+                  <span class="text-ink-400">(position {{ a.authorOrder }})</span>
+                </button>
+              }
             }
             <button (click)="selectNotListed()"
                     class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
@@ -96,25 +112,56 @@
           </div>
         } @else {
           <label class="block text-xs text-ink-500 mt-3 mb-1.5">Which author position is yours?</label>
-          <div class="space-y-1.5 max-h-40 overflow-y-auto">
-            @for (a of metadataAuthors(); track $index) {
-              <button (click)="selectAuthorOrder($index + 1)"
+          @if (metadataAuthors().length > 0) {
+            <div class="space-y-1.5 max-h-40 overflow-y-auto">
+              @for (a of metadataAuthors(); track $index) {
+                <button (click)="selectAuthorOrder($index + 1)"
+                        class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
+                        [class.border-accent]="isSelectedOrder($index + 1)"
+                        [class.bg-accent-light]="isSelectedOrder($index + 1)"
+                        [class.border-ink-200]="!isSelectedOrder($index + 1)">
+                  <span dir="auto">{{ a.name }}</span>
+                  <span class="text-ink-400">(position {{ $index + 1 }})</span>
+                </button>
+              }
+              <button (click)="selectNotListed()"
                       class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
-                      [class.border-accent]="isSelectedOrder($index + 1)"
-                      [class.bg-accent-light]="isSelectedOrder($index + 1)"
-                      [class.border-ink-200]="!isSelectedOrder($index + 1)">
-                <span dir="auto">{{ a.name }}</span>
-                <span class="text-ink-400">(position {{ $index + 1 }})</span>
+                      [class.border-accent]="isSelectedNotListed()"
+                      [class.bg-accent-light]="isSelectedNotListed()"
+                      [class.border-ink-200]="!isSelectedNotListed()">
+                I'm not in this list
               </button>
+            </div>
+          } @else {
+            <p class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+              We couldn't read the author list for this paper.
+            </p>
+            <div class="flex gap-2 items-start mt-2">
+              <input type="number" min="1" step="1" [value]="manualOrderInput()"
+                     (input)="manualOrderInput.set($any($event.target).value)"
+                     placeholder="Your author position"
+                     class="w-40 px-3 py-2 rounded-lg border border-ink-200 text-sm focus:border-accent
+                            outline-none" />
+              <button (click)="confirmManualOrder()"
+                      class="px-3 py-2 rounded-lg border border-ink-200 text-ink-700 text-xs font-medium
+                             hover:bg-ink-50 transition-colors">
+                Use this position
+              </button>
+            </div>
+            @if (manualOrderError()) {
+              <p class="text-xs text-red-600 mt-1">{{ manualOrderError() }}</p>
+            }
+            @if (selectedManualOrder(); as pos) {
+              <p class="text-xs text-ink-500 mt-1">Position {{ pos }} selected.</p>
             }
             <button (click)="selectNotListed()"
-                    class="w-full text-left px-3 py-2 rounded-lg border text-sm transition-colors"
+                    class="w-full text-left px-3 py-2 mt-2 rounded-lg border text-sm transition-colors"
                     [class.border-accent]="isSelectedNotListed()"
                     [class.bg-accent-light]="isSelectedNotListed()"
                     [class.border-ink-200]="!isSelectedNotListed()">
-              I'm not in this list
+              I don't know
             </button>
-          </div>
+          }
         }
 
         @if (errorMessage()) {

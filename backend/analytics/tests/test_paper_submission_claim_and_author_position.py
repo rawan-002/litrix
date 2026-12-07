@@ -256,13 +256,22 @@ def main():
 
     # ------------------------------------------------------------------
     # Test 2: check_doi on a known DOI returns the paper + authors with
-    # correct hasUser flags.
+    # correct hasUser flags, AND (bug fix, 2026-12-07) its journal/year --
+    # the CLAIM preview dialog needs these to show the paper it already
+    # has on file, instead of a fresh (and sometimes thin) provider lookup.
     # ------------------------------------------------------------------
     user2 = create_user(tenant_a)
     paper2_id, doi2, links2 = create_existing_paper(
         tenant_a, f"{MARKER_DOI_PREFIX}t2", f"{MARKER} T2 Existing Paper",
         [("Claimed Author", user2), ("Unclaimed Author", None)],
     )
+    cur.execute('''
+        INSERT INTO "Journals" ("JournalName") VALUES (%s) RETURNING "JournalID"
+    ''', (f"{MARKER} T2 Journal",))
+    journal2_id = cur.fetchone()[0]
+    cur.execute('UPDATE "ResearchPaper" SET "JournalID" = %s, "PubYear" = %s WHERE "PaperID" = %s',
+                (journal2_id, 2018, paper2_id))
+    conn.commit()
     req = make_get_request(rf, '/api/paper-submissions/check-doi/', {"doi": f"{MARKER_DOI_PREFIX}t2"},
                             FakeUser(create_user(tenant_a), tenant_a))
     resp2 = views.check_doi(req)
@@ -271,10 +280,31 @@ def main():
     t2_pass = (
         resp2.status_code == 200 and existing2.get("paperId") == paper2_id
         and authors2.get(links2[0]) is True and authors2.get(links2[1]) is False
+        and existing2.get("journal") == f"{MARKER} T2 Journal" and existing2.get("year") == 2018
     )
     results['2_check_doi_known_returns_paper_and_authors'] = t2_pass
     print(f"\nTest 2 (check-doi, known DOI): status={resp2.status_code} paperId={existing2.get('paperId')} "
-          f"authors={authors2} -> {'PASS' if t2_pass else 'FAIL'}")
+          f"authors={authors2} journal={existing2.get('journal')} year={existing2.get('year')} "
+          f"-> {'PASS' if t2_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 2b: check_doi on a paper with JournalID IS NULL -- journal/year
+    # must come back None, not crash (LEFT JOIN, not INNER JOIN).
+    # ------------------------------------------------------------------
+    paper2b_id, doi2b, _ = create_existing_paper(
+        tenant_a, f"{MARKER_DOI_PREFIX}t2b", f"{MARKER} T2b No-Journal Paper", [("Solo Author", None)],
+    )
+    req = make_get_request(rf, '/api/paper-submissions/check-doi/', {"doi": f"{MARKER_DOI_PREFIX}t2b"},
+                            FakeUser(create_user(tenant_a), tenant_a))
+    resp2b = views.check_doi(req)
+    existing2b = resp2b.data.get("existingPaper") or {}
+    t2b_pass = (
+        resp2b.status_code == 200 and existing2b.get("paperId") == paper2b_id
+        and existing2b.get("journal") is None and existing2b.get("year") is None
+    )
+    results['2b_check_doi_no_journal_returns_null_not_crash'] = t2b_pass
+    print(f"\nTest 2b (check-doi, JournalID IS NULL): status={resp2b.status_code} "
+          f"journal={existing2b.get('journal')} year={existing2b.get('year')} -> {'PASS' if t2b_pass else 'FAIL'}")
 
     # ------------------------------------------------------------------
     # Test 3: NEW submission, researcherAuthorOrder=2 -> on approval, the
@@ -344,6 +374,44 @@ def main():
     results['5_new_invalid_author_order_rejected'] = t5_pass
     print(f"\nTest 5 (NEW, out-of-range researcherAuthorOrder): status={resp5.status_code} "
           f"error={resp5.data.get('error')} -> {'PASS' if t5_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 5b: bug fix (2026-12-07) -- NEW submission whose metadata job
+    # payload has authors=[] (the provider returned a title but no author
+    # list -- see lookups/core.py's own _has_value() comment on why this
+    # is a real, reachable case). A manually-typed researcherAuthorOrder
+    # must be ACCEPTED at submission-creation time (nothing to bound it
+    # against) and, at approval time, must INSERT a fresh Authors row at
+    # that AuthorOrder instead of crashing on the UPDATE-matches-nothing
+    # path (_create_paper_from_snapshot() created zero Authors rows for an
+    # empty authors payload).
+    # ------------------------------------------------------------------
+    researcher5b, reviewer5b = make_researcher_reviewer_pair(tenant_a)
+    resp5b_sub = submit(researcher5b, tenant_a, f"{MARKER_DOI_PREFIX}t5b", f"{MARKER} T5b",
+                         researcher_author_order=1, authors=[])
+    sub5b_id = resp5b_sub.data.get("submissionId")
+    if resp5b_sub.status_code == 201:
+        created_submission_ids.append(sub5b_id)
+    resp5b_approve = None
+    rows5b = []
+    if sub5b_id is not None:
+        req = make_request(rf, f'/api/paper-submissions/{sub5b_id}/approve/', {}, FakeUser(reviewer5b, tenant_a))
+        resp5b_approve = views.approve_submission(req, sub5b_id)
+        paper5b_id = resp5b_approve.data.get("createdPaperId")
+        if paper5b_id:
+            created_paper_ids.append(paper5b_id)
+            rows5b = author_rows(paper5b_id)
+    t5b_pass = (
+        resp5b_sub.status_code == 201
+        and resp5b_approve is not None and resp5b_approve.status_code == 200
+        and len(rows5b) == 1 and rows5b[0][1] == 1 and rows5b[0][2] == researcher5b
+        and rows5b[0][3] == 'doi_submission_self_identified' and rows5b[0][4] == 1.0
+        and rows5b[0][6] is True  # Is_Verified
+    )
+    results['5b_new_empty_authors_manual_position_accepted'] = t5b_pass
+    print(f"\nTest 5b (NEW, authors=[], manual researcherAuthorOrder=1): sub_status={resp5b_sub.status_code} "
+          f"approve_status={resp5b_approve.status_code if resp5b_approve else None} "
+          f"authors_rows={rows5b} -> {'PASS' if t5b_pass else 'FAIL'}")
 
     # ------------------------------------------------------------------
     # Test 6: NEW submission created when the DOI does NOT yet exist, but
@@ -715,6 +783,10 @@ def main():
     if created_paper_ids:
         cur.execute('DELETE FROM "Authors" WHERE "PaperID" = ANY(%s)', (created_paper_ids,))
         cur.execute('DELETE FROM "ResearchPaper" WHERE "PaperID" = ANY(%s)', (created_paper_ids,))
+    # Test 2's Journals fixture row -- deleted AFTER ResearchPaper (whose
+    # JournalID referenced it) is gone, by marker name (not an ID list;
+    # this is the only test in this file that creates one).
+    cur.execute('DELETE FROM "Journals" WHERE "JournalName" LIKE %s', (f"{MARKER}%",))
     if created_job_ids:
         cur.execute('DELETE FROM "PaperMetadataJob" WHERE "JobID" = ANY(%s)', (created_job_ids,))
     if created_run_ids_unique:

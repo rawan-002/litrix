@@ -105,7 +105,7 @@ describe('AddPaperByDoiDialogComponent', () => {
     expect(c.canSubmit()).toBe(true);
   });
 
-  it('a CLAIM (existing paper found) only offers authors with no linked user', async () => {
+  it('a CLAIM shows the FULL author list (not just unlinked rows) and the existing paper\'s own title/journal/year, never the job\'s', async () => {
     const fixture = TestBed.createComponent(AddPaperByDoiDialogComponent);
     const c = fixture.componentInstance;
     c.openDialog();
@@ -117,6 +117,8 @@ describe('AddPaperByDoiDialogComponent', () => {
       existingPaper: {
         paperId: 55,
         title: 'Existing Paper',
+        journal: 'Existing Journal',
+        year: 2019,
         authors: [
           { authorId: 1, authorOrder: 1, name: 'Already Linked', hasUser: true },
           { authorId: 2, authorOrder: 2, name: 'Open Slot', hasUser: false },
@@ -125,18 +127,49 @@ describe('AddPaperByDoiDialogComponent', () => {
     });
     await settle();
 
+    // SUCCEEDED_JOB's title ('A Paper') is deliberately different from
+    // existingPaper.title -- a CLAIM must never surface it.
     httpMock.expectOne(`${METADATA_BASE}/jobs/`).flush(SUCCEEDED_JOB(2, null));
     await settle();
 
     expect(c.step()).toBe('preview');
     expect(c.isClaim()).toBe(true);
-    expect(c.pickableClaimAuthors().length).toBe(1);
-    expect(c.pickableClaimAuthors()[0].authorId).toBe(2);
+    // Bug fix regression check: the full, unfiltered list comes through --
+    // this used to be filtered down to just the unlinked row.
+    expect(c.claimAuthors().length).toBe(2);
+    expect(c.claimAuthors().map((a) => a.authorId)).toEqual([1, 2]);
+    expect(c.checkDoiResult()?.existingPaper?.title).toBe('Existing Paper');
+    expect(c.checkDoiResult()?.existingPaper?.journal).toBe('Existing Journal');
+    expect(c.checkDoiResult()?.existingPaper?.year).toBe(2019);
     // No suggestedAuthorOrder pre-selection on a CLAIM -- nothing picked yet.
     expect(c.canSubmit()).toBe(false);
 
     c.selectClaimedAuthorId(2);
     expect(c.isSelectedClaimedId(2)).toBe(true);
+    expect(c.canSubmit()).toBe(true);
+  });
+
+  it('a CLAIM with zero stored authorships shows an empty list, not a crash', async () => {
+    const fixture = TestBed.createComponent(AddPaperByDoiDialogComponent);
+    const c = fixture.componentInstance;
+    c.openDialog();
+    c.doiInput.set('10.1/claim-empty');
+    c.submitDoi();
+
+    httpMock.expectOne(`${SUBMISSIONS_BASE}/check-doi/?doi=10.1%2Fclaim-empty`).flush({
+      doi: '10.1/claim-empty',
+      existingPaper: { paperId: 56, title: 'Existing Paper', journal: null, year: null, authors: [] },
+    });
+    await settle();
+
+    httpMock.expectOne(`${METADATA_BASE}/jobs/`).flush(SUCCEEDED_JOB(3, null));
+    await settle();
+
+    expect(c.step()).toBe('preview');
+    expect(c.claimAuthors().length).toBe(0);
+    expect(c.canSubmit()).toBe(false);
+
+    c.selectNotListed();
     expect(c.canSubmit()).toBe(true);
   });
 
@@ -204,6 +237,124 @@ describe('AddPaperByDoiDialogComponent', () => {
     c.retryAfterTimeout();
     expect(c.pollTimedOut()).toBe(false);
     expect(c.step()).toBe('input');
+  });
+
+  it('a FAILED metadata job returns to input with the mapped error', async () => {
+    const fixture = TestBed.createComponent(AddPaperByDoiDialogComponent);
+    const c = fixture.componentInstance;
+    c.openDialog();
+    c.doiInput.set('10.1/failed');
+    c.submitDoi();
+
+    httpMock.expectOne(`${SUBMISSIONS_BASE}/check-doi/?doi=10.1%2Ffailed`)
+      .flush({ doi: '10.1/failed', existingPaper: null });
+    await settle();
+
+    httpMock.expectOne(`${METADATA_BASE}/jobs/`).flush({
+      jobId: 4, status: 'FAILED', errorCode: 'NOT_FOUND',
+      errorMessage: null, suggestedAuthorOrder: null, result: null,
+    });
+    await settle();
+
+    expect(c.step()).toBe('input');
+    expect(c.errorCode()).toBe('NOT_FOUND');
+    expect(c.errorMessage()).toContain("couldn't find");
+  });
+
+  it('a NEW job that SUCCEEDED with an empty title returns to input with a clear error', async () => {
+    const fixture = TestBed.createComponent(AddPaperByDoiDialogComponent);
+    const c = fixture.componentInstance;
+    c.openDialog();
+    c.doiInput.set('10.1/no-title');
+    c.submitDoi();
+
+    httpMock.expectOne(`${SUBMISSIONS_BASE}/check-doi/?doi=10.1%2Fno-title`)
+      .flush({ doi: '10.1/no-title', existingPaper: null });
+    await settle();
+
+    httpMock.expectOne(`${METADATA_BASE}/jobs/`).flush({
+      jobId: 5, status: 'SUCCEEDED', errorCode: null, errorMessage: null, suggestedAuthorOrder: null,
+      result: { paper_title: '', journal: 'Some Journal', year: 2020, authors: [], abstract: null },
+    });
+    await settle();
+
+    expect(c.step()).toBe('input');
+    expect(c.errorMessage()).toContain("couldn't read this paper's title");
+  });
+
+  it('a NEW job that SUCCEEDED with a title but no authors stays on preview and offers manual author-position entry', async () => {
+    const fixture = TestBed.createComponent(AddPaperByDoiDialogComponent);
+    const c = fixture.componentInstance;
+    c.openDialog();
+    c.doiInput.set('10.1/no-authors');
+    c.submitDoi();
+
+    httpMock.expectOne(`${SUBMISSIONS_BASE}/check-doi/?doi=10.1%2Fno-authors`)
+      .flush({ doi: '10.1/no-authors', existingPaper: null });
+    await settle();
+
+    httpMock.expectOne(`${METADATA_BASE}/jobs/`).flush({
+      jobId: 6, status: 'SUCCEEDED', errorCode: null, errorMessage: null, suggestedAuthorOrder: null,
+      result: { paper_title: 'A Thin Paper', journal: 'Some Journal', year: 2020, authors: [], abstract: null },
+    });
+    await settle();
+
+    expect(c.step()).toBe('preview');
+    expect(c.metadataAuthors().length).toBe(0);
+    expect(c.canSubmit()).toBe(false);
+
+    // Invalid entries don't enable Submit.
+    c.manualOrderInput.set('0');
+    c.confirmManualOrder();
+    expect(c.manualOrderError()).toBeTruthy();
+    expect(c.canSubmit()).toBe(false);
+
+    c.manualOrderInput.set('not-a-number');
+    c.confirmManualOrder();
+    expect(c.manualOrderError()).toBeTruthy();
+    expect(c.canSubmit()).toBe(false);
+
+    // A valid positive integer enables Submit and feeds confirmSubmit().
+    c.manualOrderInput.set('3');
+    c.confirmManualOrder();
+    expect(c.manualOrderError()).toBeNull();
+    expect(c.canSubmit()).toBe(true);
+    expect(c.selectedManualOrder()).toBe(3);
+
+    c.confirmSubmit();
+    const req = httpMock.expectOne(`${SUBMISSIONS_BASE}/`);
+    expect(req.request.body.researcherAuthorOrder).toBe(3);
+    req.flush({ submissionId: 10, status: 'PENDING_REVIEW' });
+    await settle();
+    expect(c.step()).toBe('success');
+  });
+
+  it('"I don\'t know" still works when the NEW job has no authors, sending a null author order', async () => {
+    const fixture = TestBed.createComponent(AddPaperByDoiDialogComponent);
+    const c = fixture.componentInstance;
+    c.openDialog();
+    c.doiInput.set('10.1/no-authors-2');
+    c.submitDoi();
+
+    httpMock.expectOne(`${SUBMISSIONS_BASE}/check-doi/?doi=10.1%2Fno-authors-2`)
+      .flush({ doi: '10.1/no-authors-2', existingPaper: null });
+    await settle();
+
+    httpMock.expectOne(`${METADATA_BASE}/jobs/`).flush({
+      jobId: 7, status: 'SUCCEEDED', errorCode: null, errorMessage: null, suggestedAuthorOrder: null,
+      result: { paper_title: 'Another Thin Paper', journal: null, year: null, authors: [], abstract: null },
+    });
+    await settle();
+
+    c.selectNotListed();
+    expect(c.canSubmit()).toBe(true);
+
+    c.confirmSubmit();
+    const req = httpMock.expectOne(`${SUBMISSIONS_BASE}/`);
+    expect(req.request.body.researcherAuthorOrder).toBeNull();
+    req.flush({ submissionId: 11, status: 'PENDING_REVIEW' });
+    await settle();
+    expect(c.step()).toBe('success');
   });
 
   it('a blocked error (already_linked) on submit goes to the terminal blocked step', async () => {

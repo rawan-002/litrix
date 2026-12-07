@@ -279,21 +279,37 @@ def list_claimable_authors(cur, paper_id):
 def find_existing_paper_for_claim_preview(cur, raw_doi):
     """Read-only. Normalizes `raw_doi` and returns (normalized_doi,
     existing_paper_or_None), where existing_paper is
-    {paperId, title, authors: [...]} from list_claimable_authors() above,
-    or None if no ResearchPaper exists for this DOI anywhere (NEW case).
-    normalized_doi is None if `raw_doi` doesn't normalize to anything --
-    the caller (check_doi() view) treats that as invalid_doi."""
+    {paperId, title, journal, year, authors: [...]} from
+    list_claimable_authors() above, or None if no ResearchPaper exists for
+    this DOI anywhere (NEW case). normalized_doi is None if `raw_doi`
+    doesn't normalize to anything -- the caller (check_doi() view) treats
+    that as invalid_doi.
+
+    journal/year bug fix (2026-12-07): added so the CLAIM preview dialog
+    can show the paper Litrix already has on file, instead of relying on a
+    fresh CrossRef/OpenAlex lookup that can come back thin for a DOI
+    that's already in our own database. Both fields are already public on
+    the paper (same already-returned title) -- no new privacy exposure,
+    no change to this function's deliberately global (non-tenant-scoped)
+    existence check."""
     normalized_doi = normalize_doi(raw_doi)
     if not normalized_doi:
         return None, None
     paper_id = find_existing_paper_by_doi_global(cur, normalized_doi)
     if paper_id is None:
         return normalized_doi, None
-    cur.execute('SELECT "Title" FROM "ResearchPaper" WHERE "PaperID" = %s', (paper_id,))
-    title_row = cur.fetchone()
+    cur.execute(
+        'SELECT p."Title", p."PubYear", j."JournalName" '
+        'FROM "ResearchPaper" p LEFT JOIN "Journals" j ON j."JournalID" = p."JournalID" '
+        'WHERE p."PaperID" = %s',
+        (paper_id,),
+    )
+    row = cur.fetchone()
     existing_paper = {
         "paperId": paper_id,
-        "title": title_row[0] if title_row else None,
+        "title": row[0] if row else None,
+        "year": row[1] if row else None,
+        "journal": row[2] if row else None,
         "authors": list_claimable_authors(cur, paper_id),
     }
     return normalized_doi, existing_paper
@@ -478,7 +494,15 @@ def create_submission_from_job(cur, user, job_id, *, submission_type=SUBMISSION_
                                    f"DOI {normalized_doi} now belongs to PaperID {actual_existing_paper_id}")
         if researcher_author_order is not None:
             authors = result_payload.get("authors") or []
-            if not (1 <= researcher_author_order <= len(authors)):
+            # Bug fix (2026-12-07): when the provider returned NO authors
+            # at all, there is nothing to bound researcher_author_order
+            # against -- `1 <= order <= 0` would reject every value,
+            # permanently blocking the one case (manual author-position
+            # entry in the frontend) this is actually for. The serializer
+            # (CreateSubmissionSerializer.researcherAuthorOrder,
+            # min_value=1) already guarantees a positive integer; only
+            # the upper bound needs an authors list to check against.
+            if authors and not (1 <= researcher_author_order <= len(authors)):
                 raise SubmissionError("invalid_author_order",
                                        f"researcherAuthorOrder {researcher_author_order} out of range "
                                        f"for {len(authors)} author(s)")
@@ -870,15 +894,39 @@ def _apply_researcher_author_position(cur, paper_id, researcher_id, researcher_a
             'WHERE "PaperID" = %s AND "AuthorOrder" = %s',
             (researcher_id, paper_id, researcher_author_order),
         )
-        if cur.rowcount != 1:
-            # Should be unreachable -- create_submission_from_job() already
-            # validated researcher_author_order against the snapshot's own
-            # author count at submission time, and _create_paper_from_snapshot()
-            # just inserted exactly that many rows -- checked anyway, same
-            # defensive posture as the rest of this module.
-            raise SubmissionError("invalid_author_order",
-                                   f"no Authors row at AuthorOrder {researcher_author_order} for PaperID {paper_id}")
-        return
+        if cur.rowcount == 1:
+            return
+        if cur.rowcount == 0:
+            # Bug fix (2026-12-07): if the provider returned NO authors at
+            # submission time, _create_paper_from_snapshot() above inserted
+            # ZERO Authors rows for this paper -- there's nothing for the
+            # UPDATE to match, even though create_submission_from_job()
+            # correctly allowed this researcher_author_order through (it's
+            # a manually-typed position, not one validated against a
+            # provider author list -- see that function's own NEW-branch
+            # comment). INSERT the researcher's row fresh instead of
+            # raising, but only in this specific, confirmed case -- any
+            # other rowcount==0 (there WERE other Authors rows, just not at
+            # this AuthorOrder) still falls through to the raise below,
+            # since that really would be an unreachable validation gap.
+            cur.execute('SELECT COUNT(*) FROM "Authors" WHERE "PaperID" = %s', (paper_id,))
+            if cur.fetchone()[0] == 0:
+                name = _researcher_display_name(cur, researcher_id)
+                cur.execute(
+                    '''INSERT INTO "Authors" (
+                        "UserID", "PaperID", "AuthorOrder", "IsCorrespondingAuthor",
+                        "MappingConfidence", "MappingCriteria", "AuthorNameRaw", "Is_Verified"
+                    ) VALUES (%s, %s, %s, FALSE, 1.0, 'doi_submission_self_identified', %s, TRUE)''',
+                    (researcher_id, paper_id, researcher_author_order, name),
+                )
+                return
+        # Should be unreachable -- create_submission_from_job() already
+        # validated researcher_author_order against the snapshot's own
+        # author count at submission time, and _create_paper_from_snapshot()
+        # just inserted exactly that many rows -- checked anyway, same
+        # defensive posture as the rest of this module.
+        raise SubmissionError("invalid_author_order",
+                               f"no Authors row at AuthorOrder {researcher_author_order} for PaperID {paper_id}")
 
     name = _researcher_display_name(cur, researcher_id)
     cur.execute(
