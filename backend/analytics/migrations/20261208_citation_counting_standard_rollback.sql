@@ -1,18 +1,13 @@
 -- Rollback for 20261208_citation_counting_standard.sql.
 --
--- DRAFT -- built from this repo's own prior migrations (v_department_stats/
--- v_publication_trends from 20261205b_department_attribution_year_rule.sql,
--- v_researcher_stats from 20260801_researcher_stats_scholar_name.sql), NOT
--- yet confirmed against a live dump. Before relying on this file:
---   1. Run 20261208_citation_counting_standard_dump_current_definitions.sql
---      via tools/run_readonly_sql.py against production, BEFORE applying
---      the migration.
---   2. Diff its output (three CREATE OR REPLACE VIEW statements) against
---      the three below. If they match, this file is confirmed accurate and
---      the dump's output doesn't need to replace it. If they differ,
---      production has drifted from this repo's migration history -- paste
---      the dump's output in place of the matching statement(s) below before
---      treating this as a trustworthy rollback.
+-- Rebuilt VERBATIM from the live production dump
+-- (reports/views_dump_before_citation_standard_2026-12-07.txt, captured via
+-- tools/run_readonly_sql.py against production on 2026-12-07, BEFORE this
+-- migration was ever applied there) -- not retyped or reformatted from this
+-- repo's older migration files. Confirmed to already match this repo's own
+-- migration history byte-for-byte modulo manual line-wrapping (20261205b
+-- for v_department_stats/v_publication_trends, 20260801 for
+-- v_researcher_stats) -- no production drift found.
 --
 -- v_researcher_stats loses its two trailing columns (verified_total_papers/
 -- verified_total_citations) going back to this shape -- CREATE OR REPLACE
@@ -41,10 +36,7 @@ DROP VIEW IF EXISTS v_researcher_stats;
 CREATE VIEW v_researcher_stats AS
  SELECT u."UserID" AS user_id,
     u."FullName_Ar" AS full_name_ar,
-    COALESCE(
-        NULLIF(u."ScholarDisplayName", ''::text),
-        NULLIF(TRIM(BOTH FROM concat_ws(' '::text, u."FirstName", u."MiddleName", u."LastName")), ''::text)
-    ) AS full_name_en,
+    COALESCE(NULLIF(u."ScholarDisplayName", ''::text), NULLIF(TRIM(BOTH FROM concat_ws(' '::text, u."FirstName", u."MiddleName", u."LastName")), ''::text)) AS full_name_en,
     u."Scholar_ID" AS scholar_id,
     r."ORCID_ID" AS orcid_id,
     r."OpenAlex_AuthorID" AS openalex_author_id,
@@ -62,9 +54,7 @@ CREATE VIEW v_researcher_stats AS
     COALESCE(hi.h_index, 0) AS h_index,
     min(pc."PubYear") AS first_pub_year,
     max(pc."PubYear") AS last_pub_year,
-    count(DISTINCT a."PaperID") FILTER (WHERE jr."Quartile"::text = 'Q1'::text
-        AND (rp."VenueType" IS NULL
-             OR (rp."VenueType"::text !~~* 'Conference%'::text AND rp."VenueType"::text NOT IN ('Book'::text, 'Preprint'::text)))) AS q1_papers,
+    count(DISTINCT a."PaperID") FILTER (WHERE jr."Quartile"::text = 'Q1'::text AND (rp."VenueType" IS NULL OR rp."VenueType"::text !~~* 'Conference%'::text AND (rp."VenueType"::text <> ALL (ARRAY['Book'::text, 'Preprint'::text])))) AS q1_papers,
     count(DISTINCT a."PaperID") FILTER (WHERE rp."Source"::text = 'Both'::text) AS cross_validated_papers,
     count(DISTINCT a."PaperID") FILTER (WHERE rp."Indexing"::text = 'Scopus'::text OR jr."Quartile" IS NOT NULL) AS scopus_papers,
     count(DISTINCT a."PaperID") FILTER (WHERE rp."Indexing"::text = 'ISI'::text) AS isi_papers,
@@ -86,26 +76,11 @@ CREATE VIEW v_department_stats AS
          SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
             count(DISTINCT rp."PaperID") AS total_papers,
             count(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType")::text ~~* 'Conference%'::text) AS conference_papers,
-            count(DISTINCT rp."PaperID") FILTER (
-                WHERE COALESCE(rp."VenueType", j."VenueType") IS NULL
-                   OR (COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text
-                       AND COALESCE(rp."VenueType", j."VenueType")::text NOT IN ('Book'::text, 'Preprint'::text))) AS journal_papers,
-            count(DISTINCT rp."PaperID") FILTER (WHERE lr."Quartile"::text = 'Q1'::text
-                AND (COALESCE(rp."VenueType", j."VenueType") IS NULL
-                     OR (COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text
-                         AND COALESCE(rp."VenueType", j."VenueType")::text NOT IN ('Book'::text, 'Preprint'::text)))) AS total_q1_papers,
-            count(DISTINCT rp."PaperID") FILTER (WHERE lr."Quartile"::text = 'Q2'::text
-                AND (COALESCE(rp."VenueType", j."VenueType") IS NULL
-                     OR (COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text
-                         AND COALESCE(rp."VenueType", j."VenueType")::text NOT IN ('Book'::text, 'Preprint'::text)))) AS total_q2_papers,
-            count(DISTINCT rp."PaperID") FILTER (WHERE lr."Quartile"::text = 'Q3'::text
-                AND (COALESCE(rp."VenueType", j."VenueType") IS NULL
-                     OR (COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text
-                         AND COALESCE(rp."VenueType", j."VenueType")::text NOT IN ('Book'::text, 'Preprint'::text)))) AS total_q3_papers,
-            count(DISTINCT rp."PaperID") FILTER (WHERE lr."Quartile"::text = 'Q4'::text
-                AND (COALESCE(rp."VenueType", j."VenueType") IS NULL
-                     OR (COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text
-                         AND COALESCE(rp."VenueType", j."VenueType")::text NOT IN ('Book'::text, 'Preprint'::text)))) AS total_q4_papers,
+            count(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") IS NULL OR COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text AND (COALESCE(rp."VenueType", j."VenueType")::text <> ALL (ARRAY['Book'::text, 'Preprint'::text]))) AS journal_papers,
+            count(DISTINCT rp."PaperID") FILTER (WHERE lr."Quartile"::text = 'Q1'::text AND (COALESCE(rp."VenueType", j."VenueType") IS NULL OR COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text AND (COALESCE(rp."VenueType", j."VenueType")::text <> ALL (ARRAY['Book'::text, 'Preprint'::text])))) AS total_q1_papers,
+            count(DISTINCT rp."PaperID") FILTER (WHERE lr."Quartile"::text = 'Q2'::text AND (COALESCE(rp."VenueType", j."VenueType") IS NULL OR COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text AND (COALESCE(rp."VenueType", j."VenueType")::text <> ALL (ARRAY['Book'::text, 'Preprint'::text])))) AS total_q2_papers,
+            count(DISTINCT rp."PaperID") FILTER (WHERE lr."Quartile"::text = 'Q3'::text AND (COALESCE(rp."VenueType", j."VenueType") IS NULL OR COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text AND (COALESCE(rp."VenueType", j."VenueType")::text <> ALL (ARRAY['Book'::text, 'Preprint'::text])))) AS total_q3_papers,
+            count(DISTINCT rp."PaperID") FILTER (WHERE lr."Quartile"::text = 'Q4'::text AND (COALESCE(rp."VenueType", j."VenueType") IS NULL OR COALESCE(rp."VenueType", j."VenueType")::text !~~* 'Conference%'::text AND (COALESCE(rp."VenueType", j."VenueType")::text <> ALL (ARRAY['Book'::text, 'Preprint'::text])))) AS total_q4_papers,
             count(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing"::text = 'Scopus'::text OR lr."Quartile" IS NOT NULL) AS total_scopus_papers,
             count(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing"::text = 'ISI'::text) AS total_isi_papers
            FROM "Works_In" w
@@ -118,7 +93,7 @@ CREATE VIEW v_department_stats AS
                   ORDER BY "JournalRankings"."RankingYear" DESC NULLS LAST, "JournalRankings"."Source"
                  LIMIT 1) lr ON true
           WHERE w."IsCurrentPosition" = true
-          GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")
+          GROUP BY (department_for_paper(w."DepartmentID", rp."PubYear"))
         )
  SELECT d."DepartmentID" AS department_id,
     d."DepartmentName" AS department_name,
@@ -148,9 +123,7 @@ CREATE OR REPLACE VIEW v_publication_trends AS
     pc."PubYear" AS year,
     count(DISTINCT pc."PaperID") AS papers,
     COALESCE(sum(pc.citations), 0::bigint) AS citations,
-    count(DISTINCT pc."PaperID") FILTER (WHERE jr."Quartile"::text = 'Q1'::text
-        AND (rpv."VenueType" IS NULL
-             OR (rpv."VenueType"::text !~~* 'Conference%'::text AND rpv."VenueType"::text NOT IN ('Book'::text, 'Preprint'::text)))) AS q1_papers
+    count(DISTINCT pc."PaperID") FILTER (WHERE jr."Quartile"::text = 'Q1'::text AND (rpv."VenueType" IS NULL OR rpv."VenueType"::text !~~* 'Conference%'::text AND (rpv."VenueType"::text <> ALL (ARRAY['Book'::text, 'Preprint'::text])))) AS q1_papers
    FROM v_paper_citations pc
      JOIN "Authors" a ON a."PaperID" = pc."PaperID"
      JOIN "Works_In" w ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = true
