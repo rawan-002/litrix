@@ -331,30 +331,49 @@ def yearly_breakdown(request):
             _u.has_litrix_perm('view_dept_researchers'))):
         return response.Response({'error': 'Forbidden'}, status=403)
     hod_dept_id = _hod_scope_department_id(request)
-    dept_clause = ' AND department_id = %s' if hod_dept_id else ''
+    dept_clause = ' AND dpp.department_id = %s' if hod_dept_id else ''
     dept_param = [hod_dept_id] if hod_dept_id else []
+
+    # One row per (ATTRIBUTED department, paper) across every co-author, not
+    # just the first author v_paper_details.department_id is keyed to -- a
+    # paper co-authored across two departments must surface under BOTH
+    # department cards below, not only the first author's. department_for_paper()
+    # applies the year-redirect rule; AffiliationVerified = TRUE matches every
+    # other official department-counting surface (this endpoint had no
+    # affiliation filter at all before).
+    dept_paper_pairs_sql = '''
+        SELECT DISTINCT
+               department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
+               rp."PaperID"
+          FROM "Works_In" w
+          JOIN "Authors" a ON a."UserID" = w."UserID"
+          JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+         WHERE w."IsCurrentPosition" = TRUE
+           AND rp."AffiliationVerified" = TRUE
+           AND rp."PubYear" = %s
+           AND rp."TenantID" = %s
+    '''
 
     from django.db import connection
     with connection.cursor() as cur:
         cur.execute(f'''
+            WITH dept_paper_pairs AS ({dept_paper_pairs_sql})
             SELECT
-                department_id,
-                department_name,
-                COUNT(*) FILTER (WHERE venue_type = 'Journal')     AS journal_papers,
-                COUNT(*) FILTER (WHERE venue_type = 'Conference')  AS conference_papers,
-                COUNT(*) FILTER (WHERE venue_type = 'Book')        AS book_papers,
-                COUNT(*) FILTER (WHERE venue_type = 'BookChapter') AS book_chapter_papers,
-                COUNT(*)                                           AS total_papers,
-                COALESCE(SUM(citations), 0)                        AS total_citations
-            FROM v_paper_details
-            JOIN "ResearchPaper" rp_tenant
-                ON rp_tenant."PaperID" = v_paper_details.paper_id
-               AND rp_tenant."TenantID" = %s
-            WHERE pub_year = %s
-              AND department_id IS NOT NULL{dept_clause}
-            GROUP BY department_id, department_name
+                dpp.department_id,
+                d."DepartmentName" AS department_name,
+                COUNT(*) FILTER (WHERE vpd.venue_type = 'Journal')     AS journal_papers,
+                COUNT(*) FILTER (WHERE vpd.venue_type = 'Conference')  AS conference_papers,
+                COUNT(*) FILTER (WHERE vpd.venue_type = 'Book')        AS book_papers,
+                COUNT(*) FILTER (WHERE vpd.venue_type = 'BookChapter') AS book_chapter_papers,
+                COUNT(*)                                               AS total_papers,
+                COALESCE(SUM(vpd.citations), 0)                        AS total_citations
+            FROM dept_paper_pairs dpp
+            JOIN v_paper_details vpd ON vpd.paper_id = dpp."PaperID"
+            JOIN "Department" d ON d."DepartmentID" = dpp.department_id
+            WHERE dpp.department_id IS NOT NULL{dept_clause}
+            GROUP BY dpp.department_id, d."DepartmentName"
             ORDER BY total_papers DESC
-        ''', [request.user.tenant_id, year_int] + dept_param)
+        ''', [year_int, request.user.tenant_id] + dept_param)
         dept_rows = cur.fetchall()
         departments = [
             {
@@ -371,26 +390,26 @@ def yearly_breakdown(request):
         ]
 
         cur.execute(f'''
+            WITH dept_paper_pairs AS ({dept_paper_pairs_sql})
             SELECT
-                paper_id, title, doi, citations, journal_name,
-                venue_type, quartile, impact_factor, indexing,
-                department_id, department_name, authors_ar,
+                dpp.department_id, d."DepartmentName" AS department_name,
+                vpd.paper_id, vpd.title, vpd.doi, vpd.citations, vpd.journal_name,
+                vpd.venue_type, vpd.quartile, vpd.impact_factor, vpd.indexing,
+                vpd.authors_ar,
                 (SELECT string_agg(DISTINCT COALESCE(
                             NULLIF(u."ScholarDisplayName", ''),
                             NULLIF(TRIM(BOTH FROM concat_ws(' ', u."FirstName", u."LastName")), ''),
                             u."FullName_Ar"), ', ')
                    FROM "Authors" a
                    JOIN "Users" u ON u."UserID" = a."UserID"
-                  WHERE a."PaperID" = v_paper_details.paper_id
+                  WHERE a."PaperID" = vpd.paper_id
                     AND u."UserType" = 'Researcher') AS authors_en
-            FROM v_paper_details
-            JOIN "ResearchPaper" rp_tenant
-                ON rp_tenant."PaperID" = v_paper_details.paper_id
-               AND rp_tenant."TenantID" = %s
-            WHERE pub_year = %s
-              AND department_id IS NOT NULL{dept_clause}
-            ORDER BY citations DESC NULLS LAST, paper_id
-        ''', [request.user.tenant_id, year_int] + dept_param)
+            FROM dept_paper_pairs dpp
+            JOIN v_paper_details vpd ON vpd.paper_id = dpp."PaperID"
+            JOIN "Department" d ON d."DepartmentID" = dpp.department_id
+            WHERE dpp.department_id IS NOT NULL{dept_clause}
+            ORDER BY vpd.citations DESC NULLS LAST, vpd.paper_id
+        ''', [year_int, request.user.tenant_id] + dept_param)
         cols = [c[0] for c in cur.description]
         papers = [dict(zip(cols, row)) for row in cur.fetchall()]
 
@@ -973,11 +992,16 @@ def classified_papers(request):
     )
     params = [str(y) for y in years] + [years, request.user.tenant_id]
     if dept_id is not None:
+        # department_for_paper() applies the year-redirect rule, so this
+        # EXISTS check is against each co-author's ATTRIBUTED department
+        # (not their raw current one) -- a cross-department paper then
+        # correctly shows up when this endpoint is opened for EITHER
+        # department, since each call only ever filters to one dept_id.
         sql += (
             ' AND EXISTS (SELECT 1 FROM "Works_In" w2 '
             '              WHERE w2."UserID" = a."UserID" '
-            '                AND w2."DepartmentID" = %s '
-            '                AND w2."IsCurrentPosition" = TRUE)'
+            '                AND w2."IsCurrentPosition" = TRUE '
+            '                AND department_for_paper(w2."DepartmentID", rp."PubYear") = %s)'
         )
         params.append(dept_id)
     sql += ')'

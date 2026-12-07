@@ -75,9 +75,16 @@ export class DepartmentsComponent {
   }
   readonly resLoading = signal(false);
 
-  // Distinct head-count from the overview endpoint. Summing total_researchers
-  // across cards double-counts anyone in two departments, so prefer this.
-  readonly headcount = signal<number | null>(null);
+  // Distinct head-count, and the true university-wide papers/citations
+  // (each paper counted once regardless of co-author count), from the
+  // overview endpoint. Summing total_researchers/total_papers/total_citations
+  // across the department cards double-counts anyone -- and any paper --
+  // that spans two departments, so these back the header row instead.
+  readonly overviewTotals = signal<{
+    researchers: number | null;
+    papers: number | null;
+    citations: number | null;
+  }>({ researchers: null, papers: null, citations: null });
 
   readonly sorted = computed(() => {
     const key = this.sortBy();
@@ -94,32 +101,50 @@ export class DepartmentsComponent {
   // Header-strip totals across all departments.
   readonly totals = computed(() => {
     const list = this.departments();
-    // The de-duped head-count only helps when several departments show; a HoD
-    // sees one already-scoped card, so fall back to its own count there.
-    const useOverviewCount = list.length > 1 && this.headcount() != null;
+    const ov = this.overviewTotals();
+    // The de-duped overview figures only help when several departments show;
+    // a HoD sees one already-scoped card (and the overview endpoint itself
+    // is scoped to that same one department for a HoD), so fall back to the
+    // card's own numbers there.
+    const useOverviewCount = list.length > 1;
     return {
       depts:       list.length,
-      researchers: useOverviewCount
-                   ? this.headcount()!
+      researchers: (useOverviewCount && ov.researchers != null)
+                   ? ov.researchers
                    : list.reduce((s, d) => s + (d.total_researchers || 0), 0),
-      papers:      list.reduce((s, d) => s + (d.total_papers || 0), 0),
-      citations:   list.reduce((s, d) => s + (d.total_citations || 0), 0),
+      papers:      (useOverviewCount && ov.papers != null)
+                   ? ov.papers
+                   : list.reduce((s, d) => s + (d.total_papers || 0), 0),
+      citations:   (useOverviewCount && ov.citations != null)
+                   ? ov.citations
+                   : list.reduce((s, d) => s + (d.total_citations || 0), 0),
     };
   });
 
   constructor() {
-    // The header's Al-Baha toggle re-fetches the cards (and collapses any open
-    // department, whose numbers change with the filter). Runs once on init too.
+    // The header's Al-Baha toggle re-fetches both the cards AND the
+    // university-wide overview totals in lockstep (and collapses any open
+    // department, whose numbers change with the filter) -- otherwise the
+    // header row would freeze on whichever affiliation state was active at
+    // component construction while the cards below kept moving. Runs once
+    // on init too.
     effect(() => {
-      this.affiliation.albahaOnly();
-      untracked(() => { this.expandedId.set(null); this.refresh(); });
-    });
-    this.api.getOverview().subscribe({
-      next: (r: any) => {
-        const n = r?.totals?.researchers;
-        if (typeof n === 'number') this.headcount.set(n);
-      },
-      error: () => { /* fall back to the card sum */ },
+      const albahaOnly = this.affiliation.albahaOnly();
+      untracked(() => {
+        this.expandedId.set(null);
+        this.refresh();
+        this.api.getOverview(undefined, albahaOnly).subscribe({
+          next: (r: any) => {
+            const t = r?.totals || {};
+            this.overviewTotals.set({
+              researchers: typeof t.researchers === 'number' ? t.researchers : null,
+              papers:      typeof t.papers === 'number' ? t.papers : null,
+              citations:   typeof t.citations === 'number' ? t.citations : null,
+            });
+          },
+          error: () => { /* fall back to the card sum */ },
+        });
+      });
     });
   }
 
