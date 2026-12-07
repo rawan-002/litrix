@@ -30,6 +30,49 @@ const SUCCEEDED_JOB = (jobId: number, suggestedAuthorOrder: number | null = 2) =
   },
 });
 
+// Contract test fixture -- the LITERAL JSON text of a real
+// POST /api/paper-metadata/jobs/ response, captured by calling the actual
+// paper_metadata_views.create_job() view via Django's RequestFactory with
+// ONLY the external CrossRef/OpenAlex HTTP call mocked (see
+// backend/analytics/tests/test_paper_metadata_inline_processing.py, which
+// exercises the same view). Kept as a JSON STRING and JSON.parse()'d
+// below -- not a hand-built object literal like SUCCEEDED_JOB() above --
+// specifically so this test fails the way production did (2026-12) if
+// paper_metadata_job_queue._row_to_job() ever again hands back "result"
+// as a JSON-encoded string instead of a parsed object: HttpTestingController's
+// flush() of a hand-built JS object can never reproduce that, since it
+// skips the real wire-serialize/parse round trip entirely.
+const REAL_CREATE_JOB_RESPONSE_JSON = `{
+  "jobId": 1336,
+  "doi": "10.9999/test-contract-fixture-1",
+  "status": "SUCCEEDED",
+  "attempts": 1,
+  "maxAttempts": 5,
+  "errorCode": null,
+  "errorMessage": null,
+  "result": {
+    "doi": "10.9999/test-contract-fixture-1",
+    "issn": ["1234-5678"],
+    "type": "journal-article",
+    "year": 2024,
+    "source": "CrossRef",
+    "authors": [
+      {"name": "A. Author", "orcid": null, "affiliation": null},
+      {"name": "B. Author", "orcid": "0000-0001-1111-1111", "affiliation": "Al-Baha University"}
+    ],
+    "journal": "Journal of Examples",
+    "abstract": "An abstract.",
+    "publisher": "Example Press",
+    "paper_title": "A Study of Contract Fixtures",
+    "field_sources": {"year": "CrossRef", "paper_title": "CrossRef"}
+  },
+  "providerUsed": "CrossRef",
+  "createdAt": "2026-12-07T17:56:22.983836+00:00",
+  "startedAt": "2026-12-07T17:56:22.992053+00:00",
+  "completedAt": "2026-12-07T17:56:22.992791+00:00",
+  "suggestedAuthorOrder": null
+}`;
+
 describe('AddPaperByDoiDialogComponent', () => {
   let httpMock: HttpTestingController;
 
@@ -102,6 +145,30 @@ describe('AddPaperByDoiDialogComponent', () => {
     expect(c.isClaim()).toBe(false);
     expect(c.metadataAuthors().length).toBe(2);
     expect(c.isSelectedOrder(2)).toBe(true);
+    expect(c.canSubmit()).toBe(true);
+  });
+
+  it('a NEW submission parses the real backend response contract (recorded, not hand-built), extra fields and all', async () => {
+    const fixture = TestBed.createComponent(AddPaperByDoiDialogComponent);
+    const c = fixture.componentInstance;
+    c.openDialog();
+    c.doiInput.set('10.9999/test-contract-fixture-1');
+    c.submitDoi();
+
+    httpMock.expectOne(`${SUBMISSIONS_BASE}/check-doi/?doi=10.9999%2Ftest-contract-fixture-1`)
+      .flush({ doi: '10.9999/test-contract-fixture-1', existingPaper: null });
+    await settle();
+
+    httpMock.expectOne(`${METADATA_BASE}/jobs/`).flush(JSON.parse(REAL_CREATE_JOB_RESPONSE_JSON));
+    await settle();
+
+    expect(c.step()).toBe('preview');
+    expect(c.metadataJob()?.result?.paper_title).toBe('A Study of Contract Fixtures');
+    expect(c.metadataAuthors().length).toBe(2);
+    expect(c.metadataAuthors()[1].orcid).toBe('0000-0001-1111-1111');
+    expect(c.canSubmit()).toBe(false);
+
+    c.selectAuthorOrder(2);
     expect(c.canSubmit()).toBe(true);
   });
 

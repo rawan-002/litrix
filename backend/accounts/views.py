@@ -13,6 +13,8 @@ from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from json_utils import as_json
+
 logger = logging.getLogger(__name__)
 
 from .common import audit
@@ -1558,6 +1560,10 @@ def list_audit_log(request):
         ''', params)
         cols = [c[0] for c in cur.description]
         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        for row in rows:
+            # Same raw-cursor jsonb-as-str footgun as everywhere else --
+            # see json_utils.as_json().
+            row['Metadata'] = as_json(row['Metadata'], default={})
     return Response({'logs': rows})
 
 

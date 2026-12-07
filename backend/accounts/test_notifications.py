@@ -464,6 +464,28 @@ def main():
           f"error={t12_error}")
 
     # ------------------------------------------------------------------
+    # Test 13 (regression -- raw-cursor jsonb-as-str footgun,
+    # json_utils.as_json()): list_notifications()'s "Metadata" field must
+    # be a real dict in the actual DRF response, not a JSON-encoded
+    # string -- the exact bug that silently broke the target_url deep
+    # link (notifications.component.ts's `n.Metadata?.target_url` is
+    # always undefined on a string).
+    # ------------------------------------------------------------------
+    u13 = create_user()
+    notif.create_notification(cur, 1, u13, 'invitation_accepted', 'Deep link', 'msg', target_url='/me')
+    conn.commit()
+    req13 = make_request(rf, '/api/auth/notifications/', FakeUser(u13, 1))
+    resp13 = views.list_notifications(req13)
+    row13 = next((n for n in resp13.data['notifications'] if n['Title'] == 'Deep link'), None)
+    t13_pass = (
+        row13 is not None and isinstance(row13['Metadata'], dict)
+        and row13['Metadata'].get('target_url') == '/me'
+    )
+    results['13_list_notifications_metadata_is_a_real_dict'] = t13_pass
+    print(f"\nTest 13 (list_notifications Metadata is a real dict): "
+          f"metadata={row13['Metadata'] if row13 else None!r} -> {'PASS' if t13_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
     # Cleanup.
     # ------------------------------------------------------------------
     print("\n=== Cleanup ===")

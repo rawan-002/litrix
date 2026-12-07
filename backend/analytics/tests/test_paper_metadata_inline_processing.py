@@ -448,6 +448,46 @@ def main():
     conn.commit()
 
     # ------------------------------------------------------------------
+    # Test 9 (regression -- raw-cursor jsonb-as-str footgun,
+    # json_utils.as_json()): a real production bug had Job.to_dict()'s
+    # "result" field come back as a JSON-encoded STRING, not a dict, in
+    # the ACTUAL DRF response -- every "successful metadata job" response
+    # was double-JSON-encoded, breaking any frontend field access (e.g.
+    # `result.paper_title`) despite the job genuinely succeeding with full
+    # data. complete_job_success() never RETURNING the row it just wrote,
+    # the response is always built from a FRESH SELECT via
+    # get_job_for_tenant()/_row_to_job() -- so this only reproduces
+    # end-to-end through the real views, never from the in-memory dict
+    # the test handed to the mocked provider. Covers both create_job()
+    # (Test 1's own path) AND get_job() (a later GET on the same job).
+    # ------------------------------------------------------------------
+    user9 = create_user(tenant_a)
+    doi9 = f"{MARKER_DOI_PREFIX}t9"
+    fake9 = dict(FAKE_RESULT_TEMPLATE, doi=normalize_doi(doi9))
+    with patch.object(svc, 'paper_metadata_by_doi', return_value=fake9):
+        req = make_request(rf, '/api/paper-metadata/jobs/', {'doi': doi9}, FakeUser(user9, tenant_a))
+        resp9_create = views.create_job(req)
+    if resp9_create.status_code == 202:
+        created_job_ids.append(resp9_create.data['jobId']) if resp9_create.data['jobId'] not in created_job_ids else None
+
+    job9_id = resp9_create.data.get('jobId')
+    req = make_get_request(rf, f'/api/paper-metadata/jobs/{job9_id}/', {}, FakeUser(user9, tenant_a))
+    resp9_get = views.get_job(req, job9_id)
+
+    t9_pass = (
+        resp9_create.status_code == 202
+        and isinstance(resp9_create.data.get('result'), dict)
+        and resp9_create.data['result'].get('paper_title') == fake9['paper_title']
+        and resp9_get.status_code == 200
+        and isinstance(resp9_get.data.get('result'), dict)
+        and resp9_get.data['result'].get('paper_title') == fake9['paper_title']
+    )
+    results['9_result_is_a_real_dict_not_a_json_string_create_and_get'] = t9_pass
+    print(f"\nTest 9 (result is a real dict, not a JSON string): "
+          f"create.result_type={type(resp9_create.data.get('result')).__name__} "
+          f"get.result_type={type(resp9_get.data.get('result')).__name__} -> {'PASS' if t9_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
     # Cleanup (by captured IDs, strict FK order).
     # ------------------------------------------------------------------
     print("\n=== Cleanup (by captured IDs) ===")

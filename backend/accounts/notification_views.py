@@ -3,6 +3,7 @@ from django.db import connection
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from json_utils import as_json
 from .notification_helpers import NOT_EXPIRED_SQL
 
 
@@ -24,6 +25,11 @@ def list_notifications(request):
         ''', params)
         cols = [c[0] for c in cur.description]
         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        for row in rows:
+            # Metadata (which holds e.g. target_url for the deep link) --
+            # same raw-cursor jsonb-as-str footgun as everywhere else, see
+            # json_utils.as_json().
+            row['Metadata'] = as_json(row['Metadata'], default={})
         cur.execute(
             f'SELECT COUNT(*) FROM "Notification" '
             f'WHERE "UserID" = %s AND "IsRead" = FALSE AND {NOT_EXPIRED_SQL}',

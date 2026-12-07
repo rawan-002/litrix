@@ -28,6 +28,8 @@ import json
 from dataclasses import dataclass
 from typing import Optional
 
+from json_utils import as_json
+
 STATUS_QUEUED = "QUEUED"
 STATUS_RUNNING = "RUNNING"
 STATUS_SUCCEEDED = "SUCCEEDED"
@@ -97,7 +99,17 @@ class Job:
 def _row_to_job(row) -> Optional[Job]:
     if row is None:
         return None
-    return Job(*row)
+    vals = list(row)
+    idx = JOB_COLUMNS.index("ResultPayload")
+    # Django's raw cursor (unlike psycopg2.connect() directly) sometimes
+    # hands back this jsonb column as a JSON-encoded str instead of an
+    # already-parsed dict -- see json_utils.as_json(). Left unnormalized,
+    # Job.to_dict()'s "result" field double-encodes in every API response
+    # for a successful job (this was the real cause of a production "We
+    # couldn't read this paper's title" report for a DOI whose provider
+    # data was actually complete).
+    vals[idx] = as_json(vals[idx])
+    return Job(*vals)
 
 
 def compute_backoff_seconds(attempts: int) -> int:
