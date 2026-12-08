@@ -107,7 +107,7 @@ def main():
         conn.commit()
         return uid
 
-    def create_existing_paper(title, pub_year, doi, author_name_raw, tenant_id):
+    def create_existing_paper(title, pub_year, doi, author_name_raw, tenant_id, author_user_id=None):
         cur.execute('''
             INSERT INTO "ResearchPaper" ("TenantID", "Title", "PubYear", "DOI", "Source")
             VALUES (%s, %s, %s, %s, 'Scholar') RETURNING "PaperID"
@@ -115,11 +115,24 @@ def main():
         paper_id = cur.fetchone()[0]
         created_paper_ids.append(paper_id)
         cur.execute('''
-            INSERT INTO "Authors" ("PaperID", "AuthorOrder", "AuthorNameRaw")
-            VALUES (%s, NULL, %s)
-        ''', (paper_id, author_name_raw))
+            INSERT INTO "Authors" ("PaperID", "AuthorOrder", "AuthorNameRaw", "UserID")
+            VALUES (%s, NULL, %s, %s)
+        ''', (paper_id, author_name_raw, author_user_id))
         conn.commit()
         return paper_id
+
+    def create_user_with_names(tenant_id, scholar_display_name, first_name, last_name):
+        _counter[0] += 1
+        n = _counter[0]
+        cur.execute('''
+            INSERT INTO "Users" ("ScholarDisplayName", "FirstName", "LastName", "UserType",
+                                  "Litrix_ID", "TenantID")
+            VALUES (%s, %s, %s, 'Researcher', %s, %s) RETURNING "UserID"
+        ''', (scholar_display_name, first_name, last_name, f"Lit-DOICFT{n:03d}", tenant_id))
+        uid = cur.fetchone()[0]
+        created_user_ids.append(uid)
+        conn.commit()
+        return uid
 
     def paper_verification_source(paper_id):
         cur.execute('SELECT "VerificationSource" FROM "ResearchPaper" WHERE "PaperID" = %s', (paper_id,))
@@ -217,6 +230,43 @@ def main():
         and audit_count('paper.doi_identity_conflict_flagged', existing3) == 0
     )
     results['3_consistent_metadata_never_flags_existing_paper'] = t3_pass
+
+    # ------------------------------------------------------------------
+    # Test 4 (2026-12-08 hotfix): a linked user's ScholarDisplayName is
+    # the actual publication-credited name, while FirstName/LastName is
+    # a different, non-matching name (standing in for a self-registered
+    # profile spelling, or literal Arabic script, that would never match
+    # the real DOI) -- the match must be confirmed via ScholarDisplayName
+    # alone, proving the raw FirstName/LastName concatenation this
+    # hotfix removed is no longer feeding noise into the author-overlap
+    # leg. AuthorNameRaw is deliberately empty -- the match relies
+    # entirely on the linked user's resolved display name.
+    # ------------------------------------------------------------------
+    user4 = create_user_with_names(tenant_a, "Moez Krichen", "أحمد", "الغامدي")
+    doi4 = f"{MARKER_DOI_PREFIX}t4"
+    ndoi4 = normalize_doi(doi4)
+    shared_title4 = f"{MARKER} ScholarDisplayName Takes Precedence Over Profile Name"
+    existing4 = create_existing_paper(shared_title4, 2024, ndoi4, None, tenant_a,
+                                       author_user_id=user4)
+    fresh4 = {
+        "paper_title": shared_title4, "journal": "Journal of Examples", "issn": [],
+        "publisher": "Example Press", "year": 2024, "type": "journal-article",
+        "authors": [{"name": "Moez Krichen", "orcid": None, "affiliation": None}],
+        "abstract": "An abstract.", "field_sources": {}, "source": "CrossRef", "doi": ndoi4,
+    }
+    with patch.object(svc, 'paper_metadata_by_doi', return_value=fresh4):
+        req = make_request(rf, '/api/paper-metadata/jobs/', {'doi': doi4}, FakeUser(user4, tenant_a))
+        resp4 = views.create_job(req)
+    if resp4.status_code == 202 and resp4.data.get('jobId') is not None:
+        created_job_ids.append(resp4.data['jobId'])
+
+    t4_pass = (
+        resp4.status_code == 202
+        and resp4.data.get('doiConflict') is False
+        and paper_verification_source(existing4) is None
+        and audit_count('paper.doi_identity_conflict_flagged', existing4) == 0
+    )
+    results['4_scholar_display_name_used_instead_of_raw_first_last_name'] = t4_pass
 
     print("\n=== RESULTS ===")
     print(json.dumps(results, indent=2))

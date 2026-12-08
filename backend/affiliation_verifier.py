@@ -52,6 +52,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from analytics.display_name import decode_linked_user_display_names  # noqa: E402
 from doi_pipeline.identity_match import doi_identity_match  # noqa: E402
 from doi_pipeline.normalize import normalize_doi, title_tokens  # noqa: E402
 
@@ -1501,22 +1502,27 @@ def fetch_pending_papers(
             -- Combined raw-author evidence for resolve_doi_by_title()'s
             -- author-overlap gate (2026-12-07 hardening): the Scholar
             -- scraper's own raw string, PLUS Authors.AuthorNameRaw (often
-            -- the same unsplit string -- see PaperID 5973), PLUS any
-            -- already-linked Users' real names. Any of the three being
-            -- empty/absent is fine; doi_identity_match()'s
-            -- split_author_list() tolerates stray separators from an
-            -- empty piece.
+            -- the same unsplit string -- see PaperID 5973). Any linked
+            -- Users' real display names are added separately in Python
+            -- below (2026-12-08 hotfix) -- never a raw FirstName/LastName
+            -- concatenation; see decode_linked_user_display_names()'s own
+            -- docstring for why that fed evidence-free noise into the
+            -- author-overlap leg. Either source being empty/absent is
+            -- fine; doi_identity_match()'s split_author_list() tolerates
+            -- stray separators from an empty piece.
             TRIM(
                 COALESCE(rp."RawData_Log"->>'authors', '') || ' | ' ||
                 COALESCE((SELECT string_agg(DISTINCT a."AuthorNameRaw", ' | ')
                           FROM "Authors" a WHERE a."PaperID" = rp."PaperID"
                           AND a."AuthorNameRaw" IS NOT NULL AND a."AuthorNameRaw" <> ''), '')
-                || ' | ' ||
-                COALESCE((SELECT string_agg(DISTINCT TRIM(COALESCE(u."FirstName", '') ||
-                                                           ' ' || COALESCE(u."LastName", '')), ' | ')
-                          FROM "Authors" a2 JOIN "Users" u ON u."UserID" = a2."UserID"
-                          WHERE a2."PaperID" = rp."PaperID"), '')
-            ) AS authors_raw
+            ) AS authors_raw_text,
+            COALESCE((SELECT string_agg(
+                          DISTINCT COALESCE(u."ScholarDisplayName", '') || chr(31) ||
+                                   COALESCE(u."FirstName", '') || chr(31) ||
+                                   COALESCE(u."LastName", ''),
+                          chr(30))
+                      FROM "Authors" a2 JOIN "Users" u ON u."UserID" = a2."UserID"
+                      WHERE a2."PaperID" = rp."PaperID"), '') AS linked_users_encoded
         FROM "ResearchPaper" rp
         WHERE {' AND '.join(where)}
         ORDER BY
@@ -1528,7 +1534,11 @@ def fetch_pending_papers(
 
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(sql, params)
-        return list(cur.fetchall())
+        rows = list(cur.fetchall())
+    for row in rows:
+        linked_names = decode_linked_user_display_names(row.pop('linked_users_encoded'))
+        row['authors_raw'] = (row.pop('authors_raw_text') or '') + ' | ' + ' | '.join(linked_names)
+    return rows
 
 
 def update_paper_verification(

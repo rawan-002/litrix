@@ -87,6 +87,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
 import psycopg2  # noqa: E402
 
 from litrix_db import setup_utf8_stdout  # noqa: E402
+from analytics.display_name import decode_linked_user_display_names  # noqa: E402
 from doi_pipeline.identity_match import (  # noqa: E402
     TITLE_JACCARD_MIN,
     YEAR_DIFF_MAX,
@@ -122,16 +123,18 @@ def fetch_target_papers(conn, limit=None):
         SELECT
             rp."PaperID", rp."Title", rp."DOI", rp."PubYear", rp."Source",
             rp."DoiResolvedBy", rp."AffiliationVerified",
-            TRIM(
-                COALESCE((SELECT string_agg(DISTINCT a."AuthorNameRaw", ' | ')
-                          FROM "Authors" a WHERE a."PaperID" = rp."PaperID"
-                          AND a."AuthorNameRaw" IS NOT NULL AND a."AuthorNameRaw" <> ''), '')
-                || ' | ' ||
-                COALESCE((SELECT string_agg(DISTINCT TRIM(COALESCE(u."FirstName", '') ||
-                                                           ' ' || COALESCE(u."LastName", '')), ' | ')
-                          FROM "Authors" a2 JOIN "Users" u ON u."UserID" = a2."UserID"
-                          WHERE a2."PaperID" = rp."PaperID"), '')
-            ) AS authors_raw,
+            COALESCE((SELECT string_agg(DISTINCT a."AuthorNameRaw", ' | ')
+                      FROM "Authors" a WHERE a."PaperID" = rp."PaperID"
+                      AND a."AuthorNameRaw" IS NOT NULL AND a."AuthorNameRaw" <> ''), '')
+                AS authors_raw_text,
+            COALESCE((SELECT string_agg(
+                          DISTINCT COALESCE(u."ScholarDisplayName", '') || chr(31) ||
+                                   COALESCE(u."FirstName", '') || chr(31) ||
+                                   COALESCE(u."LastName", ''),
+                          chr(30))
+                      FROM "Authors" a2 JOIN "Users" u ON u."UserID" = a2."UserID"
+                      WHERE a2."PaperID" = rp."PaperID"), '')
+                AS linked_users_encoded,
             EXISTS (
                 SELECT 1 FROM "Authors" a4 WHERE a4."PaperID" = rp."PaperID"
                 AND (a4."AuthorOrder" IS NULL
@@ -147,7 +150,14 @@ def fetch_target_papers(conn, limit=None):
     with conn.cursor() as cur:
         cur.execute(sql)
         cols = [c[0] for c in cur.description]
-        return [dict(zip(cols, row)) for row in cur.fetchall()]
+        rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+    for row in rows:
+        # 2026-12-08 hotfix: never feed a raw, un-filtered FirstName/
+        # LastName concatenation into the author-overlap leg -- see
+        # decode_linked_user_display_names()'s own docstring.
+        linked_names = decode_linked_user_display_names(row.pop('linked_users_encoded'))
+        row['authors_raw'] = (row.pop('authors_raw_text') or '') + ' | ' + ' | '.join(linked_names)
+    return rows
 
 
 def fetch_openalex_batch(dois):

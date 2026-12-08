@@ -54,6 +54,22 @@ class SplitAuthorListTests(unittest.TestCase):
         self.assertEqual(split_author_list(None), [])
         self.assertEqual(split_author_list(''), [])
 
+    def test_merges_surname_comma_initials_order(self):
+        # 2026-12-08 hotfix: "Krichen, M." must not become two bogus
+        # authors ("Krichen" with no initial, and a bare "M.").
+        self.assertEqual(
+            split_author_list("Krichen, M., Alghamdi, A."),
+            ["M. Krichen", "A. Alghamdi"],
+        )
+
+    def test_does_not_merge_two_ordinary_names(self):
+        # Neither side of the comma looks like an initials blob -- no
+        # merge should happen.
+        self.assertEqual(
+            split_author_list("John Smith, Jane Doe"),
+            ["John Smith", "Jane Doe"],
+        )
+
 
 class ParseNameTests(unittest.TestCase):
     def test_given_and_family(self):
@@ -61,14 +77,22 @@ class ParseNameTests(unittest.TestCase):
 
     def test_honorific_dropped_not_mistaken_for_initial(self):
         # "Dr. D. Haripriya": "dr" is stripped as a honorific, leaving
-        # "haripriya" as the only usable token -- no initial available.
-        self.assertEqual(parse_name("Dr. Haripriya"), ('', 'haripriya'))
+        # "d" as the given-name initial and "haripriya" as the surname.
+        self.assertEqual(parse_name("Dr. D. Haripriya"), ('d', 'haripriya'))
 
-    def test_single_letter_initial_too_short_for_name_tokens(self):
-        # "A." alone is a single character -- name_tokens()'s own >=2-char
-        # rule (shared with author_surname()) excludes it, so only the
-        # surname survives and no initial is available.
-        self.assertEqual(parse_name("A. Deepak"), ('', 'deepak'))
+    def test_single_letter_initial_is_kept(self):
+        # 2026-12-08 hotfix: a single-letter given-name initial ("A.")
+        # must survive -- it is real given-name evidence, not noise.
+        self.assertEqual(parse_name("A. Deepak"), ('a', 'deepak'))
+
+    def test_bare_initials_style_name_keeps_initial(self):
+        self.assertEqual(parse_name("M Krichen"), ('m', 'krichen'))
+
+    def test_multi_letter_initials_blob_uses_only_first_letter(self):
+        # "AB Hassanat" -- "AB" is a compressed "A. B." -- only the first
+        # letter is ever used as the comparison initial.
+        self.assertEqual(parse_name("AB Hassanat"), ('a', 'hassanat'))
+        self.assertEqual(parse_name("MI Krichen"), ('m', 'krichen'))
 
     def test_bare_surname_no_initial(self):
         self.assertEqual(parse_name("Ghaly"), ('', 'ghaly'))
@@ -116,6 +140,33 @@ class AuthorListsOverlapTests(unittest.TestCase):
         candidate_both_match = ["John Smith", "Jane Doe"]
         self.assertFalse(author_lists_overlap(our_raw, candidate_one_match))
         self.assertTrue(author_lists_overlap(our_raw, candidate_both_match))
+
+    def test_dedup_prevents_duplicate_evidence_from_inflating_required_overlap(self):
+        # 2026-12-08 hotfix: the SAME real author appearing twice in
+        # our_raw (e.g. once via AuthorNameRaw text, once via a
+        # separately-concatenated linked-user name) must not inflate
+        # len(ours) to 2 and wrongly demand >=2 matches -- deduplicated,
+        # this is a genuine single-author list (>=1 match required).
+        our_raw = "John Smith, John Smith"
+        candidate = ["John Smith", "Other Person", "Another Person"]
+        self.assertTrue(author_lists_overlap(our_raw, candidate))
+
+    def test_scholar_initials_style_list_matches_full_openalex_names(self):
+        # 2026-12-08 production hotfix case: Scholar's compressed
+        # "INITIALS SURNAME" list (truncated with "...") against
+        # OpenAlex's real full names.
+        our_raw = "AB Hassanat, AA Alkasasbeh, E Alkafaween, O Lasassmeh, ..."
+        candidate = [
+            "Ahmad B. Hassanat", "Ahmad A. Alkasasbeh", "Esra Alkafaween",
+            "Omar Lasassmeh", "Khalid Al-Shamaileh",
+        ]
+        self.assertTrue(author_lists_overlap(our_raw, candidate))
+
+    def test_single_initial_matches_full_given_name(self):
+        self.assertTrue(author_lists_overlap("M Krichen", ["Moez Krichen"]))
+
+    def test_same_surname_different_initial_is_a_different_person(self):
+        self.assertFalse(author_lists_overlap("A Alghamdi", ["K Alghamdi"]))
 
 
 class DoiIdentityMatchTests(unittest.TestCase):

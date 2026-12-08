@@ -45,7 +45,7 @@ from doi_pipeline.normalize import normalize_doi, title_token_jaccard  # noqa: E
 
 from . import import_provenance
 from . import paper_metadata_job_queue as job_queue
-from .display_name import resolve_display_name
+from .display_name import FIELD_SEP, RECORD_SEP, decode_linked_user_display_names, resolve_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -372,16 +372,24 @@ def detect_doi_identity_conflict(cur, normalized_doi, fresh_payload):
         SELECT
             COALESCE((SELECT string_agg(DISTINCT a."AuthorNameRaw", ' | ')
                       FROM "Authors" a WHERE a."PaperID" = %s
-                      AND a."AuthorNameRaw" IS NOT NULL AND a."AuthorNameRaw" <> ''), '')
-            || ' | ' ||
-            COALESCE((SELECT string_agg(DISTINCT TRIM(COALESCE(u."FirstName", '') ||
-                                                       ' ' || COALESCE(u."LastName", '')), ' | ')
+                      AND a."AuthorNameRaw" IS NOT NULL AND a."AuthorNameRaw" <> ''), '') AS authors_raw_text,
+            COALESCE((SELECT string_agg(
+                          DISTINCT COALESCE(u."ScholarDisplayName", '') || %s ||
+                                   COALESCE(u."FirstName", '') || %s ||
+                                   COALESCE(u."LastName", ''),
+                          %s)
                       FROM "Authors" a2 JOIN "Users" u ON u."UserID" = a2."UserID"
-                      WHERE a2."PaperID" = %s), '')
+                      WHERE a2."PaperID" = %s), '') AS linked_users_encoded
         ''',
-        (existing_paper_id, existing_paper_id),
+        (existing_paper_id, FIELD_SEP, FIELD_SEP, RECORD_SEP, existing_paper_id),
     )
-    existing_authors_raw = cur.fetchone()[0]
+    authors_raw_text, linked_users_encoded = cur.fetchone()
+    # 2026-12-08 hotfix: never feed a raw, un-filtered FirstName/LastName
+    # concatenation into the author-overlap leg -- see
+    # decode_linked_user_display_names()'s own docstring for why that was
+    # inflating len(ours) with evidence that can never match.
+    linked_names = decode_linked_user_display_names(linked_users_encoded)
+    existing_authors_raw = (authors_raw_text or '') + ' | ' + ' | '.join(linked_names)
 
     fresh_payload = fresh_payload or {}
     fresh_title = fresh_payload.get("paper_title")

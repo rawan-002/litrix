@@ -697,7 +697,7 @@ class ResolveDoiByTitleHardeningTests(unittest.TestCase):
         mock_get.side_effect = [
             _FakeResponse(200, _crossref_payload([
                 _crossref_item('10.1234/real-match', self.SHARED_TITLE, 2024,
-                                ['Mahmoud Ghaly', 'Deepak']),
+                                ['Mahmoud Ghaly', 'A. Deepak']),
             ])),
         ]
         doi, via, skip_reason = av.resolve_doi_by_title(
