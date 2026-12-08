@@ -119,6 +119,13 @@ def normalize_author(text: Optional[str]) -> str:
     return _WS_RE.sub(' ', t.lower()).strip()
 
 
+def name_tokens(text: Optional[str]) -> list:
+    """Alphabetic-run tokens (>=2 chars each) from a normalized name
+    string, in order -- the shared primitive behind author_surname() and
+    doi_pipeline.identity_match.parse_name() (2026-12-07)."""
+    return _NAME_TOKEN_RE.findall(normalize_author(text))
+
+
 def author_surname(name: Optional[str]) -> str:
     """Crude but conservative: the last Latin alphabetic token (>=2 chars)
     in the normalized name, e.g. 'Saad Alqithami' -> 'alqithami'. Surnames
@@ -127,7 +134,7 @@ def author_surname(name: Optional[str]) -> str:
     our own scraped data (e.g. 'Mohammed' vs 'Mohamed' vs 'Muhammad').
     Returns '' if no usable token is found.
     """
-    toks = _NAME_TOKEN_RE.findall(normalize_author(name))
+    toks = name_tokens(name)
     return toks[-1] if toks else ''
 
 

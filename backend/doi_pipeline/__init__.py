@@ -16,7 +16,15 @@ may happen.
 See resolver.py for the decision pipeline (AUTO_MATCH / REVIEW / REJECT)
 and normalize.py for the string-normalization primitives it is built on.
 """
+from .identity_match import (
+    author_lists_overlap,
+    doi_identity_match,
+    parse_name,
+    split_author_list,
+)
 from .normalize import (
+    author_surname,
+    name_tokens,
     normalize_author,
     normalize_doi,
     normalize_pages,
@@ -42,8 +50,10 @@ from .resolver import (
 __all__ = [
     "normalize_title", "normalize_author", "normalize_doi", "normalize_venue",
     "normalize_pages", "title_tokens", "title_token_jaccard",
+    "author_surname", "name_tokens",
     "PaperInput", "CandidateInput", "ResolverResult",
     "resolve", "check_duplicate_doi",
     "AUTO_MATCH", "REVIEW", "REJECT",
     "AUTO_MATCH_THRESHOLD", "REVIEW_THRESHOLD", "DISAGREEMENT_REVIEW_FLOOR",
+    "doi_identity_match", "author_lists_overlap", "parse_name", "split_author_list",
 ]

@@ -1,0 +1,164 @@
+"""Unit tests for doi_pipeline/identity_match.py -- pure functions, no I/O.
+
+Covers the shared DOI-identity matching rule (2026-12-07) used by
+affiliation_verifier.py::resolve_doi_by_title(), paper_submission_service.
+detect_doi_identity_conflict(), and audit_doi_identity_network.py.
+
+Run directly:
+    python backend/doi_pipeline/tests/test_identity_match.py
+Or via pytest (if installed):
+    python -m pytest backend/doi_pipeline/tests -q
+"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # doi_pipeline/
+
+from identity_match import (  # noqa: E402
+    author_lists_overlap,
+    doi_identity_match,
+    parse_name,
+    split_author_list,
+)
+
+SHAHRAKI_ET_AL = ["Reza Shahraki", "Amin Abbasi", "Alex Taherkordi", "Caroline Jurcut"]
+
+# The real PaperID 5973 shape -- one unsplit, numbered Scholar author
+# string (quoted verbatim in the production bug report).
+PAPERID_5973_AUTHORS_RAW = (
+    "DAS 1Dr. D. Haripriya, 2Mahmoud Abou Ghaly, 3A. Deepak, 4Kamal Sharma"
+)
+
+
+class SplitAuthorListTests(unittest.TestCase):
+    def test_strips_leading_numbering_fused_and_spaced(self):
+        self.assertEqual(
+            split_author_list("1Dr. D. Haripriya, 2Mahmoud Abou Ghaly"),
+            ["Dr. D. Haripriya", "Mahmoud Abou Ghaly"],
+        )
+
+    def test_drops_bare_truncation_marker_piece(self):
+        self.assertEqual(
+            split_author_list("John Smith, Jane Doe, ..."),
+            ["John Smith", "Jane Doe"],
+        )
+
+    def test_strips_trailing_ellipsis_fused_onto_last_piece(self):
+        self.assertEqual(
+            split_author_list("John Smith, Jane Doe..."),
+            ["John Smith", "Jane Doe"],
+        )
+
+    def test_empty_or_none_is_empty_list(self):
+        self.assertEqual(split_author_list(None), [])
+        self.assertEqual(split_author_list(''), [])
+
+
+class ParseNameTests(unittest.TestCase):
+    def test_given_and_family(self):
+        self.assertEqual(parse_name("John Smith"), ('j', 'smith'))
+
+    def test_honorific_dropped_not_mistaken_for_initial(self):
+        # "Dr. D. Haripriya": "dr" is stripped as a honorific, leaving
+        # "haripriya" as the only usable token -- no initial available.
+        self.assertEqual(parse_name("Dr. Haripriya"), ('', 'haripriya'))
+
+    def test_single_letter_initial_too_short_for_name_tokens(self):
+        # "A." alone is a single character -- name_tokens()'s own >=2-char
+        # rule (shared with author_surname()) excludes it, so only the
+        # surname survives and no initial is available.
+        self.assertEqual(parse_name("A. Deepak"), ('', 'deepak'))
+
+    def test_bare_surname_no_initial(self):
+        self.assertEqual(parse_name("Ghaly"), ('', 'ghaly'))
+
+    def test_unparseable_is_empty(self):
+        self.assertEqual(parse_name("123"), ('', ''))
+
+
+class AuthorListsOverlapTests(unittest.TestCase):
+    def test_paperid_5973_shares_zero_authors_with_unrelated_paper(self):
+        # The exact production case: must fail, 0 of 4.
+        self.assertFalse(author_lists_overlap(PAPERID_5973_AUTHORS_RAW, SHAHRAKI_ET_AL))
+
+    def test_true_match_with_scholar_list_truncated_by_ellipsis(self):
+        # Scholar only shows 2 of the paper's 4 real authors, truncated --
+        # both shown names DO appear among the DOI's real authorships.
+        our_raw = "John Smith, Jane Doe, ..."
+        candidate = ["John Smith", "Jane Doe", "Extra Author", "Another One"]
+        self.assertTrue(author_lists_overlap(our_raw, candidate))
+
+    def test_same_title_different_paper_sharing_only_one_coincidental_name(self):
+        # 3-author lists on both sides, only the first author coincides
+        # (same name, same initial) -- 1 match is below the >=2 floor.
+        our_raw = "Ahmed Alghamdi, Mohammed Saad, Khalid Nasser"
+        candidate = ["Ahmed Alghamdi", "Faisal Omar", "Nora Qasim"]
+        self.assertFalse(author_lists_overlap(our_raw, candidate))
+
+    def test_single_author_matching_surname_and_initial(self):
+        self.assertTrue(author_lists_overlap("Ahmed Alghamdi", ["Ahmed Alghamdi"]))
+
+    def test_single_author_same_surname_different_initial_does_not_match(self):
+        # Surname alone is never enough, even in the single-author case.
+        self.assertFalse(author_lists_overlap("Ahmed Alghamdi", ["Yousef Alghamdi"]))
+
+    def test_missing_evidence_on_either_side_is_no_match(self):
+        self.assertFalse(author_lists_overlap(None, SHAHRAKI_ET_AL))
+        self.assertFalse(author_lists_overlap("Ahmed Alghamdi", []))
+        self.assertFalse(author_lists_overlap("", []))
+
+    def test_two_name_lists_require_full_overlap_not_just_fifty_percent(self):
+        # shorter_len == 2: the ">=2 matches" floor dominates over the
+        # 50% threshold (which alone would only require 1).
+        our_raw = "John Smith, Jane Doe"
+        candidate_one_match = ["John Smith", "Someone Else"]
+        candidate_both_match = ["John Smith", "Jane Doe"]
+        self.assertFalse(author_lists_overlap(our_raw, candidate_one_match))
+        self.assertTrue(author_lists_overlap(our_raw, candidate_both_match))
+
+
+class DoiIdentityMatchTests(unittest.TestCase):
+    SHARED_TITLE = 'A Deep Learning Approach For Network Traffic Classification'
+
+    def test_missing_year_on_our_side_is_no_match(self):
+        self.assertFalse(doi_identity_match(
+            self.SHARED_TITLE, None, "Ahmed Alghamdi",
+            self.SHARED_TITLE, 2022, ["Ahmed Alghamdi"],
+        ))
+
+    def test_missing_year_on_candidate_side_is_no_match(self):
+        self.assertFalse(doi_identity_match(
+            self.SHARED_TITLE, 2022, "Ahmed Alghamdi",
+            self.SHARED_TITLE, None, ["Ahmed Alghamdi"],
+        ))
+
+    def test_year_gap_too_large_is_no_match_even_with_perfect_author_overlap(self):
+        self.assertFalse(doi_identity_match(
+            self.SHARED_TITLE, 2024, "Ahmed Alghamdi",
+            self.SHARED_TITLE, 2022, ["Ahmed Alghamdi"],
+        ))
+
+    def test_low_title_similarity_is_no_match_even_with_year_and_author_evidence(self):
+        self.assertFalse(doi_identity_match(
+            "A completely unrelated paper about plant biology", 2022, "Ahmed Alghamdi",
+            self.SHARED_TITLE, 2022, ["Ahmed Alghamdi"],
+        ))
+
+    def test_genuine_match_passes_all_three_legs(self):
+        self.assertTrue(doi_identity_match(
+            self.SHARED_TITLE, 2022, "Ahmed Alghamdi, Mohammed Saad",
+            self.SHARED_TITLE, 2022, ["Ahmed Alghamdi", "Mohammed Saad"],
+        ))
+
+    def test_paperid_5973_fails_despite_matching_title_and_year(self):
+        # Isolates leg 3: title and year are made to agree on purpose, so
+        # only the zero-author-overlap leg can be the reason this fails.
+        self.assertFalse(doi_identity_match(
+            self.SHARED_TITLE, 2022, PAPERID_5973_AUTHORS_RAW,
+            self.SHARED_TITLE, 2022, SHAHRAKI_ET_AL,
+        ))
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

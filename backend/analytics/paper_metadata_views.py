@@ -44,6 +44,8 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from accounts.views import audit
+
 from . import paper_metadata_job_queue as queue
 from . import paper_metadata_service as svc
 from . import paper_submission_service as submission_svc
@@ -76,7 +78,51 @@ def _process_if_queued(job, tenant_id):
         return svc.get_job(cur, tenant_id, job.job_id)
 
 
-def _job_response_data(job, user):
+def _check_doi_conflict(job, request):
+    """DOI-identity-conflict guard (2026-12-07): once `job` SUCCEEDED with
+    real provider data, checks whether an EXISTING ResearchPaper already
+    holding this DOI looks like a DIFFERENT paper (see
+    paper_submission_service.detect_doi_identity_conflict()'s own
+    docstring) -- the researcher-facing line of defense against the same
+    contamination class a title-based DOI enrichment can cause elsewhere
+    (see affiliation_verifier.py's resolve_doi_by_title() hardening),
+    independent of whether every such root cause has been fixed yet.
+
+    Runs in its own short transaction -- same reasoning as
+    _process_if_queued() above: never hold a transaction open longer
+    than one pure-DB step needs, and this makes no network call either.
+    Writes an audit() entry (its own cursor, Django-view-layer-only -- see
+    paper_submission_service's own module docstring on the audit()/cursor
+    split) exactly once: `newlyFlagged` is only True on the specific call
+    whose UPDATE actually flagged the paper, never on a later poll of the
+    same job (detect_doi_identity_conflict()'s own UPDATE is idempotent).
+
+    Returns the conflict dict (for the response) or None."""
+    if job.status != queue.STATUS_SUCCEEDED or not job.result_payload:
+        return None
+    with transaction.atomic():
+        with connection.cursor() as cur:
+            conflict = submission_svc.detect_doi_identity_conflict(
+                cur, job.doi, job.result_payload)
+    if conflict and conflict.get('newlyFlagged'):
+        audit(
+            user_id=request.user.user_id,
+            tenant_id=request.user.tenant_id,
+            action='paper.doi_identity_conflict_flagged',
+            target_type='ResearchPaper',
+            target_id=conflict['paperId'],
+            metadata={
+                'doi': job.doi,
+                'reasons': conflict['reasons'],
+                'existingTitle': (conflict.get('existingTitle') or '')[:200],
+                'freshTitle': (conflict.get('freshTitle') or '')[:200],
+            },
+            request=request,
+        )
+    return conflict
+
+
+def _job_response_data(job, user, doi_conflict=None):
     """Shared by create_job()/get_job() below: job.to_dict() plus the
     advisory-only, NEW-path author-position suggestion for the
     REQUESTING user (`user`, not necessarily job.requested_by_user_id --
@@ -90,10 +136,18 @@ def _job_response_data(job, user):
     Phase 3.3 review fix 1: create_job() now returns this SAME shape as
     get_job() -- inline processing usually finishes within the create
     call itself (see _process_if_queued() above), so the client should
-    not need a second GET just to learn the suggestion."""
+    not need a second GET just to learn the suggestion.
+
+    `doiConflict` (2026-12-07): True when _check_doi_conflict() found the
+    DOI already belongs to an existing paper whose data contradicts the
+    fresh provider payload -- the client must treat this the same as a
+    FAILED job (refuse to offer NEW or CLAIM) and show a neutral message,
+    never the conflict detail itself (that lives only in the audit log
+    for an administrator)."""
     data = job.to_dict()
     data['suggestedAuthorOrder'] = submission_svc.compute_suggested_author_order(
         job.result_payload, getattr(user, 'orcid_id', None))
+    data['doiConflict'] = doi_conflict is not None
     return data
 
 
@@ -122,7 +176,9 @@ def create_job(request):
         return Response({'error': 'invalid_doi'}, status=http.HTTP_400_BAD_REQUEST)
 
     job = _process_if_queued(job, request.user.tenant_id)
-    return Response(_job_response_data(job, request.user), status=http.HTTP_202_ACCEPTED)
+    doi_conflict = _check_doi_conflict(job, request)
+    return Response(_job_response_data(job, request.user, doi_conflict),
+                     status=http.HTTP_202_ACCEPTED)
 
 
 # GET /api/paper-metadata/jobs/<int:job_id>/
@@ -144,4 +200,5 @@ def get_job(request, job_id: int):
         return Response({'error': 'not_found'}, status=http.HTTP_404_NOT_FOUND)
 
     job = _process_if_queued(job, request.user.tenant_id)
-    return Response(_job_response_data(job, request.user))
+    doi_conflict = _check_doi_conflict(job, request)
+    return Response(_job_response_data(job, request.user, doi_conflict))

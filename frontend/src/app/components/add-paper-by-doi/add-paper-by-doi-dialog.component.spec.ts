@@ -328,6 +328,28 @@ describe('AddPaperByDoiDialogComponent', () => {
     expect(c.errorMessage()).toContain("couldn't find");
   });
 
+  it('a job with doiConflict=true returns to input with the neutral conflict message, never preview', async () => {
+    const fixture = TestBed.createComponent(AddPaperByDoiDialogComponent);
+    const c = fixture.componentInstance;
+    c.openDialog();
+    c.doiInput.set('10.1/conflict');
+    c.submitDoi();
+
+    httpMock.expectOne(`${SUBMISSIONS_BASE}/check-doi/?doi=10.1%2Fconflict`)
+      .flush({ doi: '10.1/conflict', existingPaper: null });
+    await settle();
+
+    httpMock.expectOne(`${METADATA_BASE}/jobs/`).flush({
+      jobId: 8, status: 'SUCCEEDED', errorCode: null, errorMessage: null, suggestedAuthorOrder: null,
+      result: { paper_title: 'A Paper', journal: 'A Journal', year: 2024, authors: [], abstract: null },
+      doiConflict: true,
+    });
+    await settle();
+
+    expect(c.step()).toBe('input');
+    expect(c.errorMessage()).toContain('an administrator has been notified');
+  });
+
   it('a NEW job that SUCCEEDED with an empty title returns to input with a clear error', async () => {
     const fixture = TestBed.createComponent(AddPaperByDoiDialogComponent);
     const c = fixture.componentInstance;

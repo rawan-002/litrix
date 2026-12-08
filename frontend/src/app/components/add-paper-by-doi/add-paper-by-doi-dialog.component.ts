@@ -123,6 +123,23 @@ export class AddPaperByDoiDialogComponent {
         return;
       }
 
+      // DOI-identity-conflict guard (2026-12-07): the backend found that
+      // this DOI already belongs to a different Litrix paper than its
+      // fresh provider metadata describes (the researcher-facing line of
+      // defense for the same contamination class a title-based DOI
+      // enrichment can cause server-side -- see
+      // affiliation_verifier.py::resolve_doi_by_title()'s own hardening).
+      // Never offer NEW or CLAIM here, for either submission type -- an
+      // administrator has already been notified via the audit log.
+      if (resolvedJob.doiConflict) {
+        this.errorMessage.set(
+          'This DOI appears to be attached to a different paper in Litrix; an administrator has been notified.',
+        );
+        this.errorCode.set(null);
+        this.step.set('input');
+        return;
+      }
+
       // Bug fix (2026-12-07): a SUCCEEDED job can still come back with no
       // usable title for this specific DOI (e.g. CrossRef matched on
       // journal/ISSN alone) -- without this guard that silently reached

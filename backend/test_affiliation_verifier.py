@@ -627,5 +627,140 @@ class ImportRunAndPaperIdFilterTests(unittest.TestCase):
         self.assertIn('Scholar', params)  # source_filter from _captured_sql's own default
 
 
+def _crossref_payload(items):
+    return {'message': {'items': items}}
+
+
+def _crossref_item(doi, title, year, author_names):
+    """`author_names` is a list of full name strings (e.g. 'Mahmoud
+    Ghaly') or a bare surname (e.g. 'Deepak') -- split into Crossref's own
+    {given, family} shape, matching real Crossref responses closely
+    enough for doi_identity_match()'s surname+first-initial comparison."""
+    authors = []
+    for n in author_names:
+        parts = n.split()
+        given = ' '.join(parts[:-1])
+        family = parts[-1] if parts else ''
+        authors.append({'given': given, 'family': family})
+    return {
+        'DOI': doi,
+        'title': [title],
+        'issued': {'date-parts': [[year]]},
+        'author': authors,
+    }
+
+
+def _openalex_payload(results):
+    return {'results': results}
+
+
+def _openalex_result(doi, title, year, names):
+    return {
+        'doi': f'https://doi.org/{doi}' if doi else None,
+        'title': title,
+        'publication_year': year,
+        'authorships': [{'author': {'display_name': n}} for n in names],
+    }
+
+
+_EMPTY_OPENALEX = _FakeResponse(200, _openalex_payload([]))
+
+
+class ResolveDoiByTitleHardeningTests(unittest.TestCase):
+    """resolve_doi_by_title() -- 2026-12-07 hardening: absent evidence must
+    mean NO MATCH, never agreement (PaperID 5973: a 2024 Scholar record,
+    unsplit AuthorNameRaw containing "Ghaly", received the DOI of an
+    unrelated 2022 Shahraki/Abbasi/Taherkordi/Jurcut paper)."""
+
+    SHARED_TITLE = 'A Deep Learning Approach For Network Traffic Classification'
+
+    @patch('affiliation_verifier.requests.get')
+    def test_paperid_5973_shaped_fixture_does_not_match_unrelated_paper(self, mock_get):
+        mock_get.side_effect = [
+            _FakeResponse(200, _crossref_payload([
+                _crossref_item('10.1016/j.comnet.2022.108836', self.SHARED_TITLE, 2022,
+                                ['Reza Shahraki', 'Amin Abbasi', 'Alex Taherkordi',
+                                 'Caroline Jurcut']),
+            ])),
+            _EMPTY_OPENALEX,
+        ]
+        doi, via, skip_reason = av.resolve_doi_by_title(
+            self.SHARED_TITLE, year=2024,
+            authors_raw='DAS 1Dr. D. Haripriya, 2Mahmoud Abou Ghaly, 3A. Deepak, 4Kamal Sharma',
+        )
+        self.assertIsNone(doi)
+        self.assertIsNone(via)
+        self.assertEqual(skip_reason, 'insufficient_evidence')
+
+    @patch('affiliation_verifier.requests.get')
+    def test_genuine_match_with_year_and_author_evidence_still_resolves(self, mock_get):
+        mock_get.side_effect = [
+            _FakeResponse(200, _crossref_payload([
+                _crossref_item('10.1234/real-match', self.SHARED_TITLE, 2024,
+                                ['Mahmoud Ghaly', 'Deepak']),
+            ])),
+        ]
+        doi, via, skip_reason = av.resolve_doi_by_title(
+            self.SHARED_TITLE, year=2024,
+            authors_raw='2Mahmoud Abou Ghaly, 3A. Deepak',
+        )
+        self.assertEqual(doi, '10.1234/real-match')
+        self.assertEqual(via, 'crossref-title')
+        self.assertIsNone(skip_reason)
+
+    @patch('affiliation_verifier.requests.get')
+    def test_missing_our_year_is_no_match_even_with_title_and_author_evidence(self, mock_get):
+        mock_get.side_effect = [
+            _FakeResponse(200, _crossref_payload([
+                _crossref_item('10.1234/real-match', self.SHARED_TITLE, 2022, ['Mahmoud Ghaly']),
+            ])),
+            _EMPTY_OPENALEX,
+        ]
+        doi, via, skip_reason = av.resolve_doi_by_title(
+            self.SHARED_TITLE, year=None, authors_raw='Mahmoud Ghaly',
+        )
+        self.assertIsNone(doi)
+        self.assertEqual(skip_reason, 'insufficient_evidence')
+
+    @patch('affiliation_verifier.requests.get')
+    def test_missing_author_evidence_is_no_match_even_with_title_and_year_match(self, mock_get):
+        mock_get.side_effect = [
+            _FakeResponse(200, _crossref_payload([
+                _crossref_item('10.1234/real-match', self.SHARED_TITLE, 2024, ['Mahmoud Ghaly']),
+            ])),
+            _EMPTY_OPENALEX,
+        ]
+        doi, via, skip_reason = av.resolve_doi_by_title(
+            self.SHARED_TITLE, year=2024, authors_raw=None,
+        )
+        self.assertIsNone(doi)
+        self.assertEqual(skip_reason, 'insufficient_evidence')
+
+    @patch('affiliation_verifier.requests.get')
+    def test_duplicate_doi_already_owned_by_another_paper_is_no_match(self, mock_get):
+        mock_get.side_effect = [
+            _FakeResponse(200, _crossref_payload([
+                _crossref_item('10.1234/already-taken', self.SHARED_TITLE, 2024,
+                                ['Mahmoud Ghaly']),
+            ])),
+            _EMPTY_OPENALEX,
+        ]
+        doi, via, skip_reason = av.resolve_doi_by_title(
+            self.SHARED_TITLE, year=2024, authors_raw='Mahmoud Ghaly',
+            known_dois={'10.1234/already-taken': 77},
+        )
+        self.assertIsNone(doi)
+        self.assertEqual(skip_reason, 'duplicate_doi_owned_by_paper_77')
+
+    @patch('affiliation_verifier.requests.get')
+    def test_no_candidate_at_all_is_distinguished_from_insufficient_evidence(self, mock_get):
+        mock_get.side_effect = [_FakeResponse(200, _crossref_payload([])), _EMPTY_OPENALEX]
+        doi, via, skip_reason = av.resolve_doi_by_title(
+            self.SHARED_TITLE, year=2024, authors_raw='Mahmoud Ghaly',
+        )
+        self.assertIsNone(doi)
+        self.assertEqual(skip_reason, 'no_candidate_found')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -1,0 +1,309 @@
+"""Network-based DOI-identity audit (2026-12-07).
+
+Companion to affiliation_verifier.py's resolve_doi_by_title() hardening
+and paper_submission_service.detect_doi_identity_conflict() (the
+claim-flow guard): this tool answers the question those two can only ask
+going forward -- "of the DOIs ALREADY stored, which ones look wrong right
+now?" -- by fetching each DOI's REAL, current OpenAlex record and
+comparing it against what Litrix has on file, independent of any locally
+cached data (unlike backend/reports/doi_title_contamination_audit_2026-12-07.sql,
+which can only cross-check a DOI PaperMetadataJob happened to have cached).
+
+READ-ONLY on the database: issues SELECT only, never writes anything, no
+matter what DATABASE_URL points at. Makes real network calls -- OpenAlex
+only, via the shared, hardened scrapers.orcid.openalex_get() client
+(citations/openalex_client.py), batched up to 50 DOIs per call using
+OpenAlex's free `filter=doi:a|b|c` listing endpoint (NOT the paid
+works?search= title-search endpoint, so this has no $ budget impact).
+mailto/api_key are handled entirely inside that shared client and are
+never logged here, or by it (see that module's own 2026-12-07 fix pinning
+httpx/httpcore's logger to WARNING).
+
+Scope: every ResearchPaper with a stored DOI whose Source is 'Scholar'
+(the scraper that produces the unsplit-author-string / AuthorOrder-NULL
+ingestion shape -- see PaperID 5973) OR whose DoiResolvedBy is set (the
+DOI was assigned by the automated title-resolution path, regardless of
+Source) -- the same two populations the code-path investigation and
+affiliation_verifier.py hardening identified as at risk.
+
+Verdict per paper, using doi_pipeline.identity_match's YEAR_DIFF_MAX and
+author_lists_overlap() -- the SAME two legs of the ONE shared rule also
+enforced by resolve_doi_by_title() and detect_doi_identity_conflict()
+(the 2026-12-07 decision: "use ONE shared function for all three
+places"). This is a deliberately STRICTER criterion than an earlier
+draft of this tool used: missing evidence on either side (no year, or no
+parseable author overlap) now counts as a MISMATCH for that leg, never
+as "nothing to contradict" -- the same "absent evidence must never mean
+agreement" rule the other two sites enforce. A paper whose stored DOI is
+genuinely correct but whose OpenAlex record happens to be thin on author
+data will therefore show as NO_AUTHOR_OVERLAP, not MATCH -- expected and
+intentional, not a bug in this tool.
+    MATCH               -- both years present and within 1, AND
+                           author_lists_overlap() confirms whole-list
+                           overlap by surname+first-initial.
+    YEAR_MISMATCH       -- year leg fails (missing on either side, or
+                           |diff| > 1); author leg passes.
+    NO_AUTHOR_OVERLAP   -- author leg fails; year leg passes.
+    BOTH                -- both legs fail.
+    NOT_FOUND_IN_OPENALEX -- the DOI isn't resolvable there at all (kept
+                           separate -- NOT folded into MATCH or an error
+                           bucket, since it proves nothing either way)
+
+The title leg (token Jaccard >= TITLE_JACCARD_MIN) is NOT folded into the
+4-bucket verdict above -- the requested taxonomy has no title-specific
+bucket, and every row here already has a stored DOI, so a title mismatch
+is reported losslessly as its own CSV column (TitleJaccardBelowMin)
+rather than silently dropped or forced into one of the four buckets.
+
+ORCID is intentionally NOT part of this comparison: the 2026-12-07
+decision on the shared matching rule specifies surname+first-initial
+overlap only (no ORCID/OpenAlex-author-id leg) -- consistent with the
+other two sites, which also compare on surname+first-initial alone.
+
+The structural fingerprint (an Authors row with AuthorOrder IS NULL, or
+an unsplit AuthorNameRaw matching ', ' + a digit) is reported as its own,
+SEPARATE data-quality count in the summary -- a risk signal correlated
+with the ingestion shape that produced PaperID 5973, NOT proof that any
+specific DOI is wrong. Only the network-grounded verdict above decides
+that.
+
+Usage (run from backend/):
+    python audit_doi_identity_network.py --out-dir reports/doi_identity_audit_2026-12-07
+    python audit_doi_identity_network.py --out-dir ... --limit 200   # smaller run
+"""
+import argparse
+import csv
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from dotenv import load_dotenv  # noqa: E402
+load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
+
+import psycopg2  # noqa: E402
+
+from litrix_db import setup_utf8_stdout  # noqa: E402
+from doi_pipeline.identity_match import (  # noqa: E402
+    TITLE_JACCARD_MIN,
+    YEAR_DIFF_MAX,
+    author_lists_overlap,
+)
+from doi_pipeline.normalize import normalize_doi, title_token_jaccard  # noqa: E402
+from scrapers.orcid import openalex_get  # noqa: E402
+
+setup_utf8_stdout()
+
+BATCH_SIZE = 50
+BATCH_DELAY_SECONDS = 0.3  # polite -- OpenAlex's free listing endpoint has no $ budget,
+                           # but this is still a bulk, scripted client.
+
+_DSN_SHAPE_RE = re.compile(r'[a-zA-Z][\w+]*://[^/\s]*@')
+
+
+def _redact(text) -> str:
+    """Never print a connection string -- same convention as
+    tools/run_readonly_sql.py's own _redact()."""
+    text = str(text)
+    dsn = os.environ.get('DATABASE_URL')
+    if dsn:
+        text = text.replace(dsn, '<DATABASE_URL redacted>')
+    return _DSN_SHAPE_RE.sub('<redacted>@', text)
+
+
+def fetch_target_papers(conn, limit=None):
+    """Read-only. Every ResearchPaper with a stored DOI whose Source is
+    'Scholar' or whose DoiResolvedBy is set -- see module docstring for
+    why these two populations are in scope."""
+    sql = '''
+        SELECT
+            rp."PaperID", rp."Title", rp."DOI", rp."PubYear", rp."Source",
+            rp."DoiResolvedBy", rp."AffiliationVerified",
+            TRIM(
+                COALESCE((SELECT string_agg(DISTINCT a."AuthorNameRaw", ' | ')
+                          FROM "Authors" a WHERE a."PaperID" = rp."PaperID"
+                          AND a."AuthorNameRaw" IS NOT NULL AND a."AuthorNameRaw" <> ''), '')
+                || ' | ' ||
+                COALESCE((SELECT string_agg(DISTINCT TRIM(COALESCE(u."FirstName", '') ||
+                                                           ' ' || COALESCE(u."LastName", '')), ' | ')
+                          FROM "Authors" a2 JOIN "Users" u ON u."UserID" = a2."UserID"
+                          WHERE a2."PaperID" = rp."PaperID"), '')
+            ) AS authors_raw,
+            EXISTS (
+                SELECT 1 FROM "Authors" a4 WHERE a4."PaperID" = rp."PaperID"
+                AND (a4."AuthorOrder" IS NULL
+                     OR (a4."AuthorNameRaw" LIKE '%,%' AND a4."AuthorNameRaw" ~ '[0-9]'))
+            ) AS structural_fingerprint
+        FROM "ResearchPaper" rp
+        WHERE rp."DOI" IS NOT NULL AND rp."DOI" <> ''
+          AND (rp."Source" = 'Scholar' OR rp."DoiResolvedBy" IS NOT NULL)
+        ORDER BY rp."PaperID"
+    '''
+    if limit:
+        sql += f' LIMIT {int(limit)}'
+    with conn.cursor() as cur:
+        cur.execute(sql)
+        cols = [c[0] for c in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def fetch_openalex_batch(dois):
+    """One free OpenAlex `works?filter=doi:a|b|c` call for up to 50
+    normalized DOIs (BATCH_SIZE). Returns {normalized_doi: work_dict} for
+    whatever OpenAlex actually found -- a DOI missing from the result is
+    simply absent from the returned dict (NOT_FOUND_IN_OPENALEX, decided
+    by the caller)."""
+    if not dois:
+        return {}
+    data = openalex_get('works', {
+        'filter': 'doi:' + '|'.join(dois),
+        'per-page': len(dois),
+        'select': 'doi,title,publication_year,authorships',
+    })
+    if not data:
+        return {}
+    out = {}
+    for w in data.get('results') or []:
+        doi = (w.get('doi') or '').replace('https://doi.org/', '')
+        nd = normalize_doi(doi)
+        if nd:
+            out[nd] = w
+    return out
+
+
+def openalex_work_signals(work):
+    """(year, title, names) -- `names` is a list of full display-name
+    strings, the shape author_lists_overlap() needs for surname+first-
+    initial comparison (a bare surname alone would lose the initial)."""
+    year = work.get('publication_year')
+    title = work.get('title')
+    names = [((a.get('author') or {}).get('display_name') or '')
+             for a in (work.get('authorships') or [])]
+    return year, title, names
+
+
+def decide_verdict(our_year, our_authors_raw, oa_year, oa_names):
+    """Both legs of the shared rule (see module docstring): missing
+    evidence on either side fails that leg -- never treated as
+    agreement."""
+    year_ok = (
+        our_year is not None and oa_year is not None
+        and abs(int(our_year) - int(oa_year)) <= YEAR_DIFF_MAX
+    )
+    author_ok = author_lists_overlap(our_authors_raw, oa_names)
+    if year_ok and author_ok:
+        return 'MATCH'
+    if not year_ok and not author_ok:
+        return 'BOTH'
+    if not year_ok:
+        return 'YEAR_MISMATCH'
+    return 'NO_AUTHOR_OVERLAP'
+
+
+def main():
+    ap = argparse.ArgumentParser(description=(
+        'Read-only, network-based DOI-identity audit against live OpenAlex data'))
+    ap.add_argument('--out-dir', required=True, help='Directory to write the CSV + summary into')
+    ap.add_argument('--limit', type=int, default=None, help='Cap the number of papers audited')
+    args = ap.parse_args()
+
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    database_url = os.environ.get('DATABASE_URL')
+    if not database_url:
+        print('ERROR: DATABASE_URL must be set (read-only; this tool never falls back to '
+              'Django settings).')
+        sys.exit(1)
+
+    try:
+        conn = psycopg2.connect(dsn=database_url, connect_timeout=15)
+        conn.set_session(readonly=True)
+    except Exception as e:
+        print(f'ERROR: could not connect: {_redact(e)}')
+        sys.exit(1)
+
+    try:
+        papers = fetch_target_papers(conn, args.limit)
+    except Exception as e:
+        print(f'ERROR: query failed: {_redact(e)}')
+        sys.exit(1)
+
+    print(f'Papers in scope (Source=Scholar or DoiResolvedBy set, has a DOI): {len(papers)}')
+    if not papers:
+        conn.close()
+        return
+
+    rows = []
+    verdict_by_verified = {}  # (verdict, AffiliationVerified) -> count
+    structural_fingerprint_count = 0
+
+    for i in range(0, len(papers), BATCH_SIZE):
+        batch = papers[i:i + BATCH_SIZE]
+        normalized = {normalize_doi(p['DOI']): p for p in batch if normalize_doi(p['DOI'])}
+        print(f'  Batch {i // BATCH_SIZE + 1}: {len(normalized)} DOIs...')
+        oa_results = fetch_openalex_batch(list(normalized.keys()))
+        time.sleep(BATCH_DELAY_SECONDS)
+
+        for nd, p in normalized.items():
+            if p['structural_fingerprint']:
+                structural_fingerprint_count += 1
+
+            work = oa_results.get(nd)
+            if work is None:
+                verdict = 'NOT_FOUND_IN_OPENALEX'
+                oa_year = None
+                title_below_min = None
+            else:
+                oa_year, oa_title, oa_names = openalex_work_signals(work)
+                verdict = decide_verdict(p['PubYear'], p['authors_raw'], oa_year, oa_names)
+                title_below_min = title_token_jaccard(p['Title'], oa_title) < TITLE_JACCARD_MIN
+
+            key = (verdict, p['AffiliationVerified'])
+            verdict_by_verified[key] = verdict_by_verified.get(key, 0) + 1
+
+            rows.append({
+                'PaperID': p['PaperID'],
+                'Title': (p['Title'] or '')[:200],
+                'DOI': p['DOI'],
+                'PubYear': p['PubYear'],
+                'Source': p['Source'],
+                'DoiResolvedBy': p['DoiResolvedBy'],
+                'AffiliationVerified': p['AffiliationVerified'],
+                'Verdict': verdict,
+                'OpenAlexYear': oa_year,
+                'TitleJaccardBelowMin': title_below_min,
+                'StructuralFingerprint': p['structural_fingerprint'],
+            })
+
+    conn.close()
+
+    csv_path = os.path.join(args.out_dir, 'doi_identity_audit.csv')
+    with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f'\nCSV written: {csv_path} ({len(rows)} rows)')
+
+    summary = {
+        'total_audited': len(rows),
+        'structural_fingerprint_count': structural_fingerprint_count,
+        'note': ('structural_fingerprint_count is a data-quality signal (AuthorOrder NULL or '
+                 'an unsplit AuthorNameRaw), counted independently of verdict -- it is NOT '
+                 'proof that any specific DOI is wrong.'),
+        'verdict_by_affiliation_verified': {
+            f'{verdict}__AffiliationVerified={verified}': count
+            for (verdict, verified), count in sorted(verdict_by_verified.items(), key=str)
+        },
+    }
+    summary_path = os.path.join(args.out_dir, 'summary.json')
+    with open(summary_path, 'w', encoding='utf-8') as f:
+        json.dump(summary, f, indent=2, default=str)
+    print(f'Summary written: {summary_path}')
+    print('\n' + json.dumps(summary, indent=2, default=str))
+
+
+if __name__ == '__main__':
+    main()

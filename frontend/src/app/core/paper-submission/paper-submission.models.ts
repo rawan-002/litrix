@@ -43,6 +43,13 @@ export interface MetadataJob {
   startedAt: string | null;
   completedAt: string | null;
   suggestedAuthorOrder: number | null;
+  // 2026-12-07 DOI-identity-conflict guard: true when the backend found
+  // that this DOI already belongs to an existing Litrix paper whose data
+  // contradicts the fresh provider metadata (see
+  // paper_submission_service.detect_doi_identity_conflict()). The client
+  // must never offer NEW or CLAIM in this case -- only a neutral message;
+  // the conflict detail itself lives in the audit log, not the response.
+  doiConflict: boolean;
 }
 
 export interface CheckDoiAuthor {

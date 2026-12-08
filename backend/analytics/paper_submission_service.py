@@ -35,7 +35,13 @@ if str(TOOLS_DIR) not in sys.path:
 
 import dedup_papers as dp  # noqa: E402  (protected file -- read-only reuse of norm_title)
 
-from doi_pipeline.normalize import normalize_doi  # noqa: E402
+from doi_pipeline.identity_match import (  # noqa: E402
+    TITLE_JACCARD_MIN,
+    YEAR_DIFF_MAX,
+    author_lists_overlap,
+    doi_identity_match,
+)
+from doi_pipeline.normalize import normalize_doi, title_token_jaccard  # noqa: E402
 
 from . import import_provenance
 from . import paper_metadata_job_queue as job_queue
@@ -314,6 +320,112 @@ def find_existing_paper_for_claim_preview(cur, raw_doi):
         "authors": list_claimable_authors(cur, paper_id),
     }
     return normalized_doi, existing_paper
+
+
+def detect_doi_identity_conflict(cur, normalized_doi, fresh_payload):
+    """Read + conditional write. Call this once a DOI-metadata-job
+    SUCCEEDS with fresh provider data (`fresh_payload`: paper_metadata_
+    by_doi()'s dict shape -- paper_title/year/authors) for `normalized_doi`.
+    Checks whether an EXISTING ResearchPaper already holding this DOI is
+    plausibly a DIFFERENT paper -- the downstream, researcher-facing
+    symptom of the same contamination class a title-based DOI enrichment
+    can cause (see affiliation_verifier.py's resolve_doi_by_title()
+    hardening for one such root cause this guards against even before
+    every site like it is fixed).
+
+    Uses the SAME shared rule as resolve_doi_by_title() and
+    audit_doi_identity_network.py (doi_pipeline.identity_match.
+    doi_identity_match() -- the 2026-12-07 decision): a conflict is
+    simply `not doi_identity_match(...)` -- title Jaccard < 0.9, OR year
+    missing/differs by more than 1, OR insufficient whole-author-list
+    overlap. There is deliberately no separate, more lenient threshold
+    for "is the existing record still right" vs. "should a new DOI be
+    confirmed" -- the same evidence bar applies both ways, per the
+    explicit "use ONE shared function for all three places" decision.
+
+    On a genuine contradiction: flags the EXISTING paper by setting
+    VerificationSource='manual-review' (idempotent -- a no-op, no second
+    write, if already flagged) and returns a dict for the caller to both
+    show the researcher a neutral message and write an audit() entry.
+    audit() itself opens its own cursor and is Django-view-layer-only (see
+    this module's own docstring on the audit()/cursor split) -- it is
+    deliberately NOT called from here.
+
+    Returns None when there is no existing paper for this DOI (a genuine
+    NEW submission -- nothing to protect) or when the existing paper's
+    data does not contradict the fresh payload."""
+    existing_paper_id = find_existing_paper_by_doi_global(cur, normalized_doi)
+    if existing_paper_id is None:
+        return None
+
+    cur.execute(
+        'SELECT "Title", "PubYear" FROM "ResearchPaper" WHERE "PaperID" = %s',
+        (existing_paper_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return None
+    existing_title, existing_year = row
+
+    cur.execute(
+        '''
+        SELECT
+            COALESCE((SELECT string_agg(DISTINCT a."AuthorNameRaw", ' | ')
+                      FROM "Authors" a WHERE a."PaperID" = %s
+                      AND a."AuthorNameRaw" IS NOT NULL AND a."AuthorNameRaw" <> ''), '')
+            || ' | ' ||
+            COALESCE((SELECT string_agg(DISTINCT TRIM(COALESCE(u."FirstName", '') ||
+                                                       ' ' || COALESCE(u."LastName", '')), ' | ')
+                      FROM "Authors" a2 JOIN "Users" u ON u."UserID" = a2."UserID"
+                      WHERE a2."PaperID" = %s), '')
+        ''',
+        (existing_paper_id, existing_paper_id),
+    )
+    existing_authors_raw = cur.fetchone()[0]
+
+    fresh_payload = fresh_payload or {}
+    fresh_title = fresh_payload.get("paper_title")
+    fresh_year = fresh_payload.get("year")
+    fresh_names = [a.get("name", "") for a in (fresh_payload.get("authors") or [])
+                   if isinstance(a, dict)]
+
+    if doi_identity_match(existing_title, existing_year, existing_authors_raw,
+                           fresh_title, fresh_year, fresh_names):
+        return None
+
+    # Not a confirmed match -- break down WHICH leg(s) failed, purely for
+    # the audit-trail reasons list below; the gate above already decided.
+    year_conflict = (
+        existing_year is None or fresh_year is None
+        or abs(int(existing_year) - int(fresh_year)) > YEAR_DIFF_MAX
+    )
+    title_conflict = title_token_jaccard(existing_title, fresh_title) < TITLE_JACCARD_MIN
+    author_conflict = not author_lists_overlap(existing_authors_raw, fresh_names)
+
+    reasons = []
+    if year_conflict:
+        reasons.append("year_mismatch")
+    if title_conflict:
+        reasons.append("low_title_similarity")
+    if author_conflict:
+        reasons.append("no_author_overlap")
+
+    cur.execute(
+        'UPDATE "ResearchPaper" SET "VerificationSource" = %s '
+        'WHERE "PaperID" = %s AND COALESCE("VerificationSource", \'\') <> %s',
+        ["manual-review", existing_paper_id, "manual-review"],
+    )
+    newly_flagged = cur.rowcount > 0
+
+    return {
+        "paperId": existing_paper_id,
+        "reasons": reasons,
+        "existingTitle": existing_title,
+        "existingYear": existing_year,
+        "freshTitle": fresh_title,
+        "freshYear": fresh_year,
+        "newlyFlagged": newly_flagged,
+    }
 
 
 def _author_is_claimable(cur, paper_id, author_id):

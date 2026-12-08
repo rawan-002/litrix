@@ -51,6 +51,10 @@ from typing import Any, Optional
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from doi_pipeline.identity_match import doi_identity_match  # noqa: E402
+from doi_pipeline.normalize import normalize_doi, title_tokens  # noqa: E402
+
 try:
     import requests
 except ImportError:
@@ -1034,53 +1038,56 @@ def _result(verified, source, confidence, detail, trail,
     }
 
 
-_TITLE_STOP = {'a', 'an', 'the', 'of', 'for', 'and', 'in', 'on', 'to', 'with', 'via', 'using'}
-
-
-def _norm_title_tokens(t: Optional[str]) -> set:
-    if not t:
-        return set()
-    t = unicodedata.normalize('NFKD', t)
-    t = ''.join(c for c in t if not unicodedata.combining(c)).lower()
-    t = re.sub(r'[^a-z0-9\s]', ' ', t)
-    return {w for w in t.split() if w and w not in _TITLE_STOP}
-
-
-def _title_match(our_tokens: set, cand_title: Optional[str],
-                 our_year, cand_year) -> bool:
-    b = _norm_title_tokens(cand_title)
-    if not our_tokens or not b:
-        return False
-    jac = len(our_tokens & b) / len(our_tokens | b)
-    year_ok = (our_year is None or cand_year is None
-               or abs(int(cand_year) - int(our_year)) <= 1)
-    return jac >= 0.9 and year_ok
-
-
-def resolve_doi_by_title(title: Optional[str], year=None, authors_hint: Optional[str] = None):
+def resolve_doi_by_title(title: Optional[str], year=None, authors_raw: Optional[str] = None,
+                          known_dois: Optional[dict] = None):
     """P1: recover a DOI for a no-DOI paper by TITLE search — Crossref first,
-    then OpenAlex. Conservative: accepts only a near-exact title match (token
-    Jaccard >= 0.9) within +/-1 year, so we never attach a different work's DOI
-    (the same trap that caused past contamination). Google Scholar is
-    deliberately NOT used (no official API, unstable/limited). Returns
-    (doi, via) or (None, None)."""
-    toks = _norm_title_tokens(title)
-    if not toks:
-        return None, None
-    hint = _norm_title_tokens(authors_hint) if authors_hint else None
+    then OpenAlex. Conservative: accepts a candidate only when
+    doi_pipeline.identity_match.doi_identity_match() confirms it (title
+    token Jaccard >= 0.9 AND a genuine year match AND genuine whole-
+    author-list overlap by surname+first-initial -- the ONE shared rule
+    also used by paper_submission_service.detect_doi_identity_conflict()
+    and audit_doi_identity_network.py, per the 2026-12-07 decision) AND a
+    DOI not already owned by another ResearchPaper (`known_dois`,
+    preloaded once per run by the caller -- see load_known_dois()). Google
+    Scholar is deliberately NOT used (no official API, unstable/limited).
 
-    def _author_ok(family_names):
-        # When we have our own author list, require at least one candidate
-        # author family name to appear in it — guards against similar titles by
-        # DIFFERENT authors slipping past the title+year check. When we have no
-        # author data (hint is None) or the candidate lists none, don't block.
-        if hint is None or not family_names:
-            return True
-        for fam in family_names:
-            f = re.sub(r'[^a-z]', '', (fam or '').lower())
-            if f and f in hint:
-                return True
-        return False
+    SAFETY (2026-12-07 hardening -- see PaperID 5973, Source=Scholar,
+    PubYear=2024, which received the DOI of an unrelated 2022 paper):
+    absent evidence on ANY of the three legs must mean NO MATCH, never
+    agreement -- see doi_identity_match()'s own docstring for the gaps
+    this closed. This function never checked for a DOI already owned by a
+    different paper at all before; `known_dois` closes that third gap.
+
+    Returns (doi, via, skip_reason). `skip_reason` is None exactly when
+    `doi` is not None; otherwise one of:
+      'no_candidate_found'                 -- neither source returned a
+                                               candidate with a usable DOI
+      'insufficient_evidence'               -- a candidate existed but
+                                               failed the title/year/author
+                                               gate
+      'duplicate_doi_owned_by_paper_<id>'   -- every gate-passing
+                                               candidate's DOI already
+                                               belongs to another paper
+    The caller must persist `skip_reason` (e.g. into
+    ResearchPaper.VerificationDetails as doi_by_title_skipped) and must
+    NEVER write a DOI when one is returned as None."""
+    if not title_tokens(title):
+        return None, None, 'no_candidate_found'
+    known_dois = known_dois or {}
+
+    saw_any_candidate = False
+    dup_owner = None
+
+    def _accept_doi(doi_raw):
+        nonlocal dup_owner
+        nd = normalize_doi(doi_raw)
+        if nd is None:
+            return None
+        owner = known_dois.get(nd)
+        if owner is not None:
+            dup_owner = owner
+            return None
+        return doi_raw
 
     # Crossref (free, no budget) first.
     try:
@@ -1090,14 +1097,20 @@ def resolve_doi_by_title(title: Optional[str], year=None, authors_hint: Optional
                          headers={'User-Agent': USER_AGENT}, timeout=API_TIMEOUT)
         if r.status_code == 200:
             for it in (((r.json() or {}).get('message') or {}).get('items') or []):
+                if not it.get('DOI'):
+                    continue
+                saw_any_candidate = True
                 ct = (it.get('title') or [''])[0]
                 try:
                     cy = (it.get('issued', {}).get('date-parts') or [[None]])[0][0]
                 except (IndexError, TypeError):
                     cy = None
-                fams = [a.get('family', '') for a in (it.get('author') or [])]
-                if it.get('DOI') and _title_match(toks, ct, year, cy) and _author_ok(fams):
-                    return it['DOI'], 'crossref-title'
+                cand_names = [f"{a.get('given', '')} {a.get('family', '')}".strip()
+                              for a in (it.get('author') or [])]
+                if doi_identity_match(title, year, authors_raw, ct, cy, cand_names):
+                    doi = _accept_doi(it['DOI'])
+                    if doi:
+                        return doi, 'crossref-title', None
     except (requests.RequestException, ValueError):
         pass
     time.sleep(CROSSREF_DELAY)
@@ -1109,17 +1122,42 @@ def resolve_doi_by_title(title: Optional[str], year=None, authors_hint: Optional
                          headers={'User-Agent': USER_AGENT}, timeout=API_TIMEOUT)
         if r.status_code == 200:
             for w in ((r.json() or {}).get('results') or []):
+                if not w.get('doi'):
+                    continue
+                saw_any_candidate = True
                 names = [((a.get('author') or {}).get('display_name') or '')
                          for a in (w.get('authorships') or [])]
-                fams = [n.split()[-1] for n in names if n.strip()]
-                if (w.get('doi') and _title_match(toks, w.get('title'),
-                                                  year, w.get('publication_year'))
-                        and _author_ok(fams)):
-                    return (w['doi'] or '').replace('https://doi.org/', ''), 'openalex-title'
+                if doi_identity_match(title, year, authors_raw,
+                                       w.get('title'), w.get('publication_year'), names):
+                    raw_doi = (w['doi'] or '').replace('https://doi.org/', '')
+                    doi = _accept_doi(raw_doi)
+                    if doi:
+                        return doi, 'openalex-title', None
     except (requests.RequestException, ValueError):
         pass
     time.sleep(OPENALEX_DELAY)
-    return None, None
+
+    if dup_owner is not None:
+        return None, None, f'duplicate_doi_owned_by_paper_{dup_owner}'
+    if saw_any_candidate:
+        return None, None, 'insufficient_evidence'
+    return None, None, 'no_candidate_found'
+
+
+def load_known_dois(conn) -> dict:
+    """Bulk-preload every DOI already in the database, normalized, for
+    resolve_doi_by_title()'s duplicate-DOI protection -- one query for the
+    whole run (never one query per candidate). Mirrors
+    find_missing_dois.py's own helper of the same name/shape."""
+    known: dict = {}
+    with conn.cursor() as cur:
+        cur.execute('SELECT "PaperID", "DOI" FROM "ResearchPaper" '
+                    'WHERE "DOI" IS NOT NULL AND "DOI" <> \'\'')
+        for pid, doi in cur.fetchall():
+            nd = normalize_doi(doi)
+            if nd:
+                known[nd] = pid
+    return known
 
 
 def verify_paper(
@@ -1460,7 +1498,25 @@ def fetch_pending_papers(
             rp."AffiliationVerified",
             rp."VerificationSource",
             rp."PubYear",
-            rp."RawData_Log"->>'authors' AS authors_raw
+            -- Combined raw-author evidence for resolve_doi_by_title()'s
+            -- author-overlap gate (2026-12-07 hardening): the Scholar
+            -- scraper's own raw string, PLUS Authors.AuthorNameRaw (often
+            -- the same unsplit string -- see PaperID 5973), PLUS any
+            -- already-linked Users' real names. Any of the three being
+            -- empty/absent is fine; doi_identity_match()'s
+            -- split_author_list() tolerates stray separators from an
+            -- empty piece.
+            TRIM(
+                COALESCE(rp."RawData_Log"->>'authors', '') || ' | ' ||
+                COALESCE((SELECT string_agg(DISTINCT a."AuthorNameRaw", ' | ')
+                          FROM "Authors" a WHERE a."PaperID" = rp."PaperID"
+                          AND a."AuthorNameRaw" IS NOT NULL AND a."AuthorNameRaw" <> ''), '')
+                || ' | ' ||
+                COALESCE((SELECT string_agg(DISTINCT TRIM(COALESCE(u."FirstName", '') ||
+                                                           ' ' || COALESCE(u."LastName", '')), ' | ')
+                          FROM "Authors" a2 JOIN "Users" u ON u."UserID" = a2."UserID"
+                          WHERE a2."PaperID" = rp."PaperID"), '')
+            ) AS authors_raw
         FROM "ResearchPaper" rp
         WHERE {' AND '.join(where)}
         ORDER BY
@@ -1644,6 +1700,10 @@ def cmd_verify(conn, args):
         log.info('Nothing to do. Run with --report to see current state.')
         return
 
+    # Preloaded once per run for resolve_doi_by_title()'s duplicate-DOI gate
+    # (2026-12-07 hardening) -- never one query per candidate.
+    known_dois = load_known_dois(conn)
+
     # Counters
     stats = {
         'processed': 0,
@@ -1662,12 +1722,27 @@ def cmd_verify(conn, args):
         # book chapters / old conferences / local journals get verified too,
         # instead of being skipped. Only a near-exact title match is accepted.
         if not doi or doi.strip() == '':
-            doi, via = resolve_doi_by_title(
-                paper['Title'], paper.get('PubYear'), paper.get('authors_raw'))
+            doi, via, skip_reason = resolve_doi_by_title(
+                paper['Title'], paper.get('PubYear'), paper.get('authors_raw'), known_dois)
             if not doi:
                 log.warning(f'[{idx}/{len(papers)}] Paper #{paper["PaperID"]} — '
-                            f'no DOI, none found by title. Title: {title_preview}')
+                            f'no DOI, none found by title ({skip_reason}). '
+                            f'Title: {title_preview}')
                 stats['unresolvable_no_doi'] += 1
+                # Record WHY nothing was assigned -- no DOI written either way.
+                if args.apply:
+                    try:
+                        with conn.cursor() as c:
+                            c.execute(
+                                'UPDATE "ResearchPaper" SET "VerificationDetails" = '
+                                'COALESCE("VerificationDetails", \'{}\'::jsonb) || %s::jsonb '
+                                'WHERE "PaperID" = %s',
+                                [json.dumps({'doi_by_title_skipped': skip_reason},
+                                             ensure_ascii=False),
+                                 paper['PaperID']])
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
                 continue
             stats['resolved_doi'] += 1
             log.info(f'[{idx}/{len(papers)}] Paper #{paper["PaperID"]} — DOI recovered '
@@ -1683,6 +1758,9 @@ def cmd_verify(conn, args):
                                   'WHERE "PaperID"=%s AND ("DOI" IS NULL OR "DOI"=\'\')',
                                   [doi, via, paper['PaperID']])
                     conn.commit()
+                    nd = normalize_doi(doi)
+                    if nd:
+                        known_dois[nd] = paper['PaperID']
                 except Exception:
                     conn.rollback()
         else:
