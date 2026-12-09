@@ -674,6 +674,58 @@ def main():
     print(f"\nTest 12 (non-preprint DOI, negative control): "
           f"excludedReason={rp12[2] if rp12 else None} (expected None) -> {'PASS' if t12_pass else 'FAIL'}")
 
+    # ------------------------------------------------------------------
+    # Test 13 (2026-12-09 re-audit fix, PaperID 4742's real shape): a
+    # preprint-prefixed DOI (arXiv) on a paper whose scraped venue names a
+    # REAL journal must NOT be auto-excluded -- the DOI alone is not proof
+    # the paper itself was never published.
+    # ------------------------------------------------------------------
+    t13_title = f"{MARKER_TITLE} T13 preprint doi real venue not excluded"
+    patch(
+        fetch=lambda sid: ([fake_article(t13_title, cites_id="t13")], []),
+        enrich=lambda title, authors: ("10.48550/arXiv.2001.00001", "Computers, Materials & Continua", None),
+    )
+    run_main("fake-scholar-13", user_a)
+    unpatch()
+
+    cur.execute('SELECT "PaperID","DOI","ExcludedReason" FROM "ResearchPaper" WHERE "Title"=%s',
+                (t13_title,))
+    rp13 = cur.fetchone()
+    if rp13:
+        created_paper_ids.append(rp13[0])
+    run13_id = latest_run_id(cur, tenant_a)
+    if run13_id and run13_id not in created_run_ids:
+        created_run_ids.append(run13_id)
+    t13_pass = rp13 is not None and rp13[2] is None
+    results['13_preprint_doi_real_journal_venue_not_excluded'] = t13_pass
+    print(f"\nTest 13 (preprint DOI, real journal venue -- PaperID 4742 shape): "
+          f"excludedReason={rp13[2] if rp13 else None} (expected None) -> {'PASS' if t13_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 14: Zenodo (10.5281) is review-only -- never auto-excluded even
+    # with an empty scraped venue.
+    # ------------------------------------------------------------------
+    t14_title = f"{MARKER_TITLE} T14 zenodo doi never auto-excluded"
+    patch(
+        fetch=lambda sid: ([fake_article(t14_title, cites_id="t14")], []),
+        enrich=lambda title, authors: ("10.5281/zenodo.1234567", "", None),
+    )
+    run_main("fake-scholar-14", user_a)
+    unpatch()
+
+    cur.execute('SELECT "PaperID","DOI","ExcludedReason" FROM "ResearchPaper" WHERE "Title"=%s',
+                (t14_title,))
+    rp14 = cur.fetchone()
+    if rp14:
+        created_paper_ids.append(rp14[0])
+    run14_id = latest_run_id(cur, tenant_a)
+    if run14_id and run14_id not in created_run_ids:
+        created_run_ids.append(run14_id)
+    t14_pass = rp14 is not None and rp14[2] is None
+    results['14_zenodo_doi_never_auto_excluded'] = t14_pass
+    print(f"\nTest 14 (Zenodo DOI, review-only): "
+          f"excludedReason={rp14[2] if rp14 else None} (expected None) -> {'PASS' if t14_pass else 'FAIL'}")
+
     conn.commit()
 
     # ------------------------------------------------------------------

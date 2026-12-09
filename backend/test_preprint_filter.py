@@ -8,7 +8,12 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from preprint_filter import is_preprint_doi  # noqa: E402
+from preprint_filter import (  # noqa: E402
+    is_preprint_doi,
+    is_review_only_preprint_doi,
+    should_auto_exclude_preprint,
+    preprint_doi_needs_review,
+)
 
 
 class IsPreprintDoiTests(unittest.TestCase):
@@ -40,6 +45,13 @@ class IsPreprintDoiTests(unittest.TestCase):
     def test_authorea(self):
         self.assertTrue(is_preprint_doi('10.22541/au.123456789.v1'))
 
+    def test_researchgate(self):
+        self.assertTrue(is_preprint_doi('10.13140/RG.2.2.12345.67890'))
+
+    def test_zenodo_is_review_only_not_auto_stampable(self):
+        self.assertFalse(is_preprint_doi('10.5281/zenodo.1234567'))
+        self.assertTrue(is_review_only_preprint_doi('10.5281/zenodo.1234567'))
+
     def test_normalizes_https_wrapper_and_case(self):
         self.assertTrue(is_preprint_doi('https://doi.org/10.21203/RS.3.RS-123456/V1'))
 
@@ -57,6 +69,49 @@ class IsPreprintDoiTests(unittest.TestCase):
 
     def test_malformed_doi_does_not_match(self):
         self.assertFalse(is_preprint_doi('not-a-doi'))
+
+
+class ShouldAutoExcludePreprintTests(unittest.TestCase):
+
+    def test_preprint_doi_empty_venue_auto_excludes(self):
+        self.assertTrue(should_auto_exclude_preprint('10.21203/rs.3.rs-123456/v1', ''))
+        self.assertTrue(should_auto_exclude_preprint('10.21203/rs.3.rs-123456/v1', None))
+
+    def test_preprint_doi_preprint_venue_name_auto_excludes(self):
+        self.assertTrue(should_auto_exclude_preprint('10.48550/arXiv.2101.00001', 'arXiv'))
+        self.assertTrue(should_auto_exclude_preprint('10.13140/RG.2.2.1', 'ResearchGate'))
+
+    def test_paper_4742_shape_preprint_doi_real_journal_venue_not_excluded(self):
+        # Real-world shape: PaperID 4742 -- a 10.48550 (arXiv) DOI on a
+        # paper actually published in CMC (Computers, Materials &
+        # Continua). Must NOT be auto-excluded.
+        self.assertFalse(should_auto_exclude_preprint(
+            '10.48550/arXiv.2001.00001', 'Computers, Materials & Continua'))
+
+    def test_zenodo_never_auto_excludes_even_with_empty_venue(self):
+        self.assertFalse(should_auto_exclude_preprint('10.5281/zenodo.1234567', ''))
+        self.assertFalse(should_auto_exclude_preprint('10.5281/zenodo.1234567', None))
+
+    def test_non_preprint_doi_never_auto_excludes(self):
+        self.assertFalse(should_auto_exclude_preprint('10.1109/ACCESS.2023.1234567', ''))
+        self.assertFalse(should_auto_exclude_preprint('10.1109/ACCESS.2023.1234567', 'IEEE Access'))
+
+
+class PreprintDoiNeedsReviewTests(unittest.TestCase):
+
+    def test_4742_shape_flagged_for_review(self):
+        self.assertTrue(preprint_doi_needs_review(
+            '10.48550/arXiv.2001.00001', 'Computers, Materials & Continua'))
+
+    def test_zenodo_always_flagged_for_review(self):
+        self.assertTrue(preprint_doi_needs_review('10.5281/zenodo.1234567', ''))
+        self.assertTrue(preprint_doi_needs_review('10.5281/zenodo.1234567', 'Some Journal'))
+
+    def test_auto_excluded_case_not_also_flagged_for_review(self):
+        self.assertFalse(preprint_doi_needs_review('10.21203/rs.3.rs-123456/v1', ''))
+
+    def test_non_preprint_doi_never_flagged(self):
+        self.assertFalse(preprint_doi_needs_review('10.1109/ACCESS.2023.1234567', 'IEEE Access'))
 
 
 if __name__ == '__main__':

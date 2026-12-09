@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
 from non_paper_filter import classify_non_paper_title
-from preprint_filter import is_preprint_doi
+from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
@@ -572,9 +572,18 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
     # Policy decision (2026-12-09): preprints are not counted. Auto-exclude
     # ON INSERT only (never a pre-existing row -- that's the separate,
     # human-reviewed retroactive CSV's job) when this DOI belongs to a
-    # known preprint server. Still visible to admins, never deleted --
-    # same reversible "ExcludedReason" mechanism as the non-paper exclusion.
-    excluded_reason = 'preprint' if is_preprint_doi(doi) else None
+    # known preprint server AND the scraped venue doesn't contradict it
+    # (should_auto_exclude_preprint() -- see preprint_filter.py's
+    # 2026-12-09 revision note; PaperID 4742 is the negative case this
+    # guards against). Still visible to admins, never deleted -- same
+    # reversible "ExcludedReason" mechanism as the non-paper exclusion. A
+    # DOI on a preprint prefix that isn't auto-stamped (venue contradicts
+    # it, or it's a review-only prefix like Zenodo) is logged for human
+    # review instead.
+    excluded_reason = 'preprint' if should_auto_exclude_preprint(doi, journal_name) else None
+    if excluded_reason is None and preprint_doi_needs_review(doi, journal_name):
+        print(f"  preprint-prefixed DOI, needs review (not auto-excluded): "
+              f"{title[:80]!r} (DOI {doi}, venue {journal_name!r})")
     try:
         cur.execute('SAVEPOINT sp_paper')
         cur.execute('''

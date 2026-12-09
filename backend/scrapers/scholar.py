@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
 from non_paper_filter import classify_non_paper_title
-from preprint_filter import is_preprint_doi
+from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
 from serpapi_client import SerpApiClient
@@ -337,6 +337,7 @@ def main():
         n_enriched = n_journal_linked = 0
         n_skipped_non_paper = 0
         n_auto_excluded_preprint = 0
+        n_preprint_needs_review = 0
         n_duplicate_in_run = 0
         # Phase 3.2 Slice 3 fix: SourceRecordIDs already attempted THIS
         # run. A duplicate within one fetch (e.g. Scholar's own paging
@@ -535,17 +536,30 @@ def main():
                         # pre-existing row -- that's the separate,
                         # human-reviewed retroactive CSV's job) when the
                         # newly-resolved DOI belongs to a known preprint
-                        # server. Still visible to admins, never deleted --
-                        # same reversible "ExcludedReason" mechanism as the
-                        # non-paper exclusion.
-                        if operation_type == 'CREATED' and final_doi and is_preprint_doi(final_doi):
-                            cur.execute('''
-                                UPDATE "ResearchPaper"
-                                SET "ExcludedReason" = 'preprint', "ExcludedAt" = NOW()
-                                WHERE "PaperID" = %s AND "ExcludedReason" IS NULL
-                            ''', (paper_id,))
-                            n_auto_excluded_preprint += 1
-                            print(f"  auto-excluded (preprint DOI): {title[:80]!r}")
+                        # server AND the scraped venue doesn't contradict
+                        # it (should_auto_exclude_preprint() -- see
+                        # preprint_filter.py's 2026-12-09 revision note;
+                        # PaperID 4742 is the negative case this guards
+                        # against: a preprint-prefixed DOI on an actually-
+                        # published paper). Still visible to admins, never
+                        # deleted -- same reversible "ExcludedReason"
+                        # mechanism as the non-paper exclusion. A DOI on a
+                        # preprint prefix that ISN'T auto-stamped (venue
+                        # contradicts it, or it's a review-only prefix like
+                        # Zenodo) is logged for human review instead.
+                        if operation_type == 'CREATED' and final_doi:
+                            if should_auto_exclude_preprint(final_doi, journal_name):
+                                cur.execute('''
+                                    UPDATE "ResearchPaper"
+                                    SET "ExcludedReason" = 'preprint', "ExcludedAt" = NOW()
+                                    WHERE "PaperID" = %s AND "ExcludedReason" IS NULL
+                                ''', (paper_id,))
+                                n_auto_excluded_preprint += 1
+                                print(f"  auto-excluded (preprint DOI): {title[:80]!r}")
+                            elif preprint_doi_needs_review(final_doi, journal_name):
+                                n_preprint_needs_review += 1
+                                print(f"  preprint-prefixed DOI, needs review (not auto-excluded): "
+                                      f"{title[:80]!r} (DOI {final_doi}, venue {journal_name!r})")
 
                 cur.execute('''
                     INSERT INTO "Authors" (
@@ -625,6 +639,7 @@ def main():
         print(f"  Duplicate in run:{n_duplicate_in_run}")
         print(f"  Skipped (non-paper): {n_skipped_non_paper}")
         print(f"  Auto-excluded (preprint): {n_auto_excluded_preprint}")
+        print(f"  Preprint DOI, needs review: {n_preprint_needs_review}")
         import_provenance.close_import_run_with_aggregate_counts_psycopg2(
             db, import_run_id, 'COMPLETED')
     except BaseException as exc:

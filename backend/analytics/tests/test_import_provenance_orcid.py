@@ -851,6 +851,46 @@ def main():
     print(f"\nTest 16 (non-preprint DOI, negative control): "
           f"excludedReason={rp16[0] if rp16 else None} (expected None) -> {'PASS' if t16_pass else 'FAIL'}")
 
+    # ------------------------------------------------------------------
+    # Test 17 (2026-12-09 re-audit fix, PaperID 4742's real shape): a
+    # preprint-prefixed DOI (arXiv) on a work whose venue names a REAL
+    # journal must NOT be auto-excluded.
+    # ------------------------------------------------------------------
+    user_17 = create_test_user(tenant_a)
+    t17_title = f"{MARKER} T17 preprint doi real venue not excluded"
+    t17_work = fake_work(t17_title, doi="10.48550/arXiv.2001.00001", openalex_id="Wt17",
+                          journal_name="Computers, Materials & Continua")
+    paper_id_17, was_new_17 = orcid.upsert_work(cur, t17_work, user_17)
+    conn.commit()
+
+    cur.execute('SELECT "ExcludedReason" FROM "ResearchPaper" WHERE "PaperID"=%s', (paper_id_17,))
+    rp17 = cur.fetchone() if paper_id_17 else None
+    if paper_id_17:
+        created_paper_ids.append(paper_id_17)
+    t17_pass = paper_id_17 is not None and was_new_17 is True and rp17 is not None and rp17[0] is None
+    results['17_preprint_doi_real_journal_venue_not_excluded'] = t17_pass
+    print(f"\nTest 17 (preprint DOI, real journal venue -- PaperID 4742 shape): "
+          f"excludedReason={rp17[0] if rp17 else None} (expected None) -> {'PASS' if t17_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 18: Zenodo (10.5281) is review-only -- never auto-excluded even
+    # with an empty venue.
+    # ------------------------------------------------------------------
+    user_18 = create_test_user(tenant_a)
+    t18_title = f"{MARKER} T18 zenodo doi never auto-excluded"
+    t18_work = fake_work(t18_title, doi="10.5281/zenodo.1234567", openalex_id="Wt18", journal_name=None)
+    paper_id_18, was_new_18 = orcid.upsert_work(cur, t18_work, user_18)
+    conn.commit()
+
+    cur.execute('SELECT "ExcludedReason" FROM "ResearchPaper" WHERE "PaperID"=%s', (paper_id_18,))
+    rp18 = cur.fetchone() if paper_id_18 else None
+    if paper_id_18:
+        created_paper_ids.append(paper_id_18)
+    t18_pass = paper_id_18 is not None and was_new_18 is True and rp18 is not None and rp18[0] is None
+    results['18_zenodo_doi_never_auto_excluded'] = t18_pass
+    print(f"\nTest 18 (Zenodo DOI, review-only): "
+          f"excludedReason={rp18[0] if rp18 else None} (expected None) -> {'PASS' if t18_pass else 'FAIL'}")
+
     conn.commit()
 
     # ------------------------------------------------------------------
