@@ -83,6 +83,34 @@ class TitlePatternOtherSignalsTests(unittest.TestCase):
         self.assertFalse(matches_title_pattern(
             'A Novel Deep Learning Approach for Intrusion Detection in IoT Networks'))
 
+    def test_correction_to_matches(self):
+        # 2026-12-09 -- PaperID 5365, missed by the original signal.
+        self.assertTrue(matches_title_pattern(
+            'Correction to: Blockchain-assisted secure data sharing'))
+
+    def test_correction_colon_matches(self):
+        self.assertTrue(matches_title_pattern('Correction: A prior study revisited'))
+
+    def test_publisher_correction_matches(self):
+        self.assertTrue(matches_title_pattern('Publisher Correction: A prior study revisited'))
+
+    def test_author_correction_matches(self):
+        self.assertTrue(matches_title_pattern('Author Correction: A prior study revisited'))
+
+    def test_erratum_to_matches(self):
+        self.assertTrue(matches_title_pattern('Erratum to: A Novel Approach'))
+
+    def test_error_correction_codes_does_not_match(self):
+        # Must NOT match -- "correction" merely appears mid-title as a
+        # real topic, the title does not START WITH it.
+        self.assertFalse(matches_title_pattern(
+            'Error correction codes for noisy quantum channels'))
+
+    def test_retraction_does_not_match_correction_signal(self):
+        # Retractions are a formally distinct record type, deliberately
+        # NOT folded into this signal.
+        self.assertFalse(matches_title_pattern('Retraction of: A prior study'))
+
     def test_journal_name_as_title_does_not_match_pattern(self):
         # Caught by is_known_venue_title() instead, not the phrase pattern.
         self.assertFalse(matches_title_pattern('International Journal of Engineering & Advanced Technology'))

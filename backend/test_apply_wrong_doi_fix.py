@@ -207,6 +207,21 @@ def main():
         and state7[0] == doi7_new
     )
 
+    # --- T8 (2026-12-09): Verdict=MANUAL_WRONG_DOI, DOI matches, no
+    # manual-review -> applied, same as BOTH. ---
+    doi8 = MARKER_DOI_PREFIX + 't8-manual'
+    p8 = create_paper(doi8, affiliation_verified=True, verification_source=None)
+    csv8 = write_csv([csv_row(p8, doi8, 'MANUAL_WRONG_DOI')])
+    with devnull_log() as log:
+        counts8 = apply_fix(conn, csv8, True, log)
+    state8 = paper_state(p8)
+    audit8 = wrongdoiaudit_for(p8)
+    results['t8_manual_wrong_doi_applied'] = (
+        counts8['applied'] == 1
+        and state8 == (None, None, None, None, None)
+        and len(audit8) == 1 and audit8[0][1] == doi8 and audit8[0][2] == 'MANUAL_WRONG_DOI'
+    )
+
     print("\n=== Results ===")
     all_pass = True
     for name, ok in results.items():
@@ -217,7 +232,7 @@ def main():
     cur.execute('DELETE FROM "WrongDoiAudit" WHERE "PaperID" = ANY(%s)', (created_paper_ids,))
     cur.execute('DELETE FROM "ResearchPaper" WHERE "PaperID" = ANY(%s)', (created_paper_ids,))
     conn.commit()
-    for path in [csv1, csv2, csv3, csv4, csv5, csv7]:
+    for path in [csv1, csv2, csv3, csv4, csv5, csv7, csv8]:
         try:
             os.remove(path)
         except OSError:

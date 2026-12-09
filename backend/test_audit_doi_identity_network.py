@@ -1,10 +1,12 @@
 # 2026-12-09 -- tests for audit_doi_identity_network.py's 2026-12-09
-# changes: the ExcludedReason exclusion skip in fetch_target_papers(), and
-# the new review columns (_format_name_pair/_parsed_author_pairs/
+# changes: the ExcludedReason exclusion skip in fetch_target_papers(), the
+# review columns (_format_name_pair/_parsed_author_pairs/
 # matched_author_count, plus albaha_authors staying on the row instead of
-# being discarded). Makes no OpenAlex network call -- fetch_target_papers()
-# is pure SQL, and the column-formatting helpers are pure functions -- so
-# this file never needs network mocking.
+# being discarded), and the Crossref fallback (fetch_crossref_fallback/
+# crossref_user_agent). fetch_target_papers() is pure SQL, the column-
+# formatting helpers are pure functions, and the Crossref fallback tests
+# monkeypatch audit_doi_identity_network.requests.get -- so this file
+# never makes a real network call.
 #
 # How to run this file:
 #   cd backend
@@ -18,9 +20,12 @@ import sys
 import psycopg2
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import audit_doi_identity_network as audit_mod  # noqa: E402
 from audit_doi_identity_network import (  # noqa: E402
     _format_name_pair,
     _parsed_author_pairs,
+    crossref_user_agent,
+    fetch_crossref_fallback,
     fetch_target_papers,
     matched_author_count,
 )
@@ -162,6 +167,106 @@ def main():
         conn.commit()
         cur.close()
         conn.close()
+
+    # ------------------------------------------------------------------
+    # Crossref fallback tests (mocked -- no real network call).
+    # ------------------------------------------------------------------
+    class _FakeResponse:
+        def __init__(self, status_code=200, payload=None):
+            self.status_code = status_code
+            self._payload = payload or {}
+
+        def json(self):
+            return self._payload
+
+    _CROSSREF_HIT_PAYLOAD = {
+        'message': {
+            'title': ['A Real Paper Title'],
+            'issued': {'date-parts': [[2021]]},
+            'author': [
+                {'given': 'M.', 'family': 'Krichen'},
+                {'given': 'A.', 'family': 'Alghamdi'},
+            ],
+        }
+    }
+
+    original_requests_get = audit_mod.requests.get
+
+    def t_crossref_fallback_hit_returns_year_title_names():
+        audit_mod.requests.get = lambda *a, **kw: _FakeResponse(200, _CROSSREF_HIT_PAYLOAD)
+        try:
+            result = fetch_crossref_fallback('10.9999/test-crossref-hit')
+        finally:
+            audit_mod.requests.get = original_requests_get
+        return result == (2021, 'A Real Paper Title', ['M. Krichen', 'A. Alghamdi'])
+
+    def t_crossref_fallback_404_returns_none():
+        audit_mod.requests.get = lambda *a, **kw: _FakeResponse(404, {})
+        try:
+            result = fetch_crossref_fallback('10.9999/test-crossref-404')
+        finally:
+            audit_mod.requests.get = original_requests_get
+        return result is None
+
+    def t_crossref_fallback_network_exception_returns_none():
+        def _raise(*a, **kw):
+            raise RuntimeError('injected network failure')
+        audit_mod.requests.get = _raise
+        try:
+            result = fetch_crossref_fallback('10.9999/test-crossref-exc')
+        finally:
+            audit_mod.requests.get = original_requests_get
+        return result is None
+
+    def t_crossref_fallback_no_doi_returns_none_without_calling_requests():
+        def _should_not_be_called(*a, **kw):
+            raise AssertionError('requests.get must not be called with no DOI')
+        audit_mod.requests.get = _should_not_be_called
+        try:
+            result = fetch_crossref_fallback(None)
+        finally:
+            audit_mod.requests.get = original_requests_get
+        return result is None
+
+    def t_crossref_fallback_empty_message_returns_none_year_and_title():
+        audit_mod.requests.get = lambda *a, **kw: _FakeResponse(200, {'message': {}})
+        try:
+            result = fetch_crossref_fallback('10.9999/test-crossref-empty')
+        finally:
+            audit_mod.requests.get = original_requests_get
+        return result == (None, None, [])
+
+    def t_crossref_user_agent_includes_mailto_when_set():
+        old = os.environ.get('LITRIX_CONTACT_EMAIL')
+        os.environ['LITRIX_CONTACT_EMAIL'] = 'test-contact@example.com'
+        try:
+            ua = crossref_user_agent()
+        finally:
+            if old is None:
+                os.environ.pop('LITRIX_CONTACT_EMAIL', None)
+            else:
+                os.environ['LITRIX_CONTACT_EMAIL'] = old
+        return ua == 'Litrix-DoiIdentityAudit/1.0 (mailto:test-contact@example.com)'
+
+    def t_crossref_user_agent_omits_mailto_when_unset():
+        old = os.environ.get('LITRIX_CONTACT_EMAIL')
+        os.environ.pop('LITRIX_CONTACT_EMAIL', None)
+        try:
+            ua = crossref_user_agent()
+        finally:
+            if old is not None:
+                os.environ['LITRIX_CONTACT_EMAIL'] = old
+        return ua == 'Litrix-DoiIdentityAudit/1.0'
+
+    _run('crossref_fallback_hit_returns_year_title_names', t_crossref_fallback_hit_returns_year_title_names)
+    _run('crossref_fallback_404_returns_none', t_crossref_fallback_404_returns_none)
+    _run('crossref_fallback_network_exception_returns_none', t_crossref_fallback_network_exception_returns_none)
+    _run('crossref_fallback_no_doi_returns_none_without_calling_requests',
+         t_crossref_fallback_no_doi_returns_none_without_calling_requests)
+    _run('crossref_fallback_empty_message_returns_none_year_and_title',
+         t_crossref_fallback_empty_message_returns_none_year_and_title)
+    _run('crossref_user_agent_includes_mailto_when_set', t_crossref_user_agent_includes_mailto_when_set)
+    _run('crossref_user_agent_omits_mailto_when_unset', t_crossref_user_agent_omits_mailto_when_unset)
 
     print("\n=== RESULTS ===")
     for name, ok in RESULTS.items():

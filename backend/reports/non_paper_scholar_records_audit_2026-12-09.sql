@@ -31,6 +31,17 @@
 -- high-precision enough to also use as an ingestion-time skip rule (see
 -- backend/non_paper_filter.py).
 --
+-- 2026-12-09, second revision: signal (a) extended to also match titles
+-- STARTING WITH "Correction to"/"Correction:"/"Publisher Correction"/
+-- "Author Correction" -- PaperID 5365 ("Correction to: Blockchain-
+-- assisted ...") was missed by the original errata/corrigenda phrases.
+-- Anchored to the start of the title so a real paper merely discussing
+-- correction as a topic ("Error correction codes for ...") never
+-- matches. Deliberately excludes bare "Retraction" -- retractions are a
+-- formally distinct record type handled elsewhere. Mirrored in
+-- backend/non_paper_filter.py, which this file must be kept in sync with
+-- by hand.
+--
 -- Every signal's rows are split into three buckets by "AffiliationVerified":
 --   NULL  -- pending (not yet reviewed) -- the primary candidate pool.
 --   FALSE -- a human/verifier already decided "not Al-Baha" -- still junk,
@@ -74,7 +85,8 @@ WHERE "Title" ~* (
     '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
     'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
     'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
-    'errat(a|um)|corrigend(a|um)|proceedings\s+of'
+    'errat(a|um)|corrigend(a|um)|proceedings\s+of|' ||
+    '^\s*(correction\s*(to\y|:)|publisher\s+correction\y|author\s+correction\y)'
 );
 
 -- 1b. Candidate rows (AffiliationVerified IS NULL OR FALSE).
@@ -91,7 +103,8 @@ WHERE rp."Title" ~* (
     '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
     'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
     'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
-    'errat(a|um)|corrigend(a|um)|proceedings\s+of'
+    'errat(a|um)|corrigend(a|um)|proceedings\s+of|' ||
+    '^\s*(correction\s*(to\y|:)|publisher\s+correction\y|author\s+correction\y)'
 )
 AND (rp."AffiliationVerified" IS NULL OR rp."AffiliationVerified" = FALSE)
 ORDER BY rp."PaperID";
@@ -110,7 +123,8 @@ WHERE rp."Title" ~* (
     '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
     'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
     'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
-    'errat(a|um)|corrigend(a|um)|proceedings\s+of'
+    'errat(a|um)|corrigend(a|um)|proceedings\s+of|' ||
+    '^\s*(correction\s*(to\y|:)|publisher\s+correction\y|author\s+correction\y)'
 )
 AND rp."AffiliationVerified" = TRUE
 ORDER BY rp."PaperID";
@@ -313,8 +327,12 @@ ORDER BY rp."PaperID";
 -- Regression check: the production false positives reported on
 -- 2026-12-09 (real papers that must NOT match signal (a)'s tightened
 -- "index" sub-pattern) plus two genuine-junk shapes that SHOULD still
--- match. Pure literal-string checks -- no table access, safe to run
--- anywhere. Expect every row's "matches" column to equal "expected".
+-- match, plus the 2026-12-09 "Correction to"/"Publisher Correction"/
+-- "Author Correction" extension (PaperID 5365 was missed by the original
+-- errata/corrigenda phrases) and its own regression (a real paper merely
+-- discussing correction as a topic, and a Retraction, must NOT match).
+-- Pure literal-string checks -- no table access, safe to run anywhere.
+-- Expect every row's "matches" column to equal "expected".
 -- =============================================================================
 SELECT * FROM (VALUES
     ('H-Index (PaperID 4450)',                             'H-Index',                          FALSE),
@@ -325,14 +343,21 @@ SELECT * FROM (VALUES
     ('whole title is just Index',                           'Index',                            TRUE),
     ('whole title INDEX uppercase',                         'INDEX',                             TRUE),
     ('trailing dash-space-Index subtitle',                  'Proceedings Volume 5 - Index',      TRUE),
-    ('trailing em-dash Index subtitle',                      'Journal of X 2019 — Index',         TRUE)
+    ('trailing em-dash Index subtitle',                      'Journal of X 2019 — Index',         TRUE),
+    ('Correction to (PaperID 5365)',                        'Correction to: Blockchain-assisted secure data sharing', TRUE),
+    ('Correction colon',                                    'Correction: A prior study revisited', TRUE),
+    ('Publisher Correction',                                'Publisher Correction: A prior study',  TRUE),
+    ('Author Correction',                                   'Author Correction: A prior study',     TRUE),
+    ('Error correction codes (real paper, must not match)', 'Error correction codes for noisy quantum channels', FALSE),
+    ('Retraction (formally distinct, must not match)',      'Retraction of: A prior study',         FALSE)
 ) AS t(case_label, sample_title, expected)
 CROSS JOIN LATERAL (
     SELECT sample_title ~* (
         '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
         'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
         'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
-        'errat(a|um)|corrigend(a|um)|proceedings\s+of'
+        'errat(a|um)|corrigend(a|um)|proceedings\s+of|' ||
+        '^\s*(correction\s*(to\y|:)|publisher\s+correction\y|author\s+correction\y)'
     ) AS matches
 ) m
 ORDER BY case_label;
@@ -351,7 +376,8 @@ AND (
         '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
         'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
         'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
-        'errat(a|um)|corrigend(a|um)|proceedings\s+of'
+        'errat(a|um)|corrigend(a|um)|proceedings\s+of|' ||
+        '^\s*(correction\s*(to\y|:)|publisher\s+correction\y|author\s+correction\y)'
     )
     OR EXISTS (
         SELECT 1 FROM "Journals" j

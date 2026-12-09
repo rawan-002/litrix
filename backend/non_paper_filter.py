@@ -31,6 +31,18 @@ same "load once, not per-row" pattern as affiliation_verifier.py's
 load_known_dois()) -- it is not bundled into classify_non_paper_title()
 below, since the two scraper scripts already load their own DB state
 once per run and should pass the set in explicitly.
+
+2026-12-09 revision: signal (a) was extended to also match titles
+STARTING WITH "Correction to"/"Correction:"/"Publisher Correction"/
+"Author Correction" -- PaperID 5365 ("Correction to: Blockchain-assisted
+...") was missed by the original errata/corrigenda phrases, which say
+nothing about "correction". Anchored to the start of the title (not a
+bare \ycorrection\y anywhere) so a real paper merely discussing
+correction as a topic -- e.g. "Error correction codes for ..." -- never
+matches. Deliberately does NOT add a bare "Retraction" variant here --
+retractions are a formally distinct record type with their own handling
+elsewhere (tools/dedup_papers.py's _DISTINCT_RECORD_PREFIXES), not folded
+into this non-paper/erratum signal.
 """
 import re
 
@@ -40,7 +52,8 @@ TITLE_PATTERN_RE = re.compile(
     r'front\s+matter|back\s+matter|'
     r'(^\s*index\s*$)|(\s[-–—]\s*index\s*$)|'
     r'\bpreface\b|\bforeword\b|'
-    r'errat(a|um)|corrigend(a|um)|proceedings\s+of',
+    r'errat(a|um)|corrigend(a|um)|proceedings\s+of|'
+    r'^\s*(correction\s*(to\b|:)|publisher\s+correction\b|author\s+correction\b)',
     re.IGNORECASE,
 )
 

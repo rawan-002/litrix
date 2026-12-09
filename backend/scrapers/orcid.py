@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
 from non_paper_filter import classify_non_paper_title
+from preprint_filter import is_preprint_doi
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
@@ -568,18 +569,26 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
     # was before this slice.
     src = 'Manual' if w.get("_orcid_fallback") else 'OpenAlex'
     abstract_source = 'openalex' if abstract else None
+    # Policy decision (2026-12-09): preprints are not counted. Auto-exclude
+    # ON INSERT only (never a pre-existing row -- that's the separate,
+    # human-reviewed retroactive CSV's job) when this DOI belongs to a
+    # known preprint server. Still visible to admins, never deleted --
+    # same reversible "ExcludedReason" mechanism as the non-paper exclusion.
+    excluded_reason = 'preprint' if is_preprint_doi(doi) else None
     try:
         cur.execute('SAVEPOINT sp_paper')
         cur.execute('''
             INSERT INTO "ResearchPaper" (
                 "TenantID", "Title", "NormalizedTitle", "PubYear", "DOI", "JournalID",
                 "Abstract", "AbstractSource", "OpenAlexWorkID",
-                "Source", "RawData_Log", "ScrapedAt", "IsVerified"
+                "Source", "RawData_Log", "ScrapedAt", "IsVerified",
+                "ExcludedReason", "ExcludedAt"
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE,
+                    %s, (CASE WHEN %s IS NOT NULL THEN NOW() END))
             RETURNING "PaperID"
         ''', (tenant_id, title, norm, pub_year, doi, jid, abstract, abstract_source,
-              openalex_work_id, src, Json(raw_log)))
+              openalex_work_id, src, Json(raw_log), excluded_reason, excluded_reason))
         paper_id = cur.fetchone()[0]
         cur.execute('RELEASE SAVEPOINT sp_paper')
     except psycopg2.errors.UniqueViolation as e:

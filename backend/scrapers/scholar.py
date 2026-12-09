@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
 from non_paper_filter import classify_non_paper_title
+from preprint_filter import is_preprint_doi
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
 from serpapi_client import SerpApiClient
@@ -335,6 +336,7 @@ def main():
         n_inserted = n_existing = n_linked_new = 0
         n_enriched = n_journal_linked = 0
         n_skipped_non_paper = 0
+        n_auto_excluded_preprint = 0
         n_duplicate_in_run = 0
         # Phase 3.2 Slice 3 fix: SourceRecordIDs already attempted THIS
         # run. A duplicate within one fetch (e.g. Scholar's own paging
@@ -528,6 +530,23 @@ def main():
                             if operation_type != 'CREATED':
                                 operation_type = 'UPDATED'
 
+                        # Policy decision (2026-12-09): preprints are not
+                        # counted. Auto-exclude ON INSERT only (never a
+                        # pre-existing row -- that's the separate,
+                        # human-reviewed retroactive CSV's job) when the
+                        # newly-resolved DOI belongs to a known preprint
+                        # server. Still visible to admins, never deleted --
+                        # same reversible "ExcludedReason" mechanism as the
+                        # non-paper exclusion.
+                        if operation_type == 'CREATED' and final_doi and is_preprint_doi(final_doi):
+                            cur.execute('''
+                                UPDATE "ResearchPaper"
+                                SET "ExcludedReason" = 'preprint', "ExcludedAt" = NOW()
+                                WHERE "PaperID" = %s AND "ExcludedReason" IS NULL
+                            ''', (paper_id,))
+                            n_auto_excluded_preprint += 1
+                            print(f"  auto-excluded (preprint DOI): {title[:80]!r}")
+
                 cur.execute('''
                     INSERT INTO "Authors" (
                         "UserID", "PaperID", "AuthorOrder",
@@ -605,6 +624,7 @@ def main():
         print(f"  Journal linked:  {n_journal_linked}")
         print(f"  Duplicate in run:{n_duplicate_in_run}")
         print(f"  Skipped (non-paper): {n_skipped_non_paper}")
+        print(f"  Auto-excluded (preprint): {n_auto_excluded_preprint}")
         import_provenance.close_import_run_with_aggregate_counts_psycopg2(
             db, import_run_id, 'COMPLETED')
     except BaseException as exc:

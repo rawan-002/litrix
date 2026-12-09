@@ -8,6 +8,14 @@ reports/non_paper_scholar_records_approved_exclusions_2026-12-09.csv for
 the approved list itself) -- and sets "ResearchPaper"."ExcludedReason"/
 "ExcludedAt" for exactly those rows. Rows are NEVER deleted.
 
+"ExcludedReason" is a free-text VARCHAR(60) column -- there is no
+allowlist, in this script or at the DB level, restricting which reason
+strings are valid. 'erratum' (non-paper) and 'preprint' (2026-12-09,
+reports/preprint_records_audit_2026-12-09.sql's human-reviewed CSV) are
+both just ordinary values this script writes verbatim from the CSV, same
+as every other reason already in use ('committee_or_editorial',
+'garbled_record', 'proceedings_volume', ...).
+
 Safety:
   - Dry-run by default. Writes ONLY with --apply AND --confirm together
     (CLAUDE.md's "destructive scripts require --confirm" rule).

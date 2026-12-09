@@ -49,6 +49,15 @@ intentional, not a bug in this tool.
                            separate -- NOT folded into MATCH or an error
                            bucket, since it proves nothing either way)
 
+2026-12-09: when OpenAlex has nothing for a DOI, a read-only Crossref
+fallback (api.crossref.org/works/<doi>, see fetch_crossref_fallback())
+is tried before settling on NOT_FOUND_IN_OPENALEX. A Crossref hit
+produces one of the same four MATCH/YEAR_MISMATCH/NO_AUTHOR_OVERLAP/BOTH
+verdicts, suffixed '_CROSSREF' (e.g. 'MATCH_CROSSREF') so a reviewer can
+tell which provider resolved it. NOT_FOUND_IN_OPENALEX itself is now, in
+effect, "not found in OpenAlex OR Crossref" -- Crossref having nothing
+either leaves the plain, unsuffixed verdict.
+
 The title leg (token Jaccard >= TITLE_JACCARD_MIN) is NOT folded into the
 4-bucket verdict above -- the requested taxonomy has no title-specific
 bucket, and every row here already has a stored DOI, so a title mismatch
@@ -78,6 +87,8 @@ import os
 import re
 import sys
 import time
+
+import requests  # only used by fetch_crossref_fallback() below
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -242,6 +253,55 @@ def openalex_work_signals(work):
     return year, title, names
 
 
+CROSSREF_REQUEST_TIMEOUT = 15
+
+
+def crossref_user_agent():
+    """Polite User-Agent with a mailto token, read from the environment at
+    call time -- NEVER a hardcoded email (same convention
+    affiliation_institution_crosscheck.py's own USER_AGENT uses). Omits
+    the mailto clause entirely when LITRIX_CONTACT_EMAIL isn't set --
+    Crossref's own etiquette guide treats a plain User-Agent as
+    acceptable, just not preferential."""
+    contact_email = os.environ.get('LITRIX_CONTACT_EMAIL')
+    if contact_email:
+        return f'Litrix-DoiIdentityAudit/1.0 (mailto:{contact_email})'
+    return 'Litrix-DoiIdentityAudit/1.0'
+
+
+def fetch_crossref_fallback(doi):
+    """2026-12-09: read-only Crossref fallback (api.crossref.org/works/<doi>)
+    for a DOI OpenAlex could not resolve (NOT_FOUND_IN_OPENALEX) -- same
+    shape as openalex_work_signals()'s (year, title, names), so the
+    caller can feed it straight into decide_verdict()/title_token_jaccard().
+    Returns None on ANY failure (non-200, timeout, malformed JSON, no
+    DOI) -- this is a fallback for a tool that must never crash because
+    one more external call didn't pan out."""
+    if not doi:
+        return None
+    try:
+        resp = requests.get(
+            f'https://api.crossref.org/works/{doi}',
+            headers={'User-Agent': crossref_user_agent()},
+            timeout=CROSSREF_REQUEST_TIMEOUT,
+        )
+        if resp.status_code != 200:
+            return None
+        item = (resp.json() or {}).get('message') or {}
+    except Exception:
+        return None
+
+    titles = item.get('title') or []
+    title = titles[0] if titles else None
+    date = item.get('published-print') or item.get('published-online') or item.get('issued') or {}
+    year = (date.get('date-parts') or [[None]])[0][0]
+    names = [
+        ' '.join(filter(None, [a.get('given'), a.get('family')]))
+        for a in (item.get('author') or [])
+    ]
+    return year, title, [n for n in names if n]
+
+
 def decide_verdict(our_year, our_authors_raw, oa_year, oa_names):
     """Both legs of the shared rule (see module docstring): missing
     evidence on either side fails that leg -- never treated as
@@ -311,12 +371,26 @@ def main():
 
             work = oa_results.get(nd)
             if work is None:
-                verdict = 'NOT_FOUND_IN_OPENALEX'
-                oa_year = None
-                oa_title = None
-                oa_names = []
-                title_jaccard = 0.0
-                title_below_min = None
+                # 2026-12-09: Crossref fallback -- same shared identity
+                # rule, just against a different provider's record. A
+                # successful fallback gets a '_CROSSREF'-suffixed verdict
+                # so a reviewer can tell at a glance which provider
+                # resolved it; Crossref also having nothing leaves the
+                # verdict as plain NOT_FOUND_IN_OPENALEX (not found
+                # anywhere, not just not found in OpenAlex).
+                crossref_result = fetch_crossref_fallback(p['DOI'])
+                if crossref_result is None:
+                    verdict = 'NOT_FOUND_IN_OPENALEX'
+                    oa_year = None
+                    oa_title = None
+                    oa_names = []
+                    title_jaccard = 0.0
+                    title_below_min = None
+                else:
+                    oa_year, oa_title, oa_names = crossref_result
+                    verdict = decide_verdict(p['PubYear'], p['authors_raw'], oa_year, oa_names) + '_CROSSREF'
+                    title_jaccard = title_token_jaccard(p['Title'], oa_title)
+                    title_below_min = title_jaccard < TITLE_JACCARD_MIN
             else:
                 oa_year, oa_title, oa_names = openalex_work_signals(work)
                 verdict = decide_verdict(p['PubYear'], p['authors_raw'], oa_year, oa_names)

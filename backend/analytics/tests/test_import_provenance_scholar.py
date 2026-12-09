@@ -613,6 +613,67 @@ def main():
           f"run_token={stored_run_token_10!r} (expected 'tok-t10-xyz') "
           f"user={stored_user_10!r} (expected '{user_a}') -> {'PASS' if t10_pass else 'FAIL'}")
 
+    # ------------------------------------------------------------------
+    # Test 11 (2026-12-09 preprint policy decision): a brand-new paper
+    # whose OpenAlex-enrichment DOI belongs to a known preprint server
+    # (here, Research Square) is auto-excluded ON INSERT --
+    # ExcludedReason='preprint'/ExcludedAt set -- while still being
+    # written (never skipped like non_paper_filter.py's cases), still
+    # visible to admins. Test 12 is the negative control: a normal DOI on
+    # a new paper must NOT get excluded.
+    # ------------------------------------------------------------------
+    t11_title = f"{MARKER_TITLE} T11 preprint auto-exclude"
+    t11_preprint_doi = "10.21203/rs.3.rs-9999999/v1"
+    patch(
+        fetch=lambda sid: ([fake_article(t11_title, cites_id="t11")], []),
+        enrich=lambda title, authors: (t11_preprint_doi, "Research Square", None),
+    )
+    run_main("fake-scholar-11", user_a)
+    unpatch()
+
+    cur.execute('SELECT "PaperID","DOI","ExcludedReason","ExcludedAt" FROM "ResearchPaper" '
+                'WHERE "Title"=%s', (t11_title,))
+    rp11 = cur.fetchone()
+    if rp11:
+        created_paper_ids.append(rp11[0])
+    run11_id = latest_run_id(cur, tenant_a)
+    if run11_id and run11_id not in created_run_ids:
+        created_run_ids.append(run11_id)
+    t11_pass = (
+        rp11 is not None and rp11[1] == t11_preprint_doi
+        and rp11[2] == 'preprint' and rp11[3] is not None
+    )
+    results['11_preprint_doi_auto_excluded_on_insert'] = t11_pass
+    print(f"\nTest 11 (preprint DOI auto-excluded on insert): "
+          f"doi={rp11[1] if rp11 else None} excludedReason={rp11[2] if rp11 else None} "
+          f"(expected 'preprint') excludedAt={rp11[3] if rp11 else None} (expected set) "
+          f"-> {'PASS' if t11_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 12: negative control -- a normal (non-preprint) DOI on a new
+    # paper must NOT be auto-excluded.
+    # ------------------------------------------------------------------
+    t12_title = f"{MARKER_TITLE} T12 non-preprint doi not excluded"
+    patch(
+        fetch=lambda sid: ([fake_article(t12_title, cites_id="t12")], []),
+        enrich=lambda title, authors: ("10.1109/ACCESS.2023.1234567", "IEEE Access", None),
+    )
+    run_main("fake-scholar-12", user_a)
+    unpatch()
+
+    cur.execute('SELECT "PaperID","DOI","ExcludedReason" FROM "ResearchPaper" WHERE "Title"=%s',
+                (t12_title,))
+    rp12 = cur.fetchone()
+    if rp12:
+        created_paper_ids.append(rp12[0])
+    run12_id = latest_run_id(cur, tenant_a)
+    if run12_id and run12_id not in created_run_ids:
+        created_run_ids.append(run12_id)
+    t12_pass = rp12 is not None and rp12[2] is None
+    results['12_non_preprint_doi_not_excluded'] = t12_pass
+    print(f"\nTest 12 (non-preprint DOI, negative control): "
+          f"excludedReason={rp12[2] if rp12 else None} (expected None) -> {'PASS' if t12_pass else 'FAIL'}")
+
     conn.commit()
 
     # ------------------------------------------------------------------

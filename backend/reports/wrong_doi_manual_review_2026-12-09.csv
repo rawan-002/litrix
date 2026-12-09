@@ -1,0 +1,3 @@
+PaperID,DOI,Verdict,Reason
+6593,10.5742/mewfm.2024.95257638,MANUAL_WRONG_DOI,"DOI belongs to a different paper (""Assessing knowledge and preparedness in airway management..."", Alzahrani R.) -- confirmed by reading the record the DOI actually resolves to."
+5800,10.21125/inted.2017.1968,MANUAL_WRONG_DOI,"DOI belongs to the authors' own 2017 TAM paper, not this 2019 UTAUT paper -- confirmed by reading the record the DOI actually resolves to."

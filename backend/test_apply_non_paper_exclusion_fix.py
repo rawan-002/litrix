@@ -158,6 +158,17 @@ def main():
         and state5_after[0] == 'proceedings_volume'
     )
 
+    # --- T8 (2026-12-09): 'preprint' works exactly like any other free-text
+    # ExcludedReason -- no allowlist exists for this column. ---
+    p8 = create_paper('t8 preprint research square')
+    csv8 = write_csv([{'PaperID': p8, 'ExcludedReason': 'preprint'}])
+    with devnull_log() as log:
+        counts8 = apply_fix(conn, csv8, True, log)
+    state8 = paper_state(p8)
+    results['t8_preprint_reason_excluded'] = (
+        counts8['excluded'] == 1 and state8[0] == 'preprint' and state8[1] is not None
+    )
+
     print("\n=== Results ===")
     all_pass = True
     for name, ok in results.items():
@@ -167,7 +178,7 @@ def main():
     # Cleanup -- marker rows only.
     cur.execute('DELETE FROM "ResearchPaper" WHERE "PaperID" = ANY(%s)', (created_paper_ids,))
     conn.commit()
-    for path in [csv1, csv2, csv3, csv4, csv5, csv_tmp]:
+    for path in [csv1, csv2, csv3, csv4, csv5, csv_tmp, csv8]:
         try:
             os.remove(path)
         except OSError:

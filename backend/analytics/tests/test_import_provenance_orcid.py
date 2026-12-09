@@ -803,6 +803,54 @@ def main():
     print(f"\nTest 14 (--run-token stored in ConfigurationSnapshot): stored={stored_run_token_14!r} "
           f"(expected 'tok-t14-abc') -> {'PASS' if t14_pass else 'FAIL'}")
 
+    # ------------------------------------------------------------------
+    # Test 15 (2026-12-09 preprint policy decision): a brand-new work
+    # whose DOI belongs to a known preprint server (here, arXiv) is
+    # auto-excluded ON INSERT via direct upsert_work() -- same call shape
+    # as Test 13 -- ExcludedReason='preprint'/ExcludedAt set, still
+    # written (never skipped like the non-paper filter's cases).
+    # ------------------------------------------------------------------
+    user_15 = create_test_user(tenant_a)
+    t15_title = f"{MARKER} T15 preprint auto-exclude"
+    t15_doi = "10.48550/arXiv.2101.00001"
+    t15_work = fake_work(t15_title, doi=t15_doi, openalex_id="Wt15")
+    paper_id_15, was_new_15 = orcid.upsert_work(cur, t15_work, user_15)
+    conn.commit()
+
+    cur.execute('SELECT "DOI","ExcludedReason","ExcludedAt" FROM "ResearchPaper" WHERE "PaperID"=%s',
+                (paper_id_15,))
+    rp15 = cur.fetchone() if paper_id_15 else None
+    if paper_id_15:
+        created_paper_ids.append(paper_id_15)
+    t15_pass = (
+        paper_id_15 is not None and was_new_15 is True
+        and rp15 is not None and rp15[1] == 'preprint' and rp15[2] is not None
+    )
+    results['15_preprint_doi_auto_excluded_on_insert'] = t15_pass
+    print(f"\nTest 15 (preprint DOI auto-excluded on insert via upsert_work): "
+          f"doi={rp15[1] if rp15 else None} excludedReason={rp15[1] if rp15 else None} "
+          f"(expected 'preprint') excludedAt={rp15[2] if rp15 else None} (expected set) "
+          f"-> {'PASS' if t15_pass else 'FAIL'}")
+
+    # ------------------------------------------------------------------
+    # Test 16: negative control -- a normal (non-preprint) DOI on a new
+    # work must NOT be auto-excluded.
+    # ------------------------------------------------------------------
+    user_16 = create_test_user(tenant_a)
+    t16_title = f"{MARKER} T16 non-preprint doi not excluded"
+    t16_work = fake_work(t16_title, doi="10.1109/ACCESS.2023.1234567", openalex_id="Wt16")
+    paper_id_16, was_new_16 = orcid.upsert_work(cur, t16_work, user_16)
+    conn.commit()
+
+    cur.execute('SELECT "ExcludedReason" FROM "ResearchPaper" WHERE "PaperID"=%s', (paper_id_16,))
+    rp16 = cur.fetchone() if paper_id_16 else None
+    if paper_id_16:
+        created_paper_ids.append(paper_id_16)
+    t16_pass = paper_id_16 is not None and was_new_16 is True and rp16 is not None and rp16[0] is None
+    results['16_non_preprint_doi_not_excluded'] = t16_pass
+    print(f"\nTest 16 (non-preprint DOI, negative control): "
+          f"excludedReason={rp16[0] if rp16 else None} (expected None) -> {'PASS' if t16_pass else 'FAIL'}")
+
     conn.commit()
 
     # ------------------------------------------------------------------
