@@ -86,12 +86,14 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
 
 import psycopg2  # noqa: E402
 
-from litrix_db import setup_utf8_stdout  # noqa: E402
+from litrix_db import setup_utf8_stdout, guard_host, resolve_host  # noqa: E402
 from analytics.display_name import decode_linked_user_display_names  # noqa: E402
 from doi_pipeline.identity_match import (  # noqa: E402
     TITLE_JACCARD_MIN,
     YEAR_DIFF_MAX,
     author_lists_overlap,
+    parse_name,
+    split_author_list,
 )
 from doi_pipeline.normalize import normalize_doi, title_token_jaccard  # noqa: E402
 from scrapers.orcid import openalex_get  # noqa: E402
@@ -118,7 +120,13 @@ def _redact(text) -> str:
 def fetch_target_papers(conn, limit=None):
     """Read-only. Every ResearchPaper with a stored DOI whose Source is
     'Scholar' or whose DoiResolvedBy is set -- see module docstring for
-    why these two populations are in scope."""
+    why these two populations are in scope. Excludes any paper with
+    "ExcludedReason" IS NOT NULL (2026-12-09): the 34 non-paper Scholar
+    records (committee pages, editorial boards, etc.) are not research
+    output, so their DOIs -- if they even have one -- are not in scope
+    for an identity audit; every row this returns already satisfies
+    ExcludedReason IS NULL, so summary.json's "official set" count never
+    needs a second query."""
     sql = '''
         SELECT
             rp."PaperID", rp."Title", rp."DOI", rp."PubYear", rp."Source",
@@ -143,6 +151,7 @@ def fetch_target_papers(conn, limit=None):
         FROM "ResearchPaper" rp
         WHERE rp."DOI" IS NOT NULL AND rp."DOI" <> ''
           AND (rp."Source" = 'Scholar' OR rp."DoiResolvedBy" IS NOT NULL)
+          AND rp."ExcludedReason" IS NULL
         ORDER BY rp."PaperID"
     '''
     if limit:
@@ -154,10 +163,48 @@ def fetch_target_papers(conn, limit=None):
     for row in rows:
         # 2026-12-08 hotfix: never feed a raw, un-filtered FirstName/
         # LastName concatenation into the author-overlap leg -- see
-        # decode_linked_user_display_names()'s own docstring.
+        # decode_linked_user_display_names()'s own docstring. Kept on the
+        # row (not discarded) as albaha_authors -- the display-name chain,
+        # never FullName_Ar -- for the CSV's AlBahaAuthorsOnPaper column.
         linked_names = decode_linked_user_display_names(row.pop('linked_users_encoded'))
+        row['albaha_authors'] = linked_names
         row['authors_raw'] = (row.pop('authors_raw_text') or '') + ' | ' + ' | '.join(linked_names)
     return rows
+
+
+def _format_name_pair(initial, surname):
+    """(initial, surname) -- both as returned by doi_pipeline.identity_match's
+    parse_name(), i.e. lowercase -- rendered for human review, e.g.
+    ('m', 'krichen') -> 'Krichen M.'. Surname alone when there's no initial."""
+    if not surname:
+        return ''
+    if initial:
+        return f'{surname.capitalize()} {initial.upper()}.'
+    return surname.capitalize()
+
+
+def _parsed_author_pairs(pieces):
+    """Deduplicated (initial, surname) pairs from an iterable of raw name
+    pieces, in first-seen order -- the same shape/dedup
+    doi_pipeline.identity_match.author_lists_overlap() computes
+    internally, exposed here read-only for the CSV's OpenAlexAuthors/
+    MatchedAuthorCount columns. Never imports that function's own private
+    _dedup_preserve_order -- this is independent, display-only code, so a
+    future change to the shared matching rule can't silently change what
+    the CSV reports."""
+    return list(dict.fromkeys(
+        pair for pair in (parse_name(piece) for piece in pieces) if pair[1]))
+
+
+def matched_author_count(our_authors_raw, oa_names):
+    """How many (initial, surname) pairs our side and OpenAlex's side have
+    in common -- the same overlap count author_lists_overlap() uses
+    internally to decide MATCH/NO_AUTHOR_OVERLAP, surfaced as its own
+    number so a human reviewing the grey-zone CSV doesn't have to
+    recompute it by hand."""
+    ours = set(_parsed_author_pairs(split_author_list(our_authors_raw)))
+    theirs = set(_parsed_author_pairs(oa_names or []))
+    return len(ours & theirs)
 
 
 def fetch_openalex_batch(dois):
@@ -227,6 +274,7 @@ def main():
         print('ERROR: DATABASE_URL must be set (read-only; this tool never falls back to '
               'Django settings).')
         sys.exit(1)
+    guard_host(resolve_host(database_url))
 
     try:
         conn = psycopg2.connect(dsn=database_url, connect_timeout=15)
@@ -265,14 +313,23 @@ def main():
             if work is None:
                 verdict = 'NOT_FOUND_IN_OPENALEX'
                 oa_year = None
+                oa_title = None
+                oa_names = []
+                title_jaccard = 0.0
                 title_below_min = None
             else:
                 oa_year, oa_title, oa_names = openalex_work_signals(work)
                 verdict = decide_verdict(p['PubYear'], p['authors_raw'], oa_year, oa_names)
-                title_below_min = title_token_jaccard(p['Title'], oa_title) < TITLE_JACCARD_MIN
+                title_jaccard = title_token_jaccard(p['Title'], oa_title)
+                title_below_min = title_jaccard < TITLE_JACCARD_MIN
 
             key = (verdict, p['AffiliationVerified'])
             verdict_by_verified[key] = verdict_by_verified.get(key, 0) + 1
+
+            local_authors = [_format_name_pair(*pair)
+                              for pair in _parsed_author_pairs(split_author_list(p['authors_raw']))]
+            openalex_authors = [_format_name_pair(*pair)
+                                 for pair in _parsed_author_pairs(oa_names)]
 
             rows.append({
                 'PaperID': p['PaperID'],
@@ -283,8 +340,14 @@ def main():
                 'DoiResolvedBy': p['DoiResolvedBy'],
                 'AffiliationVerified': p['AffiliationVerified'],
                 'Verdict': verdict,
+                'OpenAlexTitle': (oa_title or '')[:200],
                 'OpenAlexYear': oa_year,
+                'OpenAlexAuthors': '; '.join(openalex_authors),
+                'LocalAuthors': '; '.join(local_authors),
+                'MatchedAuthorCount': matched_author_count(p['authors_raw'], oa_names),
+                'TitleJaccard': round(title_jaccard, 4),
                 'TitleJaccardBelowMin': title_below_min,
+                'AlBahaAuthorsOnPaper': '; '.join(p['albaha_authors']),
                 'StructuralFingerprint': p['structural_fingerprint'],
             })
 
@@ -297,15 +360,32 @@ def main():
         writer.writerows(rows)
     print(f'\nCSV written: {csv_path} ({len(rows)} rows)')
 
+    # Every row in `rows` already has ExcludedReason IS NULL (filtered at
+    # the SQL level in fetch_target_papers) -- the "official set" (what
+    # actually feeds the affiliation-review queue / public dashboard) is
+    # therefore just its AffiliationVerified=TRUE subset, no second query
+    # needed.
+    official_verdict_counts = {}
+    for (verdict, verified), count in verdict_by_verified.items():
+        if verified:
+            official_verdict_counts[verdict] = official_verdict_counts.get(verdict, 0) + count
+
     summary = {
         'total_audited': len(rows),
         'structural_fingerprint_count': structural_fingerprint_count,
         'note': ('structural_fingerprint_count is a data-quality signal (AuthorOrder NULL or '
                  'an unsplit AuthorNameRaw), counted independently of verdict -- it is NOT '
-                 'proof that any specific DOI is wrong.'),
+                 'proof that any specific DOI is wrong. total_audited and every count below '
+                 'already exclude ExcludedReason IS NOT NULL papers (filtered in the query).'),
         'verdict_by_affiliation_verified': {
             f'{verdict}__AffiliationVerified={verified}': count
             for (verdict, verified), count in sorted(verdict_by_verified.items(), key=str)
+        },
+        'official_set_affiliation_verified_true': {
+            'description': ('Counts restricted to AffiliationVerified = TRUE AND '
+                             'ExcludedReason IS NULL -- the official, counted set.'),
+            'total': sum(official_verdict_counts.values()),
+            'by_verdict': dict(sorted(official_verdict_counts.items())),
         },
     }
     summary_path = os.path.join(args.out_dir, 'summary.json')

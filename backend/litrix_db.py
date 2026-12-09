@@ -13,6 +13,7 @@ local Postgres via the discrete DB_* vars.
 import io
 import os
 import sys
+from urllib.parse import urlparse
 
 import psycopg2
 
@@ -31,14 +32,53 @@ _KEEPALIVE = dict(
     keepalives_interval=10, keepalives_count=5,
 )
 
+LOCAL_HOSTS = {'localhost', '127.0.0.1', '::1'}
+
+
+class ProductionGuardError(SystemExit):
+    """Raised (as a SystemExit) when a non-local target is refused."""
+
+
+_UNSET = object()
+
+
+def resolve_host(url=_UNSET):
+    """The host a connection would use: from `url` if given (explicit None
+    means "no DATABASE_URL", distinct from not passing anything, which
+    checks the current DATABASE_URL env var), else DB_HOST (defaulting to
+    'localhost', matching db()'s own default)."""
+    if url is _UNSET:
+        url = os.getenv('DATABASE_URL')
+    if url:
+        return (urlparse(url).hostname or '').strip('[]')
+    return os.getenv('DB_HOST', 'localhost')
+
+
+def guard_host(host):
+    """2026-12-09 -- added after a migration was accidentally run against
+    Neon production because DATABASE_URL was left set in .env from unrelated
+    manual work. Must never again depend on .env state alone: any non-local
+    host is refused unless LITRIX_ALLOW_PROD=1 is explicitly set in the
+    process environment. Exits before any connection is attempted."""
+    if host in LOCAL_HOSTS:
+        return
+    if os.environ.get('LITRIX_ALLOW_PROD') == '1':
+        return
+    print(f"Refusing to connect: target host is '{host}', which is not "
+          f"local. Set LITRIX_ALLOW_PROD=1 in the environment first if "
+          f"this is really intended.", file=sys.stderr)
+    raise ProductionGuardError(1)
+
 
 def db():
     """Canonical psycopg2 connection.
 
     DATABASE_URL (prod/Neon) when set, otherwise discrete DB_* vars
     (local Postgres). The single environment switch shared with Django.
+    Refuses a non-local target unless LITRIX_ALLOW_PROD=1 -- see guard_host().
     """
     url = os.getenv('DATABASE_URL')
+    guard_host(resolve_host(url))
     if url:
         return psycopg2.connect(url, connect_timeout=20, **_KEEPALIVE)
     return psycopg2.connect(

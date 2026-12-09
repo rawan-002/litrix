@@ -44,6 +44,14 @@ if not os.environ.get('DATABASE_URL'):
           'design (read-only; never falls back to Django settings).')
     sys.exit(1)
 
+# litrix_db.py lives at the repo root; guard_host()/resolve_host() are pure
+# functions with no Django dependency, so importing them doesn't reintroduce
+# a Django-settings fallback -- only db()'s own DB_* branch would do that,
+# and this tool never calls db().
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # noqa: E402
+from litrix_db import guard_host, resolve_host  # noqa: E402
+guard_host(resolve_host(os.environ['DATABASE_URL']))
+
 import psycopg2  # noqa: E402
 import sqlparse  # noqa: E402
 from sqlparse import tokens as T  # noqa: E402
