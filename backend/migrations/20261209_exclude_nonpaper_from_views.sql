@@ -1,16 +1,30 @@
--- Exclude non-paper Scholar-imported records from the two shared views
--- that otherwise have NO exclusion filter of their own -- v_top_papers
--- and v_paper_details (previously redefined by
--- 20260615_fix_journalrankings_duplicate_rows.sql, which this
--- CREATE OR REPLACE is based on verbatim plus the one new WHERE clause
--- below; column lists are unchanged, so CREATE OR REPLACE is safe).
+-- =============================================================================
+-- v_top_papers / v_paper_details -- exclude non-paper Scholar-imported
+-- records (2026-12-09).
 --
--- Every consumer of these two views picks up the exclusion automatically
--- EXCEPT where the consumer re-joins "ResearchPaper" directly for a
--- second filter (overview()'s top_papers_sql, exports.py's Journals/
--- Conferences sheets) -- those still need their own direct fix, tracked
--- separately in reports/non_paper_scholar_records_audit_2026-12-09.sql's
--- site list.
+-- REBASED 2026-12-09 on the production (Neon) dump captured the same day,
+-- backend/reports/views_dump_before_nonpaper_2026-12-09.txt, NOT on this
+-- repo's 20260615_fix_journalrankings_duplicate_rows.sql (which had
+-- drifted from production on v_paper_details):
+--   - the first-author department join uses
+--     department_for_paper(w."DepartmentID", rp."PubYear") (the year-rule
+--     redirect from 20261205b_department_attribution_year_rule.sql) --
+--     this repo's 20260615 text still joined on the raw w."DepartmentID",
+--     which would have SILENTLY REVERTED that rule had it been applied
+--     as-is;
+--   - venue_type is COALESCE(rp."VenueType", j."VenueType"), not a bare
+--     j."VenueType".
+-- v_top_papers matches the repo's 20260615 definition exactly (confirmed
+-- against the dump) -- no drift there, only the added filter.
+--
+-- Every selected column, CTE, join and expression below is otherwise
+-- byte-for-byte identical to the production dump; the ONLY change in
+-- each view is the added final WHERE rp."ExcludedReason" IS NULL.
+--
+-- Idempotent on re-run: CREATE OR REPLACE for every view.
+-- =============================================================================
+
+BEGIN;
 
 CREATE OR REPLACE VIEW v_top_papers AS
  SELECT rp."PaperID" AS paper_id,
@@ -34,13 +48,12 @@ CREATE OR REPLACE VIEW v_top_papers AS
    FROM "ResearchPaper" rp
      JOIN v_paper_citations pc ON pc."PaperID" = rp."PaperID"
      LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-     LEFT JOIN LATERAL (
-         SELECT "Quartile", "ImpactFactor"
+     LEFT JOIN LATERAL ( SELECT "JournalRankings"."Quartile",
+            "JournalRankings"."ImpactFactor"
            FROM "JournalRankings"
-          WHERE "JournalID" = rp."JournalID"
-          ORDER BY "RankingYear" DESC NULLS LAST, "Source"
-          LIMIT 1
-     ) jr ON TRUE
+          WHERE "JournalRankings"."JournalID" = rp."JournalID"
+          ORDER BY "JournalRankings"."RankingYear" DESC NULLS LAST, "JournalRankings"."Source"
+         LIMIT 1) jr ON true
   WHERE rp."ExcludedReason" IS NULL;
 
 CREATE OR REPLACE VIEW v_paper_details AS
@@ -81,7 +94,7 @@ CREATE OR REPLACE VIEW v_paper_details AS
     rp."Indexing" AS indexing,
     pc.citations,
     j."JournalName" AS journal_name,
-    j."VenueType" AS venue_type,
+    COALESCE(rp."VenueType", j."VenueType") AS venue_type,
     jr."Quartile" AS quartile,
     jr."ImpactFactor" AS impact_factor,
     fa."UserID" AS first_author_user_id,
@@ -95,17 +108,18 @@ CREATE OR REPLACE VIEW v_paper_details AS
    FROM "ResearchPaper" rp
      LEFT JOIN v_paper_citations pc ON pc."PaperID" = rp."PaperID"
      LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-     LEFT JOIN LATERAL (
-         SELECT "Quartile", "ImpactFactor"
+     LEFT JOIN LATERAL ( SELECT "JournalRankings"."Quartile",
+            "JournalRankings"."ImpactFactor"
            FROM "JournalRankings"
-          WHERE "JournalID" = rp."JournalID"
-          ORDER BY "RankingYear" DESC NULLS LAST, "Source"
-          LIMIT 1
-     ) jr ON TRUE
+          WHERE "JournalRankings"."JournalID" = rp."JournalID"
+          ORDER BY "JournalRankings"."RankingYear" DESC NULLS LAST, "JournalRankings"."Source"
+         LIMIT 1) jr ON true
      LEFT JOIN first_author fa ON fa."PaperID" = rp."PaperID"
      LEFT JOIN "Works_In" w ON w."UserID" = fa."UserID" AND w."IsCurrentPosition" = true
-     LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
+     LEFT JOIN "Department" d ON d."DepartmentID" = department_for_paper(w."DepartmentID", rp."PubYear")
      LEFT JOIN albaha_authors aa ON aa."PaperID" = rp."PaperID"
      LEFT JOIN external_authors ext ON ext."PaperID" = rp."PaperID"
      LEFT JOIN raw_scraped_authors rsa ON rsa."PaperID" = rp."PaperID"
   WHERE rp."ExcludedReason" IS NULL;
+
+COMMIT;

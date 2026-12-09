@@ -1,7 +1,11 @@
--- Rollback for 20261209_exclude_nonpaper_from_views.sql -- restores
--- v_top_papers/v_paper_details to the exact definition from
--- 20260615_fix_journalrankings_duplicate_rows.sql (no WHERE clause),
--- verbatim.
+-- Rollback for 20261209_exclude_nonpaper_from_views.sql -- restores the
+-- exact v_top_papers / v_paper_details definitions from the production
+-- (Neon) dump, backend/reports/views_dump_before_nonpaper_2026-12-09.txt,
+-- verbatim (NOT this repo's pre-2026-12-09 20260615 text, which had
+-- drifted from production on v_paper_details -- see the forward
+-- migration's header comment).
+
+BEGIN;
 
 CREATE OR REPLACE VIEW v_top_papers AS
  SELECT rp."PaperID" AS paper_id,
@@ -25,13 +29,12 @@ CREATE OR REPLACE VIEW v_top_papers AS
    FROM "ResearchPaper" rp
      JOIN v_paper_citations pc ON pc."PaperID" = rp."PaperID"
      LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-     LEFT JOIN LATERAL (
-         SELECT "Quartile", "ImpactFactor"
+     LEFT JOIN LATERAL ( SELECT "JournalRankings"."Quartile",
+            "JournalRankings"."ImpactFactor"
            FROM "JournalRankings"
-          WHERE "JournalID" = rp."JournalID"
-          ORDER BY "RankingYear" DESC NULLS LAST, "Source"
-          LIMIT 1
-     ) jr ON TRUE;
+          WHERE "JournalRankings"."JournalID" = rp."JournalID"
+          ORDER BY "JournalRankings"."RankingYear" DESC NULLS LAST, "JournalRankings"."Source"
+         LIMIT 1) jr ON true;
 
 CREATE OR REPLACE VIEW v_paper_details AS
  WITH first_author AS (
@@ -71,7 +74,7 @@ CREATE OR REPLACE VIEW v_paper_details AS
     rp."Indexing" AS indexing,
     pc.citations,
     j."JournalName" AS journal_name,
-    j."VenueType" AS venue_type,
+    COALESCE(rp."VenueType", j."VenueType") AS venue_type,
     jr."Quartile" AS quartile,
     jr."ImpactFactor" AS impact_factor,
     fa."UserID" AS first_author_user_id,
@@ -85,16 +88,17 @@ CREATE OR REPLACE VIEW v_paper_details AS
    FROM "ResearchPaper" rp
      LEFT JOIN v_paper_citations pc ON pc."PaperID" = rp."PaperID"
      LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-     LEFT JOIN LATERAL (
-         SELECT "Quartile", "ImpactFactor"
+     LEFT JOIN LATERAL ( SELECT "JournalRankings"."Quartile",
+            "JournalRankings"."ImpactFactor"
            FROM "JournalRankings"
-          WHERE "JournalID" = rp."JournalID"
-          ORDER BY "RankingYear" DESC NULLS LAST, "Source"
-          LIMIT 1
-     ) jr ON TRUE
+          WHERE "JournalRankings"."JournalID" = rp."JournalID"
+          ORDER BY "JournalRankings"."RankingYear" DESC NULLS LAST, "JournalRankings"."Source"
+         LIMIT 1) jr ON true
      LEFT JOIN first_author fa ON fa."PaperID" = rp."PaperID"
      LEFT JOIN "Works_In" w ON w."UserID" = fa."UserID" AND w."IsCurrentPosition" = true
-     LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
+     LEFT JOIN "Department" d ON d."DepartmentID" = department_for_paper(w."DepartmentID", rp."PubYear")
      LEFT JOIN albaha_authors aa ON aa."PaperID" = rp."PaperID"
      LEFT JOIN external_authors ext ON ext."PaperID" = rp."PaperID"
      LEFT JOIN raw_scraped_authors rsa ON rsa."PaperID" = rp."PaperID";
+
+COMMIT;
