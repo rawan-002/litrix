@@ -54,15 +54,34 @@ def resolve_host(url=_UNSET):
     return os.getenv('DB_HOST', 'localhost')
 
 
+def _running_in_deployed_context():
+    """True on Render (accounts/sync_views.py shells out to scrapers/*.py,
+    citations/refresh_hybrid.py, affiliation_verifier.py as subprocesses
+    there -- they all connect via db(), and Render's DATABASE_URL is
+    always Neon) or inside a GitHub Actions workflow (integrity.yml runs
+    tools/integrity_check.py against the DATABASE_URL secret). Both
+    platforms set their own variable to the literal string 'true' --
+    checked here, not guessed from DATABASE_URL's shape, so this can
+    never be set by anything an attacker-controlled input influences. A
+    local Windows dev machine never has either set, so the guard still
+    protects the laptop."""
+    return os.environ.get('RENDER') == 'true' or os.environ.get('GITHUB_ACTIONS') == 'true'
+
+
 def guard_host(host):
     """2026-12-09 -- added after a migration was accidentally run against
     Neon production because DATABASE_URL was left set in .env from unrelated
     manual work. Must never again depend on .env state alone: any non-local
     host is refused unless LITRIX_ALLOW_PROD=1 is explicitly set in the
-    process environment. Exits before any connection is attempted."""
+    process environment, OR this is a deployed context (Render/GitHub
+    Actions -- see _running_in_deployed_context()) where DATABASE_URL is
+    always the real production value by design. Exits before any
+    connection is attempted."""
     if host in LOCAL_HOSTS:
         return
     if os.environ.get('LITRIX_ALLOW_PROD') == '1':
+        return
+    if _running_in_deployed_context():
         return
     print(f"Refusing to connect: target host is '{host}', which is not "
           f"local. Set LITRIX_ALLOW_PROD=1 in the environment first if "

@@ -29,6 +29,11 @@ jobs:
       - name: Run integrity check
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          # Belt and braces: litrix_db.py's guard_host() already allows a
+          # non-local host when GITHUB_ACTIONS=true (set automatically by
+          # the runner), but this is set explicitly too so the step never
+          # depends on that platform detection alone.
+          LITRIX_ALLOW_PROD: "1"
         run: |
           if [ -z "$DATABASE_URL" ]; then
             echo "::warning::DATABASE_URL secret is not set — skipping integrity check."

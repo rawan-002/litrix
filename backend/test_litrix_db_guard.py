@@ -9,11 +9,14 @@
 #   cd backend
 #   python test_litrix_db_guard.py
 import os
+import subprocess
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from litrix_db import ProductionGuardError, guard_host, resolve_host  # noqa: E402
+
+BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 class ResolveHostTests(unittest.TestCase):
@@ -48,13 +51,17 @@ class ResolveHostTests(unittest.TestCase):
 
 class GuardHostTests(unittest.TestCase):
     def setUp(self):
-        self._old_allow = os.environ.pop('LITRIX_ALLOW_PROD', None)
+        self._old_env = {
+            k: os.environ.pop(k, None)
+            for k in ('LITRIX_ALLOW_PROD', 'RENDER', 'GITHUB_ACTIONS')
+        }
 
     def tearDown(self):
-        if self._old_allow is None:
-            os.environ.pop('LITRIX_ALLOW_PROD', None)
-        else:
-            os.environ['LITRIX_ALLOW_PROD'] = self._old_allow
+        for k, old in self._old_env.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
 
     def test_localhost_always_allowed(self):
         guard_host('localhost')  # must not raise
@@ -81,6 +88,23 @@ class GuardHostTests(unittest.TestCase):
 
     def test_remote_host_with_wrong_flag_value_still_refuses(self):
         os.environ['LITRIX_ALLOW_PROD'] = 'true'  # only the literal '1' counts
+        with self.assertRaises(ProductionGuardError):
+            guard_host('some-remote-host')
+
+    def test_render_true_allows_remote_host_without_flag(self):
+        os.environ['RENDER'] = 'true'
+        guard_host('ep-fragrant-violet.neon.tech')  # must not raise
+
+    def test_github_actions_true_allows_remote_host_without_flag(self):
+        os.environ['GITHUB_ACTIONS'] = 'true'
+        guard_host('ep-fragrant-violet.neon.tech')  # must not raise
+
+    def test_render_wrong_value_still_refuses(self):
+        os.environ['RENDER'] = '1'  # Render sets the literal string 'true', not '1'
+        with self.assertRaises(ProductionGuardError):
+            guard_host('some-remote-host')
+
+    def test_neither_flag_nor_deployed_context_refuses(self):
         with self.assertRaises(ProductionGuardError):
             guard_host('some-remote-host')
 
@@ -112,6 +136,37 @@ class DbFunctionGuardIntegrationTests(unittest.TestCase):
         os.environ['DATABASE_URL'] = 'postgres://user:pass@prod.example.com:5432/db'
         with self.assertRaises(ProductionGuardError):
             db()
+
+
+class SubprocessInheritanceTests(unittest.TestCase):
+    """accounts/sync_views.py spawns scrapers/orcid.py etc. via
+    subprocess.run(..., env=os.environ.copy()) -- confirms the guard
+    actually sees RENDER through that exact inheritance path (a real
+    child process), not just when checked in-process."""
+
+    _CHECK_SNIPPET = (
+        "import sys; sys.path.insert(0, {backend!r}); "
+        "from litrix_db import guard_host; "
+        "guard_host('ep-fragrant-violet.neon.tech')"
+    ).format(backend=BACKEND_DIR)
+
+    def _run_child(self, extra_env):
+        env = os.environ.copy()
+        for k in ('LITRIX_ALLOW_PROD', 'RENDER', 'GITHUB_ACTIONS'):
+            env.pop(k, None)
+        env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, '-c', self._CHECK_SNIPPET],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+
+    def test_subprocess_on_render_is_allowed(self):
+        result = self._run_child({'RENDER': 'true'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_subprocess_without_render_is_refused(self):
+        result = self._run_child({})
+        self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == '__main__':
