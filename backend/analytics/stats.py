@@ -135,10 +135,17 @@ def verified_affil_clause(albaha_only, alias):
     """CONFIRMED Al-Baha only (AffiliationVerified = TRUE), or '' when the
     filter is off. Use for every OFFICIAL number: KPIs, their drill-downs, and
     the official export — so the figure is defensible and a KPI always equals
-    the rows you see when you open it."""
+    the rows you see when you open it.
+
+    2026-12-09: unconditionally excludes non-paper Scholar-imported records
+    (committee/editorial-board/call-for-papers/etc., see
+    reports/non_paper_scholar_records_audit_2026-12-09.sql) regardless of
+    albaha_only — exclusion ≠ affiliation, a junk row is never a real paper
+    no matter which Al-Baha filter state the dashboard is in."""
+    excluded = f' AND ({alias}."ExcludedReason" IS NULL)'
     if not albaha_only:
-        return ''
-    return f' AND ({alias}."AffiliationVerified" = TRUE)'
+        return excluded
+    return excluded + f' AND ({alias}."AffiliationVerified" = TRUE)'
 
 
 def active_affil_clause(albaha_only, alias):
@@ -150,10 +157,14 @@ def active_affil_clause(albaha_only, alias):
     (The Top Papers list in views.overview() is the current consumer of this
     policy; it applies the same `IS DISTINCT FROM FALSE` predicate inline as a
     correlated subquery because it selects from the v_top_papers view, which has
-    no `rp` alias to hang this clause on. New list endpoints should call this.)"""
+    no `rp` alias to hang this clause on. New list endpoints should call this.)
+
+    2026-12-09: unconditionally excludes non-paper records, same reasoning
+    as verified_affil_clause() above."""
+    excluded = f' AND ({alias}."ExcludedReason" IS NULL)'
     if not albaha_only:
-        return ''
-    return f' AND ({alias}."AffiliationVerified" IS DISTINCT FROM FALSE)'
+        return excluded
+    return excluded + f' AND ({alias}."AffiliationVerified" IS DISTINCT FROM FALSE)'
 
 
 # This-period (FOCUS_YEARS) per-paper stats for the /departments page.

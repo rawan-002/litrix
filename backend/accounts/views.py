@@ -361,14 +361,16 @@ def public_stats(request):
             SELECT
                 (SELECT COUNT(*) FROM "Users"
                  WHERE "UserType" = 'Researcher')                AS researchers,
-                (SELECT COUNT(*) FROM "ResearchPaper")           AS papers,
+                (SELECT COUNT(*) FROM "ResearchPaper"
+                 WHERE "ExcludedReason" IS NULL)                 AS papers,
                 (SELECT COUNT(DISTINCT "JournalID")
                  FROM "JournalRankings"
                  WHERE "Quartile" = 'Q1')                        AS q1_journals,
                 (SELECT COUNT(*) FROM "Department"
                  WHERE "TenantID" = 1)                           AS departments,
                 (SELECT COUNT(*) FROM "ResearchPaper"
-                 WHERE "PubYear" = EXTRACT(YEAR FROM NOW())::int) AS papers_this_year
+                 WHERE "PubYear" = EXTRACT(YEAR FROM NOW())::int
+                   AND "ExcludedReason" IS NULL)                  AS papers_this_year
         """)
         r = cur.fetchone()
     return Response({

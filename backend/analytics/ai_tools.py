@@ -209,7 +209,8 @@ def get_top_researchers(department=None, limit=10, department_id=None, *, tenant
                 (SELECT COUNT(*) FROM "Authors" a
                   JOIN "ResearchPaper" rp2 ON rp2."PaperID" = a."PaperID"
                   WHERE a."UserID" = u."UserID"
-                    AND rp2."AffiliationVerified" = TRUE) AS papers
+                    AND rp2."AffiliationVerified" = TRUE
+                    AND rp2."ExcludedReason" IS NULL) AS papers
             FROM "Users" u
             JOIN "Researcher" r ON r."UserID" = u."UserID"
             LEFT JOIN LATERAL (
@@ -294,7 +295,8 @@ def find_researcher(name, *, tenant_id):
                 (SELECT COUNT(*) FROM "Authors" a
                   JOIN "ResearchPaper" rp2 ON rp2."PaperID" = a."PaperID"
                   WHERE a."UserID" = u."UserID"
-                    AND rp2."AffiliationVerified" = TRUE) AS papers,
+                    AND rp2."AffiliationVerified" = TRUE
+                    AND rp2."ExcludedReason" IS NULL) AS papers,
                 r."ResearchInterests",
                 -- Q1 count: same journal-only eligibility (_JELIG) and alias
                 -- shape get_overview_stats/compare_departments use, confirmed
@@ -308,6 +310,7 @@ def find_researcher(name, *, tenant_id):
                       ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
                   WHERE a."UserID" = u."UserID"
                     AND rp."AffiliationVerified" = TRUE
+                    AND rp."ExcludedReason" IS NULL
                     AND jr."Quartile" = 'Q1'{_JELIG}) AS q1_papers
             FROM "Users" u
             JOIN "Researcher" r ON r."UserID" = u."UserID"
@@ -475,6 +478,7 @@ def get_researcher_topics(name, *, tenant_id):
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             WHERE a."UserID" = %s AND rp."AffiliationVerified" = TRUE AND rp."TenantID" = %s
+              AND rp."ExcludedReason" IS NULL
         ''', [user_id, tenant_id])
         papers = cur.fetchall()
 
@@ -858,6 +862,7 @@ def get_my_stats(*, user_id, tenant_id):
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             WHERE a."UserID" = %s AND rp."TenantID" = %s AND rp."AffiliationVerified" IS NULL
+              AND rp."ExcludedReason" IS NULL
         ''', [user_id, tenant_id])
         pending_verification = cur.fetchone()[0]
 

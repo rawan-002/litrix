@@ -259,6 +259,14 @@ def find_existing_paper_by_doi_global(cur, normalized_doi):
     already owns. Used both to decide NEW vs CLAIM at submission-creation
     time and to RE-VERIFY at approval time (Phase 3.3 correction: never
     trust a client-supplied existingPaperId or a snapshot taken earlier)."""
+    # Deliberately NOT filtering out excluded rows here: "ResearchPaper"
+    # still enforces uq_paper_doi_normalized across ALL rows regardless of
+    # "ExcludedReason", so skipping an excluded row here would let a new
+    # submission attempt a doomed, constraint-violating INSERT for a DOI
+    # that's already taken -- worse than today's correct (if confusing)
+    # CLAIM offer against the excluded row. A DOI collision with an
+    # excluded junk record needs human resolution either way; the CLAIM
+    # flow surfacing it is the lesser-risk path.
     cur.execute('SELECT "PaperID" FROM "ResearchPaper" WHERE LOWER("DOI") = LOWER(%s)', (normalized_doi,))
     row = cur.fetchone()
     return row[0] if row else None

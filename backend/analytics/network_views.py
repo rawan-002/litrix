@@ -130,6 +130,7 @@ from_openalex AS (
     WHERE a."UserID" = ANY(%s)
       {year_sql}
       AND rp."TenantID" = %s
+      AND rp."ExcludedReason" IS NULL
       AND jsonb_typeof(elem) = 'object'
       AND a."UserID" NOT IN (SELECT "UserID" FROM from_scholar)
 ),
@@ -224,6 +225,7 @@ WITH centre_concepts AS (
     WHERE a."UserID" = %s
       {year_sql_centre}
       AND rp."TenantID" = %s
+      AND rp."ExcludedReason" IS NULL
       AND TRIM(elem->>'display_name') IS NOT NULL
       AND LENGTH(TRIM(elem->>'display_name')) BETWEEN 3 AND 80
       AND ((elem->>'score')::float IS NULL OR (elem->>'score')::float >= %s)
@@ -241,6 +243,7 @@ coauthor_ids AS (
                       AND a2."UserID" <> a1."UserID"
     JOIN "ResearchPaper" rp1 ON rp1."PaperID" = a1."PaperID"
                              AND rp1."TenantID" = %s
+                             AND rp1."ExcludedReason" IS NULL
     WHERE a1."UserID" = %s
 ),
 candidate_concepts AS (
@@ -277,6 +280,7 @@ candidate_concepts AS (
     WHERE a."UserID" <> %s
       {year_sql_cand}
       AND rp."TenantID" = %s
+      AND rp."ExcludedReason" IS NULL
       AND TRIM(elem->>'display_name') IS NOT NULL
       AND LENGTH(TRIM(elem->>'display_name')) BETWEEN 3 AND 80
       AND ((elem->>'score')::float IS NULL OR (elem->>'score')::float >= %s)
@@ -293,7 +297,9 @@ SELECT cc."UserID",
        COALESCE(d."DepartmentName", 'Unaffiliated')                AS dept,
        COUNT(DISTINCT cc.lname)                                     AS overlap,
        (cc."UserID" IN (SELECT "UserID" FROM coauthor_ids))         AS already_collab,
-       (SELECT COUNT(*) FROM "Authors" ax WHERE ax."UserID" = cc."UserID") AS papers
+       (SELECT COUNT(*) FROM "Authors" ax
+          JOIN "ResearchPaper" rpx ON rpx."PaperID" = ax."PaperID"
+         WHERE ax."UserID" = cc."UserID" AND rpx."ExcludedReason" IS NULL) AS papers
 FROM candidate_concepts cc
 JOIN centre_concepts c ON c.lname = cc.lname
 JOIN "Users" u ON u."UserID" = cc."UserID" AND u."TenantID" = %s
@@ -438,7 +444,9 @@ def researcher_network(request, pk):
             f'       {_display_name_expr("u")}, '
             '       u."Litrix_ID", '
             '       d."DepartmentName", '
-            '       (SELECT COUNT(*) FROM "Authors" a WHERE a."UserID" = u."UserID") '
+            '       (SELECT COUNT(*) FROM "Authors" a '
+            '          JOIN "ResearchPaper" rpc ON rpc."PaperID" = a."PaperID" '
+            '         WHERE a."UserID" = u."UserID" AND rpc."ExcludedReason" IS NULL) '
             'FROM "Users" u '
             'LEFT JOIN LATERAL ('
             '    SELECT wx."DepartmentID", dx."DepartmentName" '
@@ -479,6 +487,7 @@ def researcher_network(request, pk):
                 WHERE a1."UserID" = %s
                   {year_sql}
                   AND rp."TenantID" = %s
+                  AND rp."ExcludedReason" IS NULL
                 GROUP BY a2."UserID"
                 HAVING COUNT(DISTINCT rp."PaperID") >= %s
             )
@@ -486,7 +495,9 @@ def researcher_network(request, pk):
                    COALESCE({_display_name_expr('u')}, '—') AS label,
                    COALESCE(d."DepartmentName", 'Unaffiliated') AS dept,
                    cp.shared,
-                   (SELECT COUNT(*) FROM "Authors" a WHERE a."UserID" = u."UserID") AS total_papers
+                   (SELECT COUNT(*) FROM "Authors" a
+                      JOIN "ResearchPaper" rpc ON rpc."PaperID" = a."PaperID"
+                     WHERE a."UserID" = u."UserID" AND rpc."ExcludedReason" IS NULL) AS total_papers
             FROM coauthor_papers cp
             JOIN "Users" u ON u."UserID" = cp.coauthor_id AND u."TenantID" = %s
             LEFT JOIN LATERAL (
@@ -573,6 +584,7 @@ def researcher_network(request, pk):
                     WHERE a."UserID" = %s
                       {year_sql}
                       AND rp."TenantID" = %s
+                      AND rp."ExcludedReason" IS NULL
                       AND ship->'author'->>'display_name' IS NOT NULL
                       AND TRIM(ship->'author'->>'display_name') <> ''
                 ),

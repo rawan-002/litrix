@@ -25,6 +25,7 @@ OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
+from non_paper_filter import classify_non_paper_title
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
 from serpapi_client import SerpApiClient
@@ -322,8 +323,18 @@ def main():
                                 f"(resolved earlier, now missing -- race or deletion)")
         print(f"Researcher: {row[0]}\n")
 
+        # Preloaded once per run (same pattern as affiliation_verifier.py's
+        # load_known_dois()) -- signal (b) for classify_non_paper_title()
+        # below: a scraped title that's just a venue name, not a paper.
+        cur.execute(
+            'SELECT LOWER(TRIM("JournalName")) FROM "Journals" WHERE "JournalName" IS NOT NULL '
+            'UNION SELECT LOWER(TRIM("NormalizedName")) FROM "Journals" WHERE "NormalizedName" IS NOT NULL'
+        )
+        known_venue_names = {r[0] for r in cur.fetchall() if r[0]}
+
         n_inserted = n_existing = n_linked_new = 0
         n_enriched = n_journal_linked = 0
+        n_skipped_non_paper = 0
         n_duplicate_in_run = 0
         # Phase 3.2 Slice 3 fix: SourceRecordIDs already attempted THIS
         # run. A duplicate within one fetch (e.g. Scholar's own paging
@@ -399,6 +410,17 @@ def main():
                     paper_id, existing_doi, existing_journal = existing
                     n_existing += 1
                     operation_type = 'SKIPPED'  # upgraded to UPDATED below if actually enriched
+                elif classify_non_paper_title(title, known_venue_names):
+                    # Not an existing-row false negative to fix retroactively
+                    # (reports/non_paper_scholar_records_audit_2026-12-09.sql)
+                    # -- never write it at all. Only the two ingestion-safe
+                    # signals reach here (see non_paper_filter.py's module
+                    # docstring for why the audit's other two signals stay
+                    # retroactive-only).
+                    n_skipped_non_paper += 1
+                    print(f"  skipped (non-paper record): {title[:80]!r}")
+                    cur.execute('RELEASE SAVEPOINT sp_article')
+                    continue
                 else:
                     year = a.get("year")
                     try:
@@ -582,6 +604,7 @@ def main():
         print(f"  Enriched:        {n_enriched}")
         print(f"  Journal linked:  {n_journal_linked}")
         print(f"  Duplicate in run:{n_duplicate_in_run}")
+        print(f"  Skipped (non-paper): {n_skipped_non_paper}")
         import_provenance.close_import_run_with_aggregate_counts_psycopg2(
             db, import_run_id, 'COMPLETED')
     except BaseException as exc:

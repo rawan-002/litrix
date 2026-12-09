@@ -77,7 +77,8 @@ def find_doi_exact_match(cur, tenant_id, doi):
         return None
     cur.execute(
         'SELECT "PaperID", "Title", "PubYear" FROM "ResearchPaper" '
-        'WHERE "TenantID" = %s AND lower(trim("DOI")) = %s LIMIT 1',
+        'WHERE "TenantID" = %s AND lower(trim("DOI")) = %s '
+        'AND "ExcludedReason" IS NULL LIMIT 1',
         (tenant_id, normalized),
     )
     row = cur.fetchone()

@@ -657,7 +657,7 @@ def export_my_papers(request):
         except ValueError:
             return response.Response({'error': 'years must be a comma-separated list of integers'}, status=400)
 
-    where = ['a."UserID" = %s']
+    where = ['a."UserID" = %s', 'rp."ExcludedReason" IS NULL']
     params = [request.user.user_id]
     if years:
         where.append('rp."PubYear" = ANY(%s)')

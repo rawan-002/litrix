@@ -132,6 +132,7 @@ def submission_detail(request, submission_id):
                AND d."PaperID"      = rp."PaperID"
             WHERE a."UserID" = %s
               AND rp."PubYear" = ANY(%s)
+              AND rp."ExcludedReason" IS NULL
             ORDER BY rp."PubYear" DESC NULLS LAST, rp."Title"
         ''', [submission_id, request.user.user_id, target_years])
 
@@ -243,7 +244,8 @@ def record_decision(request, submission_id):
                    JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
                    WHERE a."UserID"  = %s
                      AND a."PaperID" = %s
-                     AND rp."PubYear" = ANY(%s)''',
+                     AND rp."PubYear" = ANY(%s)
+                     AND rp."ExcludedReason" IS NULL''',
                 [request.user.user_id, paper_id, target_years],
             )
             if not cur.fetchone():

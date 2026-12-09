@@ -1386,6 +1386,16 @@ def fetch_pending_papers(
     where = ['1=1']
     params: list[Any] = []
 
+    # 2026-12-09: never pick up a row a human already excluded as a
+    # non-paper record (committee listing, editorial-board notice,
+    # call-for-papers, etc. -- see
+    # reports/non_paper_scholar_records_audit_2026-12-09.sql). Without
+    # this, the verifier would burn OpenAlex/Scopus calls on junk forever
+    # -- it can never resolve to AffiliationVerified = TRUE/FALSE, so
+    # resume's AffiliationVerified IS NULL clause keeps re-selecting it
+    # on every run. Unconditional, like the manual-review guard below.
+    where.append('rp."ExcludedReason" IS NULL')
+
     # Phase 3.4 Slice 1b: protect human decisions. A row a human reviewer
     # already classified (VerificationSource = 'manual-review') must never
     # be silently reprocessed/overwritten by an automated run. This is

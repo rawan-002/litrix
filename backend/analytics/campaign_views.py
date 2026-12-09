@@ -789,6 +789,7 @@ def campaign_export(request, campaign_id):
                LEFT JOIN "Journals"        j ON j."JournalID"    = rp."JournalID"
                LEFT JOIN "JournalRankings" jr ON jr."JournalID"  = rp."JournalID"
                WHERE rs."CampaignID" = %s AND rd."Decision" = 'confirmed'
+                 AND rp."ExcludedReason" IS NULL
                ORDER BY u."FullName_Ar", rp."PubYear" DESC NULLS LAST''',
             [campaign_id],
         )
@@ -822,6 +823,7 @@ def campaign_export(request, campaign_id):
                LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
                LEFT JOIN "Journals"   j ON j."JournalID"    = rp."JournalID"
                WHERE rs."CampaignID" = %s AND rd."Decision" = 'not_mine'
+                 AND rp."ExcludedReason" IS NULL
                ORDER BY u."FullName_Ar", rp."PubYear" DESC NULLS LAST''',
             [campaign_id],
         )
@@ -948,6 +950,7 @@ def campaign_submission_detail(request, campaign_id, submission_id):
                  ON d."SubmissionID" = %s AND d."PaperID" = rp."PaperID"
                WHERE a."UserID" = %s
                  AND rp."PubYear" = ANY(%s)
+                 AND rp."ExcludedReason" IS NULL
                ORDER BY rp."PubYear" DESC NULLS LAST, rp."Title"''',
             [submission_id, user_id, target_years],
         )

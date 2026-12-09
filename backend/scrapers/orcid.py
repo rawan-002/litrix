@@ -22,6 +22,7 @@ OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
+from non_paper_filter import classify_non_paper_title
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
@@ -409,7 +410,8 @@ def source_record_id_for_work(w, norm_title):
     return f"title:{norm_title}"
 
 
-def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None, source_record_id=None):
+def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
+                 source_record_id=None, known_venue_names=None):
     """Insert-or-enrich one OpenAlex-shaped work dict into ResearchPaper.
 
     Phase 3.2, Slice 5: tenant_id/import_run_id/source_record_id are
@@ -554,6 +556,12 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None, source_r
                 source_provider=source_provider,
             )
         return paper_id, False
+
+    # Ingestion-time skip (2026-12-09, same signals/reasoning as
+    # scholar.py's own check and non_paper_filter.py's module docstring):
+    # only reached for a would-be-NEW row, never an existing one.
+    if classify_non_paper_title(title, known_venue_names):
+        return None, False
 
     jid = find_journal_id(cur, issn, journal_name)
     # Legacy "Source" column -- NOT changed by Slice 5, kept exactly as it
@@ -714,7 +722,16 @@ def mode_sync(works, user_id, criteria, orcid=None, openalex_author_id=None,
                                 f"(resolved earlier, now missing -- race or deletion)")
         print(f"  Researcher: {u[0]}\n")
 
+        # Preloaded once per run -- see scholar.py's identical preload for
+        # why (signal (b) for classify_non_paper_title()).
+        cur.execute(
+            'SELECT LOWER(TRIM("JournalName")) FROM "Journals" WHERE "JournalName" IS NOT NULL '
+            'UNION SELECT LOWER(TRIM("NormalizedName")) FROM "Journals" WHERE "NormalizedName" IS NOT NULL'
+        )
+        known_venue_names = {r[0] for r in cur.fetchall() if r[0]}
+
         n_new = n_existing = n_linked = n_failed = n_duplicate_in_run = 0
+        n_skipped_non_paper = 0
         # In-run dedup (Phase 3.2, Slice 5 -- same reasoning as scholar.py's
         # own seen_source_record_ids): a duplicate work within one fetch
         # must be skipped BEFORE any write, so a second PaperImportRecord
@@ -735,9 +752,13 @@ def mode_sync(works, user_id, criteria, orcid=None, openalex_author_id=None,
                 paper_id, was_new = upsert_work(
                     cur, w, user_id, tenant_id=tenant_id,
                     import_run_id=import_run_id, source_record_id=source_record_id,
+                    known_venue_names=known_venue_names,
                 )
                 if not paper_id:
                     cur.execute('ROLLBACK TO SAVEPOINT outer_sp')
+                    if classify_non_paper_title(title, known_venue_names):
+                        n_skipped_non_paper += 1
+                        print(f"  skipped (non-paper record): {title[:80]!r}")
                     continue
                 order, name_raw = determine_author_order(
                     w, orcid=orcid, openalex_author_id=openalex_author_id
@@ -770,7 +791,8 @@ def mode_sync(works, user_id, criteria, orcid=None, openalex_author_id=None,
 
         conn.commit()
         print(f"\nDone — new={n_new} existing={n_existing} linked={n_linked} "
-              f"failed={n_failed} duplicate_in_run={n_duplicate_in_run}")
+              f"failed={n_failed} duplicate_in_run={n_duplicate_in_run} "
+              f"skipped_non_paper={n_skipped_non_paper}")
     finally:
         # Phase 3.2, Slice 5: guaranteed close even on BaseException (e.g.
         # KeyboardInterrupt propagating out of the loop above) -- this

@@ -101,7 +101,10 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                     COALESCE(NULLIF(u."ScholarDisplayName", ''),
                              TRIM(CONCAT_WS(' ', u."FirstName", u."LastName"))) AS full_name_en,
                     d."DepartmentName",
-                    (SELECT COUNT(*) FROM "Authors" a WHERE a."UserID" = u."UserID") AS papers
+                    (SELECT COUNT(*) FROM "Authors" a
+                       JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+                      WHERE a."UserID" = u."UserID"
+                        AND rp."ExcludedReason" IS NULL) AS papers
                 FROM "Users" u
                 LEFT JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
                 LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
@@ -286,6 +289,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                 LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
                 WHERE a."UserID" = %s
+                  AND rp."ExcludedReason" IS NULL
             ''', [resolved_user_id])
             stats_row = cur.fetchone()
 
@@ -366,6 +370,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                         ) AS yr(year, cnt)
                         WHERE a."UserID" = %s
                           AND yr.year ~ '^[0-9]+$'
+                          AND rp."ExcludedReason" IS NULL
                         GROUP BY yr.year
                         ORDER BY yr.year
                     ''', [resolved_user_id])
@@ -407,6 +412,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
                 LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
                 WHERE a."UserID" = %s
+                  AND rp."ExcludedReason" IS NULL
                 ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
             ''', [resolved_user_id])
             papers = [dict(zip([
@@ -438,8 +444,10 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                     FROM "Authors" me
                     JOIN "Authors" co ON co."PaperID" = me."PaperID"
                                       AND co."UserID" IS DISTINCT FROM me."UserID"
+                    JOIN "ResearchPaper" rp ON rp."PaperID" = me."PaperID"
                     LEFT JOIN "Users" cu ON cu."UserID" = co."UserID"
                     WHERE me."UserID" = %s
+                      AND rp."ExcludedReason" IS NULL
                       AND COALESCE(NULLIF(cu."ScholarDisplayName", ''),
                                    NULLIF(TRIM(CONCAT_WS(' ', cu."FirstName", cu."LastName")), ''),
                                    co."AuthorNameRaw") IS NOT NULL
@@ -542,6 +550,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 FROM "ResearchPaper" rp
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                 WHERE a."UserID" = %s
+                  AND rp."ExcludedReason" IS NULL
                 ''',
                 [resolved_user_id],
             )
@@ -576,6 +585,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                 WHERE a."UserID" = %s
                   AND rp."TenantID" = %s
+                  AND rp."ExcludedReason" IS NULL
                 ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
             ''', [pk, request.user.tenant_id])
             rows = cur.fetchall()

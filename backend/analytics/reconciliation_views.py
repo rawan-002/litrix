@@ -46,7 +46,7 @@ def review_queue_list(request):
     except ValueError:
         limit = 50
 
-    where = 'WHERE rp."TenantID" = %s'
+    where = 'WHERE rp."TenantID" = %s AND rp."ExcludedReason" IS NULL'
     params = [request.user.tenant_id]
     if status_filter != 'ALL':
         where += ' AND q."Status" = %s'
@@ -123,6 +123,7 @@ def review_queue_decide(request, review_id: int):
                 JOIN "ResearchPaper" rp ON rp."PaperID" = q."PaperID"
                 WHERE q."ReviewID" = %s
                   AND rp."TenantID" = %s
+                  AND rp."ExcludedReason" IS NULL
                 FOR UPDATE OF q
             ''', (review_id, request.user.tenant_id))
             row = cur.fetchone()
@@ -207,6 +208,7 @@ def review_queue_stats(request):
             FROM "AuthorReviewQueue" q
             JOIN "ResearchPaper" rp ON rp."PaperID" = q."PaperID"
             WHERE rp."TenantID" = %s
+              AND rp."ExcludedReason" IS NULL
             GROUP BY q."Status"
         ''', [request.user.tenant_id])
         by_status = {r[0]: r[1] for r in cur.fetchall()}
@@ -214,6 +216,7 @@ def review_queue_stats(request):
         cur.execute('''
             SELECT COUNT(*) FROM "ResearchPaper" rp
             WHERE rp."TenantID" = %s
+              AND rp."ExcludedReason" IS NULL
               AND NOT EXISTS (
                 SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID"
             )

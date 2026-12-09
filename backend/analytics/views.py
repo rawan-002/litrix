@@ -70,6 +70,7 @@ def paper_detail(request, paper_id):
             LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = j."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
             WHERE rp."PaperID" = %s
               AND rp."TenantID" = %s
+              AND rp."ExcludedReason" IS NULL
         ''', [paper_id, request.user.tenant_id])
         row = cur.fetchone()
         if not row:
@@ -350,6 +351,7 @@ def yearly_breakdown(request):
           JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
          WHERE w."IsCurrentPosition" = TRUE
            AND rp."AffiliationVerified" = TRUE
+           AND rp."ExcludedReason" IS NULL
            AND rp."PubYear" = %s
            AND rp."TenantID" = %s
     '''
@@ -551,6 +553,7 @@ def overview(request):
             'WHERE rp."PubYear" = ANY(%s) '
             '  AND rp."TenantID" = %s '
             '  AND rp."AffiliationVerified" IS NULL '
+            '  AND rp."ExcludedReason" IS NULL '
             '  AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID"'
         )
         pend_params = [years, request.user.tenant_id]
@@ -675,6 +678,7 @@ def overview(request):
             'FROM v_top_papers '
             'JOIN "ResearchPaper" rp_tp ON rp_tp."PaperID" = v_top_papers.paper_id '
             '  AND rp_tp."TenantID" = %s '
+            '  AND rp_tp."ExcludedReason" IS NULL '
             'WHERE pub_year = ANY(%s)'
         )
         top_papers_params = [request.user.tenant_id, years]
@@ -1123,7 +1127,9 @@ def universal_search(request):
                          TRIM(CONCAT_WS(' ', u."FirstName", u."LastName"))) AS full_name_en,
                 u."UserType",
                 d."DepartmentName",
-                (SELECT COUNT(*) FROM "Authors" a WHERE a."UserID" = u."UserID") AS papers,
+                (SELECT COUNT(*) FROM "Authors" a
+                   JOIN "ResearchPaper" rps ON rps."PaperID" = a."PaperID"
+                  WHERE a."UserID" = u."UserID" AND rps."ExcludedReason" IS NULL) AS papers,
                 u."PhotoURL"
             FROM "Users" u
             -- Pick ONE current Works_In per user. If the user is HoD

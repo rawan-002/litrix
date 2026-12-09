@@ -60,7 +60,13 @@ RETRACTION_PATTERNS = (
     "rp.\"Title\" ILIKE 'Retraction note%%'",
     "rp.\"Title\" ILIKE 'Withdrawn:%%'",
 )
-NOT_RETRACTED_SQL = "NOT (" + " OR ".join(RETRACTION_PATTERNS) + ")"
+# 2026-12-09: also folds in the non-paper-record exclusion (committee/
+# editorial-board/call-for-papers/etc., see
+# reports/non_paper_scholar_records_audit_2026-12-09.sql) -- same
+# "don't count this row at all" category as a retraction, so every
+# existing NOT_RETRACTED_SQL call site picks it up with no site-level
+# change needed.
+NOT_RETRACTED_SQL = "(NOT (" + " OR ".join(RETRACTION_PATTERNS) + ') AND rp."ExcludedReason" IS NULL)'
 
 
 # Excludes papers definitively verified as NOT-Al-Baha (set by
@@ -258,6 +264,7 @@ def departments_list(request, tenant_slug=None):
                     LIMIT 1
                 ) jr ON TRUE
                 WHERE w."IsCurrentPosition" = TRUE
+                  AND rp."ExcludedReason" IS NULL
             ),
             dept_citations AS (
                 SELECT DISTINCT
@@ -481,6 +488,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
             ) jr ON TRUE
             WHERE a."UserID" = %s AND rp."TenantID" = %s
+              AND rp."ExcludedReason" IS NULL
         ''', [user_id, tenant_id])
         stats_row = cur.fetchone()
 
@@ -509,6 +517,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
             ) jr ON TRUE
             WHERE a."UserID" = %s AND rp."TenantID" = %s
+              AND rp."ExcludedReason" IS NULL
             ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
         ''', [user_id, tenant_id])
         papers = cur.fetchall()
@@ -534,6 +543,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 FROM "Authors" me
                 JOIN "ResearchPaper" mp ON mp."PaperID" = me."PaperID"
                                         AND mp."TenantID" = %s
+                                        AND mp."ExcludedReason" IS NULL
                 JOIN "Authors" co ON co."PaperID" = me."PaperID"
                                   AND co."UserID" IS DISTINCT FROM me."UserID"
                 LEFT JOIN "Users" cu ON cu."UserID" = co."UserID"
@@ -634,7 +644,7 @@ def papers_list(request, tenant_slug=None):
     offset = (page - 1) * page_size
 
     params: list[Any] = [tenant_id]
-    filters_sql: list[str] = ['rp."TenantID" = %s']
+    filters_sql: list[str] = ['rp."TenantID" = %s', 'rp."ExcludedReason" IS NULL']
     if dept_id and dept_id.isdigit():
         # COUNTING, not access (AllowAny, no permission concept here):
         # filters on the paper's ATTRIBUTED department, same rule as
@@ -762,6 +772,7 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
                 ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
             ) jr ON TRUE
             WHERE rp."PaperID" = %s AND rp."TenantID" = %s
+              AND rp."ExcludedReason" IS NULL
         ''', [paper_id, tenant_id])
         row = cur.fetchone()
         if not row:
@@ -1011,6 +1022,7 @@ def _compute_kpis(tenant_id, year, department_id=None):
                 LEFT JOIN "Works_In" w
                     ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
                 WHERE rp."TenantID" = %s{dept_filter_papers}
+                  AND rp."ExcludedReason" IS NULL
             )
             SELECT
                 COUNT(*)                            AS total_pubs,

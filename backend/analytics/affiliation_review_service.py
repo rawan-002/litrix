@@ -47,7 +47,7 @@ def _build_null_affiliation_where(tenant_id, year_min, department_id, has_doi, s
     row is matched via EXISTS (never a JOIN) specifically so no DISTINCT is
     needed anywhere -- a paper with several co-authors in the same tenant,
     or in the queried department, is still counted/returned exactly once."""
-    where = ['rp."AffiliationVerified" IS NULL']
+    where = ['rp."AffiliationVerified" IS NULL', 'rp."ExcludedReason" IS NULL']
     params = []
 
     # Tenant scoping -- see this module's own docstring warning above.

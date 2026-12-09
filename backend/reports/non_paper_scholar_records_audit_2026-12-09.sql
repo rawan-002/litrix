@@ -8,11 +8,28 @@
 -- here is a SELECT -- this file makes no writes and must not be run any
 -- other way.
 --
--- Four independent, conservative signals, each reported separately (never
+-- Five independent, conservative signals, each reported separately (never
 -- combined into one score): a paper matching more than one signal is just
 -- reported under each -- no row here is ever auto-excluded by this file
 -- itself, it only lists candidates for human review via the CSV-approval
 -- step described separately.
+--
+-- 2026-12-09 revision: signal (a)'s "index" sub-pattern was tightened
+-- after the production review found it over-matching real papers whose
+-- title merely CONTAINS "index" as a substantive term, not a masthead
+-- entry -- PaperID 4450 ("H-Index"), 6117 ("GINI Index"), 5701, 5706,
+-- 5897 ("water quality index"), 6485 ("goodness-of-fit index"). The
+-- fixed rule (also mirrored in backend/non_paper_filter.py,
+-- which both files must be kept in sync with by hand) only matches:
+--   - the WHOLE title is "index"/"INDEX" (nothing else), or
+--   - the title ends in a SEPARATE "- Index"/"— Index" clause, i.e. a
+--     SPACE before the dash (a subtitle separator) -- "H-Index" has no
+--     space before its dash (it's one compound word), so it no longer
+--     matches; "Proceedings Volume 5 - Index" still does.
+-- Added signal (e): the IEEE copyright-footer pattern
+-- ("979-.../$31.00 (c) <year> IEEE ... DOI:") scraped in as the title --
+-- high-precision enough to also use as an ingestion-time skip rule (see
+-- backend/non_paper_filter.py).
 --
 -- Every signal's rows are split into three buckets by "AffiliationVerified":
 --   NULL  -- pending (not yet reviewed) -- the primary candidate pool.
@@ -56,7 +73,7 @@ FROM "ResearchPaper"
 WHERE "Title" ~* (
     '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
     'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
-    'front\s+matter|back\s+matter|\yindex\y|\ypreface\y|\yforeword\y|' ||
+    'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
     'errat(a|um)|corrigend(a|um)|proceedings\s+of'
 );
 
@@ -73,7 +90,7 @@ FROM "ResearchPaper" rp
 WHERE rp."Title" ~* (
     '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
     'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
-    'front\s+matter|back\s+matter|\yindex\y|\ypreface\y|\yforeword\y|' ||
+    'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
     'errat(a|um)|corrigend(a|um)|proceedings\s+of'
 )
 AND (rp."AffiliationVerified" IS NULL OR rp."AffiliationVerified" = FALSE)
@@ -92,7 +109,7 @@ FROM "ResearchPaper" rp
 WHERE rp."Title" ~* (
     '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
     'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
-    'front\s+matter|back\s+matter|\yindex\y|\ypreface\y|\yforeword\y|' ||
+    'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
     'errat(a|um)|corrigend(a|um)|proceedings\s+of'
 )
 AND rp."AffiliationVerified" = TRUE
@@ -249,7 +266,79 @@ WHERE (rp."DOI" IS NULL OR rp."DOI" = '')
 ORDER BY rp."PaperID";
 
 -- =============================================================================
--- 5. Overlap check -- how many distinct PaperIDs are caught by AT LEAST
+-- Signal (e): IEEE copyright-footer text scraped in as the title --
+-- "979-X-XXXX-XXXX-X/$31.00 (c) <year> IEEE ... DOI: ...". High
+-- precision: a genuine paper title containing an ISBN-shaped "979-"
+-- prefix, "$31.00", "IEEE" AND "DOI:" all simultaneously is not a
+-- realistic false positive. Mirrored in
+-- backend/non_paper_filter.py for ingestion-time use.
+-- =============================================================================
+
+-- 5a. Counts by AffiliationVerified.
+SELECT
+    COUNT(*) FILTER (WHERE "AffiliationVerified" IS NULL) AS pending_null,
+    COUNT(*) FILTER (WHERE "AffiliationVerified" = FALSE) AS verified_false,
+    COUNT(*) FILTER (WHERE "AffiliationVerified" = TRUE)  AS verified_true
+FROM "ResearchPaper"
+WHERE "Title" ~* '979-[0-9-]+.*\$31\.00.*ieee.*doi:';
+
+-- 5b. Candidate rows (AffiliationVerified IS NULL OR FALSE).
+SELECT
+    rp."PaperID", rp."Title", rp."Source", rp."PubYear", rp."DOI",
+    rp."AffiliationVerified",
+    (SELECT string_agg(DISTINCT COALESCE(u."ScholarDisplayName",
+                                          TRIM(COALESCE(u."FirstName", '') || ' ' || COALESCE(u."LastName", ''))),
+                        ', ')
+     FROM "Authors" a JOIN "Users" u ON u."UserID" = a."UserID"
+     WHERE a."PaperID" = rp."PaperID") AS linked_users
+FROM "ResearchPaper" rp
+WHERE rp."Title" ~* '979-[0-9-]+.*\$31\.00.*ieee.*doi:'
+AND (rp."AffiliationVerified" IS NULL OR rp."AffiliationVerified" = FALSE)
+ORDER BY rp."PaperID";
+
+-- 5c. AffiliationVerified = TRUE rows matching this signal -- SEPARATE.
+SELECT
+    rp."PaperID", rp."Title", rp."Source", rp."PubYear", rp."DOI",
+    (SELECT string_agg(DISTINCT COALESCE(u."ScholarDisplayName",
+                                          TRIM(COALESCE(u."FirstName", '') || ' ' || COALESCE(u."LastName", ''))),
+                        ', ')
+     FROM "Authors" a JOIN "Users" u ON u."UserID" = a."UserID"
+     WHERE a."PaperID" = rp."PaperID") AS linked_users
+FROM "ResearchPaper" rp
+WHERE rp."Title" ~* '979-[0-9-]+.*\$31\.00.*ieee.*doi:'
+AND rp."AffiliationVerified" = TRUE
+ORDER BY rp."PaperID";
+
+-- =============================================================================
+-- Regression check: the production false positives reported on
+-- 2026-12-09 (real papers that must NOT match signal (a)'s tightened
+-- "index" sub-pattern) plus two genuine-junk shapes that SHOULD still
+-- match. Pure literal-string checks -- no table access, safe to run
+-- anywhere. Expect every row's "matches" column to equal "expected".
+-- =============================================================================
+SELECT * FROM (VALUES
+    ('H-Index (PaperID 4450)',                             'H-Index',                          FALSE),
+    ('GINI Index (PaperID 6117)',                           'GINI Index',                       FALSE),
+    ('water quality index (PaperID 5897)',                  'A Study on Water Quality Index',   FALSE),
+    ('goodness-of-fit index (PaperID 6485)',                 'A Goodness-of-Fit Index for Y',    FALSE),
+    ('compound hyphenated, no space before dash',           'Citation Impact H-Index Review',   FALSE),
+    ('whole title is just Index',                           'Index',                            TRUE),
+    ('whole title INDEX uppercase',                         'INDEX',                             TRUE),
+    ('trailing dash-space-Index subtitle',                  'Proceedings Volume 5 - Index',      TRUE),
+    ('trailing em-dash Index subtitle',                      'Journal of X 2019 — Index',         TRUE)
+) AS t(case_label, sample_title, expected)
+CROSS JOIN LATERAL (
+    SELECT sample_title ~* (
+        '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
+        'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
+        'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
+        'errat(a|um)|corrigend(a|um)|proceedings\s+of'
+    ) AS matches
+) m
+ORDER BY case_label;
+
+-- =============================================================================
+-- 6. Overlap check -- how many distinct PaperIDs are caught by AT LEAST
 -- ONE signal above (AffiliationVerified IS NULL OR FALSE only), to see
 -- the real, de-duplicated candidate-pool size before any exclusion CSV
 -- is built by hand from all of the above.
@@ -261,7 +350,7 @@ AND (
     rp."Title" ~* (
         '\ycommittee\y|\ychairs?\y|editorial\s+board|call\s+for\s+papers|' ||
         'acknowledge?ment\s+to\s+reviewers|table\s+of\s+contents|' ||
-        'front\s+matter|back\s+matter|\yindex\y|\ypreface\y|\yforeword\y|' ||
+        'front\s+matter|back\s+matter|(^\s*index\s*$|\s[-–—]\s*index\s*$)|\ypreface\y|\yforeword\y|' ||
         'errat(a|um)|corrigend(a|um)|proceedings\s+of'
     )
     OR EXISTS (
@@ -280,4 +369,5 @@ AND (
         AND rp."Title" IS NOT NULL
         AND array_length(regexp_split_to_array(TRIM(rp."Title"), '\s+'), 1) <= 3
     )
+    OR rp."Title" ~* '979-[0-9-]+.*\$31\.00.*ieee.*doi:'
 );
