@@ -1633,8 +1633,22 @@ def cmd_report(conn, years: Optional[list[int]] = None, all_years: bool = False)
     scope_label = ', '.join(map(str, years)) if scoped else 'ALL YEARS'
     print(f' (PubYear scope: {scope_label})'.center(80))
     print('═' * 80)
-    year_clause = 'WHERE rp."PubYear" = ANY(%s)' if scoped else ''
-    year_params = [years] if scoped else []
+    # 2026-12-10: the report must count only the OFFICIAL set -- a human-
+    # excluded record (preprint, erratum, committee page, ...) was never
+    # research output in the first place, and was silently inflating
+    # every column here (observed: this report's "Al-Baha" showed 1091,
+    # the real official total was 1065 -- the 26-row gap is exactly the
+    # AffiliationVerified=TRUE rows among the preprint/erratum exclusions
+    # applied the same day). ExcludedReason IS NULL is ANDed in
+    # unconditionally, same as fetch_pending_papers()'s own unconditional
+    # exclusion guard above -- this report must never again disagree with
+    # what the verifier itself would select.
+    where_parts = ['rp."ExcludedReason" IS NULL']
+    params: list[Any] = []
+    if scoped:
+        where_parts.append('rp."PubYear" = ANY(%s)')
+        params.append(years)
+    where_clause = 'WHERE ' + ' AND '.join(where_parts)
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(f'''
             SELECT
@@ -1646,10 +1660,10 @@ def cmd_report(conn, years: Optional[list[int]] = None, all_years: bool = False)
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."DOI" IS NULL OR rp."DOI" = '') AS no_doi
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-            {year_clause}
+            {where_clause}
             GROUP BY rp."Source"
             ORDER BY total DESC
-        ''', year_params)
+        ''', params)
         rows = cur.fetchall()
 
     print(f'\n{"Source":<15} {"Total":>7} {"Al-Baha":>10} {"Not Al-Baha":>13} {"Pending":>9} {"No DOI":>8}')
@@ -1663,6 +1677,29 @@ def cmd_report(conn, years: Optional[list[int]] = None, all_years: bool = False)
     print('-' * 80)
     print(f'{"TOTAL":<15} {totals["total"]:>7} {totals["verified_yes"]:>10} '
           f'{totals["verified_no"]:>13} {totals["pending"]:>9} {totals["no_doi"]:>8}')
+
+    # 2026-12-10: excluded rows are deliberately reported SEPARATELY, never
+    # folded back into the table above -- same join (Authors) and year
+    # scope as the official-set query, so the two numbers are always
+    # directly comparable.
+    excluded_where = ['rp."ExcludedReason" IS NOT NULL']
+    excluded_params: list[Any] = []
+    if scoped:
+        excluded_where.append('rp."PubYear" = ANY(%s)')
+        excluded_params.append(years)
+    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(f'''
+            SELECT rp."ExcludedReason" AS reason, COUNT(DISTINCT rp."PaperID") AS n
+            FROM "ResearchPaper" rp
+            JOIN "Authors" a ON a."PaperID" = rp."PaperID"
+            WHERE {' AND '.join(excluded_where)}
+            GROUP BY rp."ExcludedReason"
+            ORDER BY n DESC
+        ''', excluded_params)
+        excluded_rows = cur.fetchall()
+    total_excluded = sum(r['n'] for r in excluded_rows)
+    by_reason = ', '.join(f'{r["reason"]}={r["n"]}' for r in excluded_rows)
+    print(f'Excluded (not counted): {total_excluded}' + (f' by reason: {by_reason}' if by_reason else ''))
 
     # Tier breakdown
     with conn.cursor(cursor_factory=RealDictCursor) as cur:

@@ -762,5 +762,74 @@ class ResolveDoiByTitleHardeningTests(unittest.TestCase):
         self.assertEqual(skip_reason, 'no_candidate_found')
 
 
+class ExcludedReasonGuardTests(unittest.TestCase):
+    """2026-12-10 re-audit follow-up: fetch_pending_papers() must NEVER
+    select an excluded (ExcludedReason IS NOT NULL) row, regardless of any
+    other argument combination -- confirms the existing, unconditional
+    guard stays unconditional."""
+
+    def _captured_sql(self, **kwargs):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchall.return_value = []
+        av.fetch_pending_papers(mock_conn, source_filter='Scholar', limit=None, **kwargs)
+        sql, params = mock_cur.execute.call_args[0]
+        return sql, params
+
+    def test_excluded_reason_is_null_with_resume(self):
+        sql, _ = self._captured_sql(resume=True, re_verify=False)
+        self.assertIn('rp."ExcludedReason" IS NULL', sql)
+
+    def test_excluded_reason_is_null_with_re_verify(self):
+        sql, _ = self._captured_sql(resume=False, re_verify=True)
+        self.assertIn('rp."ExcludedReason" IS NULL', sql)
+
+    def test_excluded_reason_is_null_with_include_manual_review(self):
+        sql, _ = self._captured_sql(resume=True, re_verify=False, include_manual_review=True)
+        self.assertIn('rp."ExcludedReason" IS NULL', sql)
+
+    def test_excluded_reason_is_null_with_explicit_paper_ids(self):
+        # Even an explicit --paper-id list (e.g. a single Manual Entry
+        # submission) must not bypass the exclusion guard.
+        sql, _ = self._captured_sql(resume=True, re_verify=False, paper_ids=[101, 102])
+        self.assertIn('rp."ExcludedReason" IS NULL', sql)
+
+
+class CmdReportExcludesNonOfficialRowsTests(unittest.TestCase):
+    """2026-12-10: cmd_report()'s VERIFICATION REPORT must count only the
+    official set (ExcludedReason IS NULL) -- the bug this fixes: it was
+    showing 1091 Al-Baha papers against an official total of 1065 (the
+    26-row gap being the AffiliationVerified=TRUE preprint/erratum
+    exclusions applied that day), because the report counted every row
+    regardless of ExcludedReason."""
+
+    def test_main_query_filters_excluded_rows(self):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchall.return_value = []
+        av.cmd_report(mock_conn)
+        all_sql = [c.args[0] for c in mock_cur.execute.call_args_list]
+        self.assertTrue(any('rp."ExcludedReason" IS NULL' in sql for sql in all_sql))
+
+    def test_a_separate_query_reports_excluded_counts_by_reason(self):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchall.return_value = []
+        av.cmd_report(mock_conn)
+        all_sql = [c.args[0] for c in mock_cur.execute.call_args_list]
+        self.assertTrue(any('rp."ExcludedReason" IS NOT NULL' in sql for sql in all_sql))
+
+    def test_year_scope_applies_to_the_excluded_breakdown_too(self):
+        mock_conn = MagicMock()
+        mock_cur = mock_conn.cursor.return_value.__enter__.return_value
+        mock_cur.fetchall.return_value = []
+        av.cmd_report(mock_conn, years=[2023, 2024])
+        calls = mock_cur.execute.call_args_list
+        excluded_calls = [c for c in calls if 'rp."ExcludedReason" IS NOT NULL' in c.args[0]]
+        self.assertEqual(len(excluded_calls), 1)
+        self.assertIn('rp."PubYear" = ANY(%s)', excluded_calls[0].args[0])
+        self.assertIn([2023, 2024], excluded_calls[0].args[1])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
