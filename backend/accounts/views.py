@@ -365,7 +365,8 @@ def public_stats(request):
                  WHERE "ExcludedReason" IS NULL)                 AS papers,
                 (SELECT COUNT(DISTINCT "JournalID")
                  FROM "JournalRankings"
-                 WHERE "Quartile" = 'Q1')                        AS q1_journals,
+                 WHERE "Quartile" = 'Q1'
+                   AND "Source" = 'SCImago')                     AS q1_journals,
                 (SELECT COUNT(*) FROM "Department"
                  WHERE "TenantID" = 1)                           AS departments,
                 (SELECT COUNT(*) FROM "ResearchPaper"

@@ -116,7 +116,7 @@ def submission_detail(request, submission_id):
                 rp."PubYear", rp."Source", rp."Indexing",
                 COALESCE(j."JournalName", rp."RawData_Log"->>'publication')
                     AS journal_name,
-                jr."Quartile",
+                paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
                 COALESCE(
                     ("RawData_Log"->'cited_by'->>'value')::int,
                     ("RawData_Log"->>'cited_by_count')::int,
@@ -126,7 +126,6 @@ def submission_detail(request, submission_id):
             FROM "Authors" a
             JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-            LEFT JOIN "JournalRankings" jr ON jr."JournalID" = rp."JournalID"
             LEFT JOIN "ReportPaperDecision" d
                 ON d."SubmissionID" = %s
                AND d."PaperID"      = rp."PaperID"

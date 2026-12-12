@@ -62,12 +62,12 @@ def paper_detail(request, paper_id):
                 COALESCE(j."JournalName", rp."RawData_Log"->>'publication') AS journal_name,
                 j."ISSN_Print",
                 COALESCE(rp."VenueType", j."VenueType") AS venue_type,
-                jr."Quartile",
+                paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
                 jr."ImpactFactor",
                 rp."RawData_Log"->'authorships'   AS authorships_jsonb
             FROM "ResearchPaper" rp
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-            LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = j."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
+            LEFT JOIN LATERAL (    SELECT "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = j."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
             WHERE rp."PaperID" = %s
               AND rp."TenantID" = %s
               AND rp."ExcludedReason" IS NULL
@@ -511,20 +511,18 @@ def overview(request):
                  '\'Conference%%\' AND rp."VenueType" NOT IN (\'Book\', \'BookChapter\', \'Preprint\')))')
         kpi_sql = (
             'SELECT COUNT(DISTINCT rp."PaperID") AS papers, '
-            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q1\'' + jelig + ') AS q1, '
-            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = \'Scopus\' OR jr."Quartile" IS NOT NULL) AS scopus, '
+            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q1\'' + jelig + ') AS q1, '
+            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = \'Scopus\' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS scopus, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = \'ISI\') AS isi, '
-            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q2\'' + jelig + ') AS q2, '
-            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q3\'' + jelig + ') AS q3, '
-            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q4\'' + jelig + ') AS q4, '
+            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q2\'' + jelig + ') AS q2, '
+            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q3\'' + jelig + ') AS q3, '
+            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q4\'' + jelig + ') AS q4, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = \'Journal\') AS journal, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" ILIKE \'Conference%%\') AS conference, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = \'Book\') AS book, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = \'BookChapter\') AS book_chapter, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = \'Preprint\') AS preprint '
             'FROM "ResearchPaper" rp '
-            'LEFT JOIN LATERAL (SELECT "Quartile","ImpactFactor" FROM "JournalRankings" '
-            '  WHERE "JournalID" = rp."JournalID" ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE '
             'WHERE rp."PubYear" = ANY(%s) '
             '  AND rp."TenantID" = %s '
             '  AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID"'
@@ -746,12 +744,12 @@ def overview(request):
             dept_papers AS (
                 SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
                     COUNT(DISTINCT rp."PaperID") AS total_papers,
-                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1' {jelig}) AS total_q1_papers,
-                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q2' {jelig}) AS total_q2_papers,
-                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q3' {jelig}) AS total_q3_papers,
-                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q4' {jelig}) AS total_q4_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q1' {jelig}) AS total_q1_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q2' {jelig}) AS total_q2_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q3' {jelig}) AS total_q3_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q4' {jelig}) AS total_q4_papers,
                     COUNT(DISTINCT rp."PaperID")
-                        FILTER (WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS total_scopus_papers,
+                        FILTER (WHERE rp."Indexing" = 'Scopus' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS total_scopus_papers,
                     COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS total_isi_papers,
                     -- Venue split: 'Conference Proceedings' folds into Conference;
                     -- Book chapters are their own type; NULL folds into Journal (same
@@ -773,7 +771,6 @@ def overview(request):
                 JOIN "Authors" a ON a."UserID" = w."UserID"
                 JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID" AND rp."PubYear" = ANY(%s){AFFIL_CLAUSE}
                 LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-                LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
                 WHERE w."IsCurrentPosition" = TRUE
                 GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")
             )
@@ -982,14 +979,11 @@ def classified_papers(request):
 
     sql = (
         f'SELECT rp."PaperID", rp."Title", rp."PubYear", rp."DOI", '
-        f'       rp."Indexing", jr."Quartile", '
+        f'       rp."Indexing", paper_quartile(rp."JournalID", rp."PubYear"), '
         f'       COALESCE(rp."VenueType", j."VenueType") AS venue_type, '
         f'       j."JournalName", COALESCE(({yk}), 0) AS citations '
         'FROM "ResearchPaper" rp '
         'LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID" '
-        'LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings" '
-        '  WHERE "JournalID" = rp."JournalID" '
-        '  ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE '
         'WHERE rp."PubYear" = ANY(%s) '
         '  AND rp."TenantID" = %s '
         '  AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID"'
@@ -1229,7 +1223,7 @@ def universal_search(request):
                 rp."DOI",
                 rp."Indexing",
                 COALESCE(j."JournalName", rp."RawData_Log"->>'publication') AS journal_name,
-                jr."Quartile",
+                paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
                 COALESCE(
                     (rp."RawData_Log"->'cited_by'->>'value')::int,
                     (rp."RawData_Log"->>'cited_by_count')::int,
@@ -1254,7 +1248,6 @@ def universal_search(request):
                 j."Publisher" AS publisher
             FROM "ResearchPaper" rp
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-            LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
             WHERE (
                    rp."Title"    ILIKE %s
                 OR rp."Title_En" ILIKE %s

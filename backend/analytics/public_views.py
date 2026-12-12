@@ -165,6 +165,7 @@ def overview(request, tenant_slug=None):
                 SELECT DISTINCT
                     rp."PaperID",
                     rp."JournalID",
+                    rp."PubYear",
                     rp."VenueType",
                     COALESCE(
                         (rp."RawData_Log"->'cited_by'->>'value')::int,
@@ -188,11 +189,10 @@ def overview(request, tenant_slug=None):
                 -- Q1 is a JOURNAL ranking: exclude Conference/Book venues.
                 (SELECT COUNT(DISTINCT ap."PaperID")
                    FROM attributed_papers ap
-                   JOIN "JournalRankings" jr ON jr."JournalID" = ap."JournalID"
-                                            AND jr."Quartile" = 'Q1'
-                   WHERE ap."VenueType" IS NULL
+                   WHERE paper_quartile(ap."JournalID", ap."PubYear") = 'Q1'
+                     AND (ap."VenueType" IS NULL
                       OR (ap."VenueType" NOT ILIKE 'Conference%%'
-                          AND ap."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint')))    AS q1_papers,
+                          AND ap."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint'))))    AS q1_papers,
                 (SELECT COALESCE(ROUND(AVG(h_index))::int, 0)
                    FROM ({H_INDEX_PER_USER_SQL}) hi
                    WHERE h_index > 0)                                          AS avg_h_index,
@@ -251,18 +251,11 @@ def departments_list(request, tenant_slug=None):
                     department_for_paper(w."DepartmentID", rp."PubYear") AS "DepartmentID",
                     rp."PaperID",
                     rp."PubYear",
-                    jr."Quartile",
+                    paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
                     rp."VenueType"
                 FROM "Works_In" w
                 JOIN "Authors" a ON a."UserID" = w."UserID"
                 JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
-                LEFT JOIN LATERAL (
-                    SELECT "Quartile"
-                    FROM "JournalRankings"
-                    WHERE "JournalID" = rp."JournalID"
-                    ORDER BY "RankingYear" DESC NULLS LAST, "Source"
-                    LIMIT 1
-                ) jr ON TRUE
                 WHERE w."IsCurrentPosition" = TRUE
                   AND rp."ExcludedReason" IS NULL
             ),
@@ -474,7 +467,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                     (rp."RawData_Log"->>'cited_by_count')::int,
                     0)), 0)                                          AS total_citations,
                 COUNT(DISTINCT rp."PaperID")
-                    FILTER (WHERE jr."Quartile" = 'Q1'
+                    FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q1'
                               AND (rp."VenueType" IS NULL
                                    OR (rp."VenueType" NOT ILIKE 'Conference%%'
                                        AND rp."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint')))) AS q1_papers,
@@ -482,11 +475,6 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 MAX(rp."PubYear")                                    AS last_year
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-            LEFT JOIN LATERAL (
-                SELECT "Quartile" FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
-            ) jr ON TRUE
             WHERE a."UserID" = %s AND rp."TenantID" = %s
               AND rp."ExcludedReason" IS NULL
         ''', [user_id, tenant_id])
@@ -506,13 +494,13 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                     (rp."RawData_Log"->>'cited_by_count')::int,
                     0)                                              AS citations,
                 j."JournalName",
-                jr."Quartile",
+                paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
                 jr."ImpactFactor"
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
             LEFT JOIN LATERAL (
-                SELECT "Quartile", "ImpactFactor" FROM "JournalRankings"
+                SELECT "ImpactFactor" FROM "JournalRankings"
                 WHERE "JournalID" = rp."JournalID"
                 ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
             ) jr ON TRUE
@@ -655,7 +643,7 @@ def papers_list(request, tenant_slug=None):
         filters_sql.append('rp."PubYear" = %s')
         params.append(int(year))
     if quartile in ('Q1', 'Q2', 'Q3', 'Q4'):
-        filters_sql.append('jr."Quartile" = %s')
+        filters_sql.append('paper_quartile(rp."JournalID", rp."PubYear") = %s')
         params.append(quartile)
 
     where = "WHERE 1=1"
@@ -669,11 +657,6 @@ def papers_list(request, tenant_slug=None):
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             LEFT JOIN "Works_In" w
                 ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
-            LEFT JOIN LATERAL (
-                SELECT "Quartile" FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
-            ) jr ON TRUE
             {where}
         ''', params)
         total = cur.fetchone()[0]
@@ -690,17 +673,12 @@ def papers_list(request, tenant_slug=None):
                     (rp."RawData_Log"->>'cited_by_count')::int,
                     0)                                              AS citations,
                 j."JournalName",
-                jr."Quartile"
+                paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile"
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             LEFT JOIN "Works_In" w
                 ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-            LEFT JOIN LATERAL (
-                SELECT "Quartile" FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
-            ) jr ON TRUE
             {where}
             ORDER BY rp."PubYear" DESC NULLS LAST, citations DESC
             LIMIT %s OFFSET %s
@@ -760,13 +738,13 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
                     0)                                              AS citations,
                 j."JournalName",
                 j."Publisher",
-                jr."Quartile",
+                paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
                 jr."ImpactFactor",
                 jr."Category"
             FROM "ResearchPaper" rp
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
             LEFT JOIN LATERAL (
-                SELECT "Quartile", "ImpactFactor", "Category"
+                SELECT "ImpactFactor", "Category"
                 FROM "JournalRankings"
                 WHERE "JournalID" = rp."JournalID"
                 ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
@@ -1191,6 +1169,7 @@ def export_excel(request, tenant_slug=None):
                     SELECT DISTINCT
                         rp."PaperID",
                         rp."JournalID",
+                        rp."PubYear",
                         rp."VenueType",
                         COALESCE(
                             (rp."RawData_Log"->'cited_by'->>'value')::int,
@@ -1219,11 +1198,10 @@ def export_excel(request, tenant_slug=None):
                     (SELECT COUNT(DISTINCT "PaperID") FROM attributed_papers),
                     (SELECT COUNT(DISTINCT ap."PaperID")
                        FROM attributed_papers ap
-                       JOIN "JournalRankings" jr ON jr."JournalID" = ap."JournalID"
-                                                AND jr."Quartile" = 'Q1'
-                       WHERE ap."VenueType" IS NULL
+                       WHERE paper_quartile(ap."JournalID", ap."PubYear") = 'Q1'
+                         AND (ap."VenueType" IS NULL
                           OR (ap."VenueType" NOT ILIKE 'Conference%%'
-                              AND ap."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint'))),
+                              AND ap."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint')))),
                     (SELECT COALESCE(SUM(cites), 0) FROM attributed_papers),
                     (SELECT COALESCE(ROUND(AVG(h_index)::numeric, 1), 0)
                        FROM ({H_INDEX_PER_USER_SQL}) hi WHERE h_index > 0)
@@ -1261,6 +1239,7 @@ def export_excel(request, tenant_slug=None):
                         SELECT DISTINCT
                             rp."PaperID",
                             rp."JournalID",
+                            rp."PubYear",
                             rp."VenueType",
                             COALESCE(
                                 (rp."RawData_Log"->'cited_by'->>'value')::int,
@@ -1279,17 +1258,12 @@ def export_excel(request, tenant_slug=None):
                             FILTER (WHERE {venue_case_ap} = 'journal'),
                         COUNT(DISTINCT ap."PaperID")
                             FILTER (WHERE {venue_case_ap} = 'conference'),
-                        COUNT(DISTINCT ap."PaperID") FILTER (WHERE jr."Quartile" = 'Q1' AND {jelig_ap}),
-                        COUNT(DISTINCT ap."PaperID") FILTER (WHERE jr."Quartile" = 'Q2' AND {jelig_ap}),
-                        COUNT(DISTINCT ap."PaperID") FILTER (WHERE jr."Quartile" = 'Q3' AND {jelig_ap}),
-                        COUNT(DISTINCT ap."PaperID") FILTER (WHERE jr."Quartile" = 'Q4' AND {jelig_ap})
+                        COUNT(DISTINCT ap."PaperID") FILTER (WHERE paper_quartile(ap."JournalID", ap."PubYear") = 'Q1' AND {jelig_ap}),
+                        COUNT(DISTINCT ap."PaperID") FILTER (WHERE paper_quartile(ap."JournalID", ap."PubYear") = 'Q2' AND {jelig_ap}),
+                        COUNT(DISTINCT ap."PaperID") FILTER (WHERE paper_quartile(ap."JournalID", ap."PubYear") = 'Q3' AND {jelig_ap}),
+                        COUNT(DISTINCT ap."PaperID") FILTER (WHERE paper_quartile(ap."JournalID", ap."PubYear") = 'Q4' AND {jelig_ap})
                     FROM attributed_papers ap
                     LEFT JOIN "Journals" j ON j."JournalID" = ap."JournalID"
-                    LEFT JOIN LATERAL (
-                        SELECT "Quartile" FROM "JournalRankings"
-                        WHERE "JournalID" = ap."JournalID"
-                        ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
-                    ) jr ON TRUE
                 ''', [year, tenant_id])
                 row = cur.fetchone()
             (total, citations, journals_c, confs_c, q1, q2, q3, q4) = row
@@ -1328,7 +1302,7 @@ def export_excel(request, tenant_slug=None):
                             department_for_paper(w."DepartmentID", rp."PubYear") AS "DepartmentID",
                             rp."PaperID",
                             {venue_case_rp} AS venue,
-                            jr."Quartile" AS quartile,
+                            paper_quartile(rp."JournalID", rp."PubYear") AS quartile,
                             COALESCE(
                                 (rp."RawData_Log"->'cited_by'->>'value')::int,
                                 (rp."RawData_Log"->>'cited_by_count')::int, 0) AS cites
@@ -1336,11 +1310,6 @@ def export_excel(request, tenant_slug=None):
                         JOIN "Authors" a ON a."UserID" = w."UserID"
                         JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
                         LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-                        LEFT JOIN LATERAL (
-                            SELECT "Quartile" FROM "JournalRankings"
-                            WHERE "JournalID" = rp."JournalID"
-                            ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
-                        ) jr ON TRUE
                         WHERE rp."PubYear" = %s
                           AND w."IsCurrentPosition" = TRUE
                           AND rp."TenantID" = %s
@@ -1457,7 +1426,7 @@ def export_excel(request, tenant_slug=None):
                         COALESCE(rp."RawData_Log"->>'Authors',
                                  rp."RawData_Log"->>'authors', ''),
                         j."JournalName",
-                        jr."Quartile",
+                        paper_quartile(rp."JournalID", rp."PubYear"),
                         jr."ImpactFactor",
                         rp."Indexing",
                         COALESCE(
@@ -1471,7 +1440,7 @@ def export_excel(request, tenant_slug=None):
                     LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
                     LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
                     LEFT JOIN LATERAL (
-                        SELECT "Quartile", "ImpactFactor" FROM "JournalRankings"
+                        SELECT "ImpactFactor" FROM "JournalRankings"
                         WHERE "JournalID" = rp."JournalID"
                         ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
                     ) jr ON TRUE
@@ -1480,8 +1449,8 @@ def export_excel(request, tenant_slug=None):
                       AND {venue_case_rp} = 'journal'
                       AND {NOT_RETRACTED_SQL}
                       AND {AFFILIATION_VERIFIED_SQL}
-                    GROUP BY rp."PaperID", rp."Title",
-                             rp."RawData_Log", j."JournalName", jr."Quartile",
+                    GROUP BY rp."PaperID", rp."Title", rp."JournalID",
+                             rp."RawData_Log", j."JournalName",
                              jr."ImpactFactor", rp."Indexing", rp."DOI"
                     ORDER BY 9 DESC
                 ''', [year, tenant_id])

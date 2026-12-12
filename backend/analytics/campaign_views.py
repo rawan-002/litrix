@@ -771,7 +771,7 @@ def campaign_export(request, campaign_id):
                  rp."Title",
                  rp."PubYear",
                  COALESCE(j."JournalName", rp."RawData_Log"->>'publication') AS journal,
-                 jr."Quartile",
+                 paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
                  rp."Indexing",
                  COALESCE(
                      ("RawData_Log"->'cited_by'->>'value')::int,
@@ -787,7 +787,6 @@ def campaign_export(request, campaign_id):
                                      AND w."IsCurrentPosition" = TRUE
                LEFT JOIN "Department"      d ON d."DepartmentID" = w."DepartmentID"
                LEFT JOIN "Journals"        j ON j."JournalID"    = rp."JournalID"
-               LEFT JOIN "JournalRankings" jr ON jr."JournalID"  = rp."JournalID"
                WHERE rs."CampaignID" = %s AND rd."Decision" = 'confirmed'
                  AND rp."ExcludedReason" IS NULL
                ORDER BY u."FullName_Ar", rp."PubYear" DESC NULLS LAST''',
@@ -935,7 +934,7 @@ def campaign_submission_detail(request, campaign_id, submission_id):
                  rp."PubYear", rp."Source", rp."Indexing",
                  COALESCE(j."JournalName", rp."RawData_Log"->>'publication')
                      AS journal_name,
-                 jr."Quartile",
+                 paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
                  COALESCE(
                      ("RawData_Log"->'cited_by'->>'value')::int,
                      ("RawData_Log"->>'cited_by_count')::int,
@@ -945,7 +944,6 @@ def campaign_submission_detail(request, campaign_id, submission_id):
                FROM "Authors" a
                JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
                LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-               LEFT JOIN "JournalRankings" jr ON jr."JournalID" = rp."JournalID"
                LEFT JOIN "ReportPaperDecision" d
                  ON d."SubmissionID" = %s AND d."PaperID" = rp."PaperID"
                WHERE a."UserID" = %s

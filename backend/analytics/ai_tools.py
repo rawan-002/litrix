@@ -133,11 +133,11 @@ def get_overview_stats(years=None, department_id=None, *, tenant_id):
         cur.execute(f'''
             SELECT
                 COUNT(DISTINCT rp."PaperID") AS papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1'{_JELIG}) AS q1,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q2'{_JELIG}) AS q2,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q3'{_JELIG}) AS q3,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q4'{_JELIG}) AS q4,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS scopus,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q1'{_JELIG}) AS q1,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q2'{_JELIG}) AS q2,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q3'{_JELIG}) AS q3,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q4'{_JELIG}) AS q4,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS scopus,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS isi,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Journal') AS journal,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" ILIKE 'Conference%%') AS conference,
@@ -145,9 +145,6 @@ def get_overview_stats(years=None, department_id=None, *, tenant_id):
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'BookChapter') AS book_chapter,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Preprint') AS preprint
             FROM "ResearchPaper" rp
-            LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
             WHERE rp."PubYear" = ANY(%s)
               AND rp."TenantID" = %s
               AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID"){AAV}{dept_clause1}
@@ -305,13 +302,10 @@ def find_researcher(name, *, tenant_id):
                 -- that endpoint's docstring for the data-tier justification.
                 (SELECT COUNT(DISTINCT rp."PaperID") FROM "Authors" a
                   JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
-                  LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-                      WHERE "JournalID" = rp."JournalID"
-                      ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
                   WHERE a."UserID" = u."UserID"
                     AND rp."AffiliationVerified" = TRUE
                     AND rp."ExcludedReason" IS NULL
-                    AND jr."Quartile" = 'Q1'{_JELIG}) AS q1_papers
+                    AND paper_quartile(rp."JournalID", rp."PubYear") = 'Q1'{_JELIG}) AS q1_papers
             FROM "Users" u
             JOIN "Researcher" r ON r."UserID" = u."UserID"
             LEFT JOIN LATERAL (
@@ -551,13 +545,10 @@ def get_department_stats(department_id=None, *, tenant_id):
                 SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
                     COUNT(DISTINCT rp."PaperID") AS papers,
                     COUNT(DISTINCT rp."PaperID") FILTER (
-                        WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS scopus_papers
+                        WHERE rp."Indexing" = 'Scopus' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS scopus_papers
                 FROM "Works_In" w
                 JOIN "Authors" a ON a."UserID" = w."UserID"
                 JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"{AAV}
-                LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-                    WHERE "JournalID" = rp."JournalID"
-                    ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
                 WHERE w."IsCurrentPosition" = TRUE
                 GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")
             )
@@ -669,14 +660,11 @@ def compare_departments(*, tenant_id):
                 SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
                     COUNT(DISTINCT rp."PaperID") AS papers,
                     COUNT(DISTINCT rp."PaperID") FILTER (
-                        WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS scopus_papers,
-                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1'{_JELIG}) AS q1_papers
+                        WHERE rp."Indexing" = 'Scopus' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS scopus_papers,
+                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q1'{_JELIG}) AS q1_papers
                 FROM "Works_In" w
                 JOIN "Authors" a ON a."UserID" = w."UserID"
                 JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"{AAV}
-                LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-                    WHERE "JournalID" = rp."JournalID"
-                    ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
                 WHERE w."IsCurrentPosition" = TRUE
                 GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")
             )
@@ -809,11 +797,11 @@ def get_my_stats(*, user_id, tenant_id):
         cur.execute(f'''
             SELECT
                 COUNT(DISTINCT rp."PaperID") AS papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1'{_JELIG}) AS q1,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q2'{_JELIG}) AS q2,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q3'{_JELIG}) AS q3,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q4'{_JELIG}) AS q4,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS scopus,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q1'{_JELIG}) AS q1,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q2'{_JELIG}) AS q2,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q3'{_JELIG}) AS q3,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q4'{_JELIG}) AS q4,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS scopus,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Journal') AS journal,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" ILIKE 'Conference%%') AS conference,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Book') AS book,
@@ -821,9 +809,6 @@ def get_my_stats(*, user_id, tenant_id):
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Preprint') AS preprint
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-            LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
             WHERE a."UserID" = %s AND rp."TenantID" = %s{AAV}
         ''', [user_id, tenant_id])
         r = cur.fetchone()

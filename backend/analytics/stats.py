@@ -210,11 +210,11 @@ def _dept_cards_windowed(years, albaha_only=False):
         dept_papers AS (
             SELECT department_for_paper(w."DepartmentID", rp."PubYear") AS department_id,
                 COUNT(DISTINCT rp."PaperID") AS total_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q1' AND {jelig}) AS total_q1_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q2' AND {jelig}) AS total_q2_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q3' AND {jelig}) AS total_q3_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = 'Q4' AND {jelig}) AS total_q4_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR jr."Quartile" IS NOT NULL) AS total_scopus_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q1' AND {jelig}) AS total_q1_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q2' AND {jelig}) AS total_q2_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q3' AND {jelig}) AS total_q3_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q4' AND {jelig}) AS total_q4_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS total_scopus_papers,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS total_isi_papers,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") ILIKE 'Conference%%') AS conference_papers,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."PaperID" IS NOT NULL AND {jelig}) AS journal_papers
@@ -222,9 +222,6 @@ def _dept_cards_windowed(years, albaha_only=False):
             JOIN "Authors" a ON a."UserID" = w."UserID"
             JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID" AND rp."PubYear" = ANY(%s){affil_rp}
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-            LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
             WHERE w."IsCurrentPosition" = TRUE
             GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")
         )
@@ -271,13 +268,10 @@ def _researcher_rows_windowed(years, user_ids, albaha_only=False):
     sql = f'''
         SELECT a."UserID" AS uid,
             COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."PubYear" = ANY(%s)) AS total_papers,
-            COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."PubYear" = ANY(%s) AND jr."Quartile" = 'Q1' AND {jelig}) AS q1_papers,
+            COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."PubYear" = ANY(%s) AND paper_quartile(rp."JournalID", rp."PubYear") = 'Q1' AND {jelig}) AS q1_papers,
             COALESCE(SUM({yk}), 0) AS total_citations
         FROM "Authors" a
         JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
-        LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"
-            WHERE "JournalID" = rp."JournalID"
-            ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
         WHERE a."UserID" = ANY(%s){affil}
         GROUP BY a."UserID"
     '''

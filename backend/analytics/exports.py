@@ -204,11 +204,8 @@ def export_excel(request):
             # Papers in window + Q1 (author-in-dept when scoped).
             papers_sql = (
                 'SELECT COUNT(*), COUNT(*) FILTER (WHERE q = \'Q1\') FROM ('
-                '  SELECT DISTINCT rp."PaperID", jr."Quartile" AS q'
+                '  SELECT DISTINCT rp."PaperID", paper_quartile(rp."JournalID", rp."PubYear") AS q'
                 '  FROM "ResearchPaper" rp'
-                '  LEFT JOIN LATERAL (SELECT "Quartile" FROM "JournalRankings"'
-                '      WHERE "JournalID" = rp."JournalID"'
-                '      ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE'
                 '  WHERE rp."PubYear" = ANY(%s)'
                 '    AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID")'
             )
@@ -315,16 +312,14 @@ def export_excel(request):
                 summary_sql = (
                     'SELECT '
                     '    COUNT(DISTINCT rp."PaperID"), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q1\'' + _JELIG + '), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q2\'' + _JELIG + '), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q3\'' + _JELIG + '), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q4\'' + _JELIG + '), '
+                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q1\'' + _JELIG + '), '
+                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q2\'' + _JELIG + '), '
+                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q3\'' + _JELIG + '), '
+                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q4\'' + _JELIG + '), '
                     '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Journal\'), '
                     '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Conference\') '
                     'FROM "ResearchPaper" rp '
                     'LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID" '
-                    'LEFT JOIN LATERAL (SELECT "Quartile", "ImpactFactor" FROM "JournalRankings" '
-                    '  WHERE "JournalID" = rp."JournalID" ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE '
                     'WHERE rp."PubYear" = %s '
                     '  AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID")'
                 )
@@ -410,16 +405,14 @@ def export_excel(request):
                     '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Journal\') AS journal_papers, '
                     '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Conference\') AS conference_papers, '
                     '        COUNT(DISTINCT rp."PaperID") AS total_papers, '
-                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q1\'' + _JELIG + ') AS q1, '
-                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q2\'' + _JELIG + ') AS q2, '
-                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q3\'' + _JELIG + ') AS q3, '
-                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE jr."Quartile" = \'Q4\'' + _JELIG + ') AS q4 '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q1\'' + _JELIG + ') AS q1, '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q2\'' + _JELIG + ') AS q2, '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q3\'' + _JELIG + ') AS q3, '
+                    '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q4\'' + _JELIG + ') AS q4 '
                     '    FROM "Works_In" w '
                     '    JOIN "Authors" a ON a."UserID" = w."UserID" '
                     '    JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID" AND rp."PubYear" = %s' + AFFIL + ' '
                     '    LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID" '
-                    '    LEFT JOIN LATERAL (SELECT "Quartile", "ImpactFactor" FROM "JournalRankings" '
-                    '      WHERE "JournalID" = rp."JournalID" ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE '
                     '    WHERE w."IsCurrentPosition" = TRUE '
                     '    GROUP BY department_for_paper(w."DepartmentID", rp."PubYear")'
                     ') '
@@ -670,7 +663,7 @@ def export_my_papers(request):
         cur.execute(f'''
             SELECT
                 rp."Title", rp."PubYear", j."JournalName", rp."VenueType",
-                jr."Quartile",
+                paper_quartile(rp."JournalID", rp."PubYear"),
                 COALESCE(
                     (rp."RawData_Log"->'cited_by'->>'value')::int,
                     (rp."RawData_Log"->>'cited_by_count')::int,
@@ -679,11 +672,6 @@ def export_my_papers(request):
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-            LEFT JOIN LATERAL (
-                SELECT "Quartile" FROM "JournalRankings"
-                WHERE "JournalID" = rp."JournalID"
-                ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
-            ) jr ON TRUE
             WHERE {' AND '.join(where)}
             ORDER BY rp."PubYear" DESC NULLS LAST, citations DESC NULLS LAST
         ''', params)

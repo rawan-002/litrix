@@ -276,18 +276,17 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                         ("RawData_Log"->>'cited_by_count')::int,
                         0)), 0)                                          AS total_citations,
                     COUNT(DISTINCT rp."PaperID")
-                        FILTER (WHERE jr."Quartile" = 'Q1'
+                        FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q1'
                                    AND (rp."VenueType" IS NULL
                                         OR (rp."VenueType" NOT ILIKE 'Conference%%'
                                             AND rp."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint'))))  AS q1_papers,
                     COUNT(DISTINCT rp."PaperID")
                         FILTER (WHERE rp."Indexing" = 'Scopus'
-                                   OR jr."Quartile" IS NOT NULL)         AS scopus_papers,
+                                   OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL)         AS scopus_papers,
                     COUNT(DISTINCT rp."PaperID")
                         FILTER (WHERE rp."Indexing" = 'ISI')             AS isi_papers
                 FROM "ResearchPaper" rp
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-                LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
                 WHERE a."UserID" = %s
                   AND rp."ExcludedReason" IS NULL
             ''', [resolved_user_id])
@@ -404,13 +403,13 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                                             AS journal_name,
                     j."ISSN_Print",
                     COALESCE(rp."VenueType", j."VenueType") AS venue_type,
-                    jr."Quartile",
+                    paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
                     jr."ImpactFactor",
                     rp."AffiliationVerified"
                 FROM "ResearchPaper" rp
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                 LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-                LEFT JOIN LATERAL (    SELECT "Quartile", "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
+                LEFT JOIN LATERAL (    SELECT "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
                 WHERE a."UserID" = %s
                   AND rp."ExcludedReason" IS NULL
                 ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
