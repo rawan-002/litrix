@@ -187,6 +187,10 @@ def main():
     p_revert.set_defaults(func=cmd_revert)
 
     args = ap.parse_args()
+    if args.target_test:
+        print('Target DB host: ::1 (--target-test)')
+    else:
+        print(f'Target DB host: {resolve_host(os.environ.get("DATABASE_URL"))}')
     if args.cmd == 'archive' and args.confirm and not args.do_apply:
         print('--confirm requires --apply.')
         sys.exit(1)

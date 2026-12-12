@@ -20,7 +20,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from litrix_db import db, setup_utf8_stdout
+from litrix_db import db, require_explicit_local, setup_utf8_stdout
 
 setup_utf8_stdout()
 
@@ -41,7 +41,11 @@ PREPRINT = [7539, 7572]
 def main():
     ap = argparse.ArgumentParser(description='Apply final NULL-venue decisions')
     ap.add_argument('--commit', action='store_true', help='write changes (default: dry-run)')
+    ap.add_argument('--local', action='store_true',
+                     help='Allow running against local DB_* Postgres when DATABASE_URL is empty')
     args = ap.parse_args()
+
+    require_explicit_local(args.local)
 
     plan = ([(p, 'Journal') for p in JOURNAL]
             + [(p, 'Conference') for p in CONFERENCE]

@@ -15,7 +15,7 @@ load_dotenv()
 
 # db() lives in litrix_db.py at the repo root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from litrix_db import db, guard_host, resolve_host
+from litrix_db import db, guard_host, require_explicit_local, resolve_host
 
 _TEST_DSN = dict(host="::1", port=5433, dbname="litrix_mt_test", user="postgres")
 
@@ -25,7 +25,12 @@ def main():
     ap.add_argument("sql_file")
     ap.add_argument("--target-test", action="store_true",
                      help="Force ::1:5433/litrix_mt_test regardless of DATABASE_URL/.env")
+    ap.add_argument("--local", action="store_true",
+                     help="Allow running against local DB_* Postgres when DATABASE_URL is empty")
     args = ap.parse_args()
+
+    if not args.target_test:
+        require_explicit_local(args.local)
 
     if not os.path.exists(args.sql_file):
         print(f"File not found: {args.sql_file}")

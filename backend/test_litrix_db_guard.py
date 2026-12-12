@@ -8,13 +8,17 @@
 # How to run this file:
 #   cd backend
 #   python test_litrix_db_guard.py
+import io
 import os
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from litrix_db import ProductionGuardError, guard_host, resolve_host  # noqa: E402
+from litrix_db import (  # noqa: E402
+    ProductionGuardError, guard_host, require_explicit_local, resolve_host,
+)
 
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -114,6 +118,68 @@ class GuardHostTests(unittest.TestCase):
         # without a database available, that already demonstrates it.
         with self.assertRaises(ProductionGuardError):
             guard_host('production.example.com')
+
+
+class RequireExplicitLocalTests(unittest.TestCase):
+    """2026-12-12 -- guardrail against the opposite incident: an empty
+    DATABASE_URL (e.g. an interactive prompt left blank) silently sent an
+    apply run to the local DB_* Postgres instead of refusing outright.
+    Like GuardHostTests above, this never opens a real connection --
+    require_explicit_local() must refuse (or allow) before any
+    psycopg2.connect call is reached."""
+
+    def setUp(self):
+        self._old_url = os.environ.pop('DATABASE_URL', None)
+
+    def tearDown(self):
+        if self._old_url is None:
+            os.environ.pop('DATABASE_URL', None)
+        else:
+            os.environ['DATABASE_URL'] = self._old_url
+
+    def test_empty_database_url_without_local_flag_refuses(self):
+        os.environ['DATABASE_URL'] = ''
+        with self.assertRaises(ProductionGuardError):
+            require_explicit_local(False)
+
+    def test_missing_database_url_without_local_flag_refuses(self):
+        # Key absent entirely (not just empty) -- same refusal either way.
+        with self.assertRaises(ProductionGuardError):
+            require_explicit_local(False)
+
+    def test_refusal_is_a_system_exit(self):
+        os.environ['DATABASE_URL'] = ''
+        with self.assertRaises(SystemExit):
+            require_explicit_local(False)
+
+    def test_empty_database_url_with_local_flag_proceeds(self):
+        os.environ['DATABASE_URL'] = ''
+        require_explicit_local(True)  # must not raise
+
+    def test_non_empty_database_url_without_local_flag_proceeds(self):
+        os.environ['DATABASE_URL'] = 'postgres://user:pass@prod.example.com:5432/db'
+        require_explicit_local(False)  # must not raise -- a real target was given
+
+    def test_prints_target_host_as_first_line_when_refusing(self):
+        os.environ['DATABASE_URL'] = ''
+        os.environ['DB_HOST'] = 'some-local-dev-host'
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                with self.assertRaises(ProductionGuardError):
+                    require_explicit_local(False)
+        finally:
+            os.environ.pop('DB_HOST', None)
+        first_line = buf.getvalue().splitlines()[0]
+        self.assertEqual(first_line, 'Target DB host: some-local-dev-host')
+
+    def test_prints_target_host_as_first_line_when_proceeding(self):
+        os.environ['DATABASE_URL'] = 'postgres://user:pass@ep-fragrant-violet.neon.tech:5432/db'
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            require_explicit_local(False)
+        first_line = buf.getvalue().splitlines()[0]
+        self.assertEqual(first_line, 'Target DB host: ep-fragrant-violet.neon.tech')
 
 
 class DbFunctionGuardIntegrationTests(unittest.TestCase):

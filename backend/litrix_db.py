@@ -81,6 +81,39 @@ def guard_host(host):
     raise ProductionGuardError(1)
 
 
+def require_explicit_local(local_flag, *, flag_name='--local'):
+    """Call this first thing in main() -- before any argparse-dependent
+    logic that isn't the flag itself, and before any connection attempt --
+    in every apply_*.py / audit_*.py / *_report*.py tool.
+
+    2026-12-12 -- added after an empty DATABASE_URL (an interactive prompt
+    meant to set it was left blank) let an apply script silently fall back
+    to the local DB_* Postgres and be run there under the belief it had
+    just hit the intended target. guard_host() above only ever refused the
+    opposite mistake (a non-local host reached without LITRIX_ALLOW_PROD=1)
+    -- it has no opinion on an *empty* DATABASE_URL, which is exactly what
+    db()'s local fallback treats as "local Postgres is fine, carry on".
+
+    Always prints the resolved target host as the very first line of
+    output, whichever way this turns out -- so a human watching the run
+    sees where it's headed even when they don't read past line 1. Exits 1
+    if DATABASE_URL is empty and `local_flag` is False; apply_*.py's own
+    existing --confirm-style destructive-operation guards are unrelated
+    and still apply on top of this.
+    """
+    host = resolve_host()
+    print(f'Target DB host: {host}')
+    if not os.getenv('DATABASE_URL') and not local_flag:
+        print(
+            f"Refusing to run: DATABASE_URL is empty, which would silently "
+            f"target the local DB_* Postgres ('{host}'). Pass {flag_name} "
+            f"if running against local Postgres is really what you want, "
+            f"or set DATABASE_URL to the intended database first.",
+            file=sys.stderr,
+        )
+        raise ProductionGuardError(1)
+
+
 def _load_dotenv_once():
     """Load a repo-root .env if python-dotenv is available, so scripts pick
     up DATABASE_URL the same way whether or not the caller exported it.

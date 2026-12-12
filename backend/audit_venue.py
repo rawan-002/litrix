@@ -8,12 +8,13 @@ one-off guesses:
   D. papers marked 'Conference' whose venue NAME is unambiguously a journal
   E. how many papers rest only on the weak 'name-default -> Journal' fallback
 """
+import argparse
 import os
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from litrix_db import db, setup_utf8_stdout
+from litrix_db import db, require_explicit_local, setup_utf8_stdout
 
 setup_utf8_stdout()
 
@@ -38,6 +39,13 @@ def venue_name_sql():
 
 
 def main():
+    ap = argparse.ArgumentParser(description='Read-only audit of paper-level venue classification')
+    ap.add_argument('--local', action='store_true',
+                     help='Allow running against local DB_* Postgres when DATABASE_URL is empty')
+    args = ap.parse_args()
+
+    require_explicit_local(args.local)
+
     conn = db()
     cur = conn.cursor()
 

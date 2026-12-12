@@ -19,13 +19,20 @@ django.setup()
 
 from django.db import connection, transaction
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from litrix_db import require_explicit_local  # noqa: E402
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("sql_file", help="Path to .sql file to execute")
     ap.add_argument("--dry-run", action="store_true",
                     help="Run inside transaction then ROLLBACK")
+    ap.add_argument("--local", action="store_true",
+                     help="Allow running against local DB_* Postgres when DATABASE_URL is empty")
     args = ap.parse_args()
+
+    require_explicit_local(args.local)
 
     with open(args.sql_file, "r", encoding="utf-8") as f:
         sql = f.read()

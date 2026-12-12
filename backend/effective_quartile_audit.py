@@ -70,7 +70,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
 import psycopg2  # noqa: E402
 from psycopg2.extras import RealDictCursor  # noqa: E402
 
-from litrix_db import guard_host, resolve_host, setup_utf8_stdout  # noqa: E402
+from litrix_db import db, guard_host, require_explicit_local, resolve_host, setup_utf8_stdout  # noqa: E402
 from classification.scimago_import import normalize_issn  # noqa: E402
 from validate_journal_rankings import discover_sjr_files, load_sjr_index, sjr_lookup  # noqa: E402
 
@@ -205,16 +205,18 @@ def main():
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--per-paper-resolved', default=DEFAULT_PER_PAPER_RESOLVED)
     ap.add_argument('--out-dir', default=DEFAULT_OUT_DIR)
+    ap.add_argument('--local', action='store_true',
+                     help='Allow running against local DB_* Postgres when DATABASE_URL is empty')
     args = ap.parse_args()
 
+    require_explicit_local(args.local)
+
     database_url = os.environ.get('DATABASE_URL')
-    if not database_url:
-        print('ERROR: DATABASE_URL must be set (read-only; never falls back to Django settings).')
-        sys.exit(1)
-    guard_host(resolve_host(database_url))
+    if database_url:
+        guard_host(resolve_host(database_url))
 
     try:
-        conn = psycopg2.connect(dsn=database_url, connect_timeout=15)
+        conn = db() if not database_url else psycopg2.connect(dsn=database_url, connect_timeout=15)
         conn.set_session(readonly=True)
     except Exception as e:
         print(f'ERROR: could not connect: {e}')

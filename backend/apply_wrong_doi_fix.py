@@ -75,7 +75,7 @@ import sys
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from litrix_db import db, setup_utf8_stdout  # noqa: E402
+from litrix_db import db, require_explicit_local, setup_utf8_stdout  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 
 setup_utf8_stdout()
@@ -270,7 +270,11 @@ def main():
                           'reading a CSV.')
     ap.add_argument('--paper-id', dest='paper_id', type=int, action='append', default=None,
                      help='Restrict --revert to these PaperIDs (repeatable). Ignored otherwise.')
+    ap.add_argument('--local', action='store_true',
+                     help='Allow running against local DB_* Postgres when DATABASE_URL is empty')
     args = ap.parse_args()
+
+    require_explicit_local(args.local)
 
     if not args.revert and not args.csv_file:
         print('ERROR: a CSV file is required unless --revert is given.')
@@ -280,9 +284,6 @@ def main():
         sys.exit(1)
     do_write = args.apply and args.confirm
 
-    database_url = os.environ.get('DATABASE_URL')
-    target = database_url.split('@')[-1].split('/')[0] if database_url else 'local Postgres (DB_* vars)'
-    print(f'Target: {target}')
     print(f"Mode: {'REVERT' if args.revert else 'APPLY'} -- {'WRITE' if do_write else 'DRY RUN'}")
 
     conn = db()

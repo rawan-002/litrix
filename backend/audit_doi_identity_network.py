@@ -97,7 +97,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
 
 import psycopg2  # noqa: E402
 
-from litrix_db import setup_utf8_stdout, guard_host, resolve_host  # noqa: E402
+from litrix_db import db, setup_utf8_stdout, guard_host, require_explicit_local, resolve_host  # noqa: E402
 from analytics.display_name import decode_linked_user_display_names  # noqa: E402
 from doi_pipeline.identity_match import (  # noqa: E402
     TITLE_JACCARD_MIN,
@@ -325,19 +325,20 @@ def main():
         'Read-only, network-based DOI-identity audit against live OpenAlex data'))
     ap.add_argument('--out-dir', required=True, help='Directory to write the CSV + summary into')
     ap.add_argument('--limit', type=int, default=None, help='Cap the number of papers audited')
+    ap.add_argument('--local', action='store_true',
+                     help='Allow running against local DB_* Postgres when DATABASE_URL is empty')
     args = ap.parse_args()
+
+    require_explicit_local(args.local)
 
     os.makedirs(args.out_dir, exist_ok=True)
 
     database_url = os.environ.get('DATABASE_URL')
-    if not database_url:
-        print('ERROR: DATABASE_URL must be set (read-only; this tool never falls back to '
-              'Django settings).')
-        sys.exit(1)
-    guard_host(resolve_host(database_url))
+    if database_url:
+        guard_host(resolve_host(database_url))
 
     try:
-        conn = psycopg2.connect(dsn=database_url, connect_timeout=15)
+        conn = db() if not database_url else psycopg2.connect(dsn=database_url, connect_timeout=15)
         conn.set_session(readonly=True)
     except Exception as e:
         print(f'ERROR: could not connect: {_redact(e)}')
