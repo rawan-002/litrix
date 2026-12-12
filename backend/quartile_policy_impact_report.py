@@ -61,6 +61,9 @@ from validate_journal_rankings import discover_sjr_files, load_sjr_index  # noqa
 from effective_quartile_audit import (  # noqa: E402
     bucket_quartile, fetch_departments_by_paper, fetch_department_names, QUARTILE_RANK,
 )
+from apply_journal_issnl_fill import (  # noqa: E402
+    compute_fill_proposals, DEFAULT_PER_PAPER_AUDIT, load_per_paper_audit,
+)
 
 DEFAULT_OUT_DIR = os.path.join('reports', 'quartile_policy_impact_2026-12-12')
 
@@ -132,6 +135,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--out-dir', default=DEFAULT_OUT_DIR)
+    ap.add_argument('--simulate-issn-fill', action='store_true',
+                     help="Compute apply_journal_issnl_fill.py's proposed Journals.IssnL "
+                          'fills in memory (its own prepare logic, read-only) and apply them '
+                          'to this report before writing output -- nothing is written to the DB.')
+    ap.add_argument('--per-paper-audit', default=DEFAULT_PER_PAPER_AUDIT,
+                     help='Venue audit v2 per_paper.csv -- only consulted with --simulate-issn-fill.')
     ap.add_argument('--local', action='store_true',
                      help='Allow running against local DB_* Postgres when DATABASE_URL is empty')
     args = ap.parse_args()
@@ -156,6 +165,15 @@ def main():
     issnl_col = has_issnl_column(conn)
     print(f'Journals table has IssnL column: {issnl_col}')
 
+    issnl_fill_proposals = {}
+    if args.simulate_issn_fill:
+        per_paper_audit = load_per_paper_audit(args.per_paper_audit)
+        issnl_fill_proposals, issnl_fill_skipped = compute_fill_proposals(
+            conn, per_paper_audit, sjr_indexes_by_year, issnl_col=issnl_col)
+        print(f'--simulate-issn-fill: {len(issnl_fill_proposals)} Journals row(s) would get a '
+              f'proposed IssnL ({len(issnl_fill_skipped)} skipped) -- applied in memory only, '
+              f'nothing written to the DB')
+
     rows = fetch_official_set(conn, issnl_col)
     print(f'Official set (AffiliationVerified=TRUE AND ExcludedReason IS NULL): {len(rows)} papers')
 
@@ -168,6 +186,8 @@ def main():
         own_issns = [r['ISSN_Print'], r['ISSN_Online']]
         if issnl_col:
             own_issns.append(r.get('IssnL'))
+        if r['JournalID'] in issnl_fill_proposals:
+            own_issns.append(issnl_fill_proposals[r['JournalID']]['ProposedIssnL'])
         new_q, new_issn, new_year = new_policy_quartile(own_issns, r['PubYear'], sjr_indexes_by_year)
 
         official_bucket = bucket_quartile(r['Quartile'])
@@ -238,6 +258,8 @@ def main():
 
     summary = {
         'papers_in_official_set': len(per_paper),
+        'simulate_issn_fill': bool(args.simulate_issn_fill),
+        'issnl_fill_proposals_applied': len(issnl_fill_proposals) if args.simulate_issn_fill else None,
         'overall': {'official_today': overall_official, 'new_policy': overall_new},
         'by_winning_source': by_source,
         'by_department': by_department,

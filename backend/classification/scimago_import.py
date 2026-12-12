@@ -9,7 +9,12 @@ import psycopg2
 from psycopg2.extras import execute_values
 
 try:
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
+    # 2026-12-12 -- guarded (only rewrap if not already utf-8): see the
+    # matching comment in classification/classify.py for why an
+    # unconditional rewrap here breaks once another module does the same
+    # thing at its own import time in the same process.
+    if (getattr(sys.stdout, 'encoding', '') or '').lower() != 'utf-8':
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
 except Exception:
     pass
 

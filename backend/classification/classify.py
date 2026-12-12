@@ -6,7 +6,15 @@ from dotenv import load_dotenv
 import psycopg2
 
 try:
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
+    # 2026-12-12 -- guarded (only rewrap if not already utf-8): an
+    # unconditional rewrap here, with another module doing the same thing
+    # at ITS own import time (e.g. classification/scimago_import.py),
+    # drops the only reference to the first TextIOWrapper, whose __del__
+    # closes the underlying buffer both wrappers share -- the next print()
+    # then fails with "I/O operation on closed file". Hit for real once a
+    # script (apply_journal_issnl_fill.py) imported both modules together.
+    if (getattr(sys.stdout, 'encoding', '') or '').lower() != 'utf-8':
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
 except Exception:
     pass
 
