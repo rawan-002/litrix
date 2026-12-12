@@ -19,14 +19,16 @@ import os
 import re
 import sys
 
-if not os.environ.get('DATABASE_URL'):
-    os.environ['DATABASE_URL'] = 'postgresql://postgres@[::1]:5433/litrix_mt_test'
-if 'litrix_mt_test' not in os.environ['DATABASE_URL']:
-    print('REFUSED: this test only runs against litrix_mt_test.')
-    sys.exit(1)
-
 import psycopg2  # noqa: E402
 import sqlparse  # noqa: E402
+
+
+def raw_conn():
+    """2026-12-12 -- hardcoded local DSN, never DATABASE_URL/.env (same
+    convention as test_apply_preprint_doi_replacement.py and friends;
+    see litrix_db.py's _load_dotenv_once() docstring for the incident
+    that prompted this)."""
+    return psycopg2.connect(host="::1", port=5433, dbname="litrix_mt_test", user="postgres")
 
 MIGRATIONS_DIR = os.path.join(os.path.dirname(__file__), '..', 'analytics', 'migrations')
 MIGRATION_FILE = os.path.join(MIGRATIONS_DIR, '20261208_citation_counting_standard.sql')
@@ -106,7 +108,7 @@ def viewdefs(cur, views):
 
 
 def main():
-    conn = psycopg2.connect(dsn=os.environ['DATABASE_URL'], connect_timeout=15)
+    conn = raw_conn()
     cur = conn.cursor()
     try:
         cur.execute(STANDIN_PHANTOM_VIEWS_SQL)

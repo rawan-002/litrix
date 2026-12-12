@@ -17,14 +17,6 @@ from urllib.parse import urlparse
 
 import psycopg2
 
-# Load a repo-root .env if python-dotenv is available, so scripts pick up
-# DATABASE_URL the same way whether or not the caller exported it.
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except Exception:
-    pass
-
 # Neon drops idle SSL connections; these keepalives keep long scrape/classify
 # runs from dying mid-way.
 _KEEPALIVE = dict(
@@ -89,6 +81,32 @@ def guard_host(host):
     raise ProductionGuardError(1)
 
 
+def _load_dotenv_once():
+    """Load a repo-root .env if python-dotenv is available, so scripts pick
+    up DATABASE_URL the same way whether or not the caller exported it.
+
+    2026-12-12 -- moved here from module level (was a bare `load_dotenv()`
+    at import time). Importing litrix_db -- even indirectly, e.g. a test
+    file importing an apply_*.py script that imports litrix_db for
+    guard_host/resolve_host -- used to have the side effect of silently
+    populating os.environ['DATABASE_URL'] from .env, which can be a
+    production Neon URL. A test that then does
+    `@unittest.skipUnless(os.environ.get('DATABASE_URL'), ...)` sees a
+    non-empty value and runs its "integration" test against whatever .env
+    says, with no guard_host() check at all if it then connects via a raw
+    psycopg2.connect() instead of db(). Loading lazily, only inside db()
+    itself, means merely importing this module (or anything that imports
+    it) never touches os.environ -- only an actual call to db() does, which
+    is exactly the one path guard_host() already protects. load_dotenv()'s
+    own default (override=False) still means an explicitly-exported env var
+    is never clobbered either way."""
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except Exception:
+        pass
+
+
 def db():
     """Canonical psycopg2 connection.
 
@@ -96,6 +114,7 @@ def db():
     (local Postgres). The single environment switch shared with Django.
     Refuses a non-local target unless LITRIX_ALLOW_PROD=1 -- see guard_host().
     """
+    _load_dotenv_once()
     url = os.getenv('DATABASE_URL')
     guard_host(resolve_host(url))
     if url:
