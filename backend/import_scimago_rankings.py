@@ -108,6 +108,27 @@ def load_sjr_rows(path):
     return out
 
 
+def has_audit_table(conn):
+    cur = conn.cursor()
+    cur.execute('''SELECT 1 FROM information_schema.tables
+                    WHERE table_name = 'ScimagoImportAudit' ''')
+    found = cur.fetchone() is not None
+    cur.close()
+    return found
+
+
+def require_audit_table(conn):
+    """Read-only check. This tool never creates "ScimagoImportAudit"
+    itself -- it only ever comes from running the migration file named
+    below. Refuses (exit 1) rather than crashing later on a raw DB error
+    mid-apply."""
+    if not has_audit_table(conn):
+        print('Missing schema: "ScimagoImportAudit" table.', file=sys.stderr)
+        print('Run: python tools/run_migration.py migrations/20261212_scimago_import_audit.sql',
+              file=sys.stderr)
+        sys.exit(1)
+
+
 def load_journal_issn_map(conn):
     """normalized_issn -> [(JournalID, JournalName)], from every Journals
     row's own ISSN_Print / ISSN_Online / IssnL (if present)."""
@@ -246,6 +267,7 @@ def cmd_apply(args):
     print(f'Loaded {len(rows)} candidate rows from {args.candidates}')
 
     conn = db_connect(args)
+    require_audit_table(conn)
     cur = conn.cursor(cursor_factory=RealDictCursor)
 
     run_id = args.run_id or f'scimago-import-{uuid.uuid4().hex[:12]}'
@@ -322,6 +344,7 @@ def cmd_apply(args):
 
 def cmd_revert(args):
     conn = db_connect(args)
+    require_audit_table(conn)
     cur = conn.cursor(cursor_factory=RealDictCursor)
     out_dir = os.path.join(os.path.dirname(__file__), 'reports', 'scimago_import')
     log_path = _unique_path(out_dir, f'revert_{args.run_id}', 'jsonl')

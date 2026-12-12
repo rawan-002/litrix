@@ -105,6 +105,37 @@ def has_issnl_column(conn):
     return found
 
 
+def has_audit_table(conn):
+    cur = conn.cursor()
+    cur.execute('''SELECT 1 FROM information_schema.tables
+                    WHERE table_name = 'JournalIssnFillAudit' ''')
+    found = cur.fetchone() is not None
+    cur.close()
+    return found
+
+
+MIGRATION_HINT = (
+    'migrations/20261212_journal_issnl_fill_support.sql'
+)
+
+
+def require_schema(conn):
+    """Read-only schema check for prepare/apply/revert. This tool never
+    creates the "IssnL" column or "JournalIssnFillAudit" itself -- both
+    only ever come from running the migration file named below. Refuses
+    (exit 1) rather than silently adapting or crashing later on a raw
+    DB error mid-apply."""
+    missing = []
+    if not has_issnl_column(conn):
+        missing.append('"Journals"."IssnL" column')
+    if not has_audit_table(conn):
+        missing.append('"JournalIssnFillAudit" table')
+    if missing:
+        print(f'Missing schema: {", ".join(missing)}.', file=sys.stderr)
+        print(f'Run: python tools/run_migration.py {MIGRATION_HINT}', file=sys.stderr)
+        sys.exit(1)
+
+
 def load_per_paper_audit(path):
     """PaperID (int) -> {'verdict': str, 'issnl': normalized_or_None,
     'resolved_issns': [normalized, ...]} from the venue audit v2's own
@@ -289,6 +320,7 @@ def cmd_prepare(args):
 
     conn = db_connect(args)
     try:
+        require_schema(conn)
         proposals, skipped = compute_fill_proposals(conn, per_paper_audit, sjr_indexes_by_year)
     finally:
         conn.close()
@@ -327,6 +359,7 @@ def cmd_apply(args):
     print(f'Loaded {len(rows)} candidate rows from {args.candidates}')
 
     conn = db_connect(args)
+    require_schema(conn)
     cur = conn.cursor(cursor_factory=RealDictCursor)
 
     run_id = args.run_id or f'journal-issnl-fill-{uuid.uuid4().hex[:12]}'
@@ -388,6 +421,7 @@ def cmd_apply(args):
 
 def cmd_revert(args):
     conn = db_connect(args)
+    require_schema(conn)
     cur = conn.cursor(cursor_factory=RealDictCursor)
     out_dir = os.path.join(os.path.dirname(__file__), 'reports', 'journal_issnl_fill')
     log_path = _unique_path(out_dir, f'revert_{args.run_id}', 'jsonl')

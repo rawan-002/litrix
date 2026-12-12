@@ -12,6 +12,23 @@ every step below should be rehearsed against before it is ever run here.
 All apply tools default to dry-run; `--apply --confirm` together are
 required to actually write. All apply tools refuse to run against an
 empty `DATABASE_URL` unless `--local` is passed (`litrix_db.require_explicit_local()`).
+`apply_journal_issnl_fill.py` and `import_scimago_rankings.py` also
+refuse outright (`prepare`/`apply`/`revert` all exit 1, pointing at the
+exact migration file) if their own required schema — `Journals."IssnL"`
++ `JournalIssnFillAudit` for the former, `ScimagoImportAudit` for the
+latter — isn't already applied; neither tool ever creates that schema
+itself.
+
+**Order note:** ISSN fill (step 3) must run BEFORE the SCImago import
+(step 4), not after. `import_scimago_rankings.py` matches SJR rows
+against a Journals row's `ISSN_Print`, `ISSN_Online`, AND `IssnL` (if
+that column has a value) — so a Journals row that only gets its `IssnL`
+*after* the import already ran was matched against nothing that run,
+got no `Source='SCImago'` rows, and `paper_quartile()` returns `NULL`
+for every paper linked to it. Running the import again later (it's
+idempotent — safe to re-run) does pick those rows up once `IssnL` is
+filled, so misordering isn't unrecoverable, just an avoidable round
+trip: do step 3 first and the step 4 run below already covers it.
 
 ## 1. Function migration
 
@@ -54,67 +71,74 @@ Creates `JournalRankingsArchive` (mirrors `JournalRankings`'s columns +
 path. Nothing else depends on this table, so skipping it only blocks
 step 7, not steps 3-6.
 
-## 3. SCImago import apply
+## 3. ISSN fill apply
 
 ```
-python import_scimago_rankings.py prepare
-python import_scimago_rankings.py apply reports/import_scimago_rankings/candidates.csv --apply --confirm --run-id <id>
-```
-
-Imports missing `Source='SCImago'` `JournalRankings` rows (from the
-`scimagojr<YEAR>.csv` files) for journal/year combinations
-`paper_quartile()` will need. Backed by `ScimagoImportAudit`
-(`migrations/20261212_scimago_import_audit.sql` — apply that migration
-first if not already on production; it's a prerequisite of this apply
-tool, not a separate numbered step here, since it's pure infrastructure
-with nothing else depending on it).
-
-**Verify:** `migrations/20261212_scimago_import_audit_verify.sql`, plus
-re-running `prepare` afterward — the new `candidates.csv` should be much
-smaller (ideally empty) since the gaps it found are now filled.
-
-**What breaks if skipped:** `paper_quartile()` (step 1) is already live
-in the DB by this point in the release, but for every (JournalID,
-PubYear) this step would have filled, it now returns `NULL` instead of
-the real quartile — i.e. this step is a *data completeness* prerequisite,
-not a hard dependency: nothing crashes, but every dashboard/export that
-switches to `paper_quartile()` in steps 5-6 shows MORE papers as
-"unranked" than it should, specifically the ~12 journals the impact
-report already identified as "not yet in SJR in the paper's year" plus
-any other gap this import would have closed. Running step 5/6 before
-this step is safe to do (no crash) but means a visibly worse quartile
-count on day one, self-correcting once this step runs.
-
-## 4. ISSN fill apply
-
-```
+python tools/run_migration.py migrations/20261212_journal_issnl_fill_support.sql   # if not already applied
 python apply_journal_issnl_fill.py --target-test prepare --per-paper-audit reports/paper_venue_audit_2026-12-11_v2/per_paper.csv   # rehearsal
 python apply_journal_issnl_fill.py prepare --per-paper-audit reports/paper_venue_audit_2026-12-11_v2/per_paper.csv
 python apply_journal_issnl_fill.py apply reports/journal_issnl_fill/candidates.csv --apply --confirm --run-id <id>
 ```
 
 Fills `Journals."IssnL"` for rows with no `ISSN_Print`/`ISSN_Online` that
-the venue audit can resolve unambiguously (see
-`migrations/20261212_journal_issnl_fill_support.sql`, applied as part of
-this tool's own first `prepare` run if not already present — same
-"infrastructure, not separately numbered" treatment as step 3's audit
-table). This is the fix for the 62-of-152 "Journals row has no ISSN"
-quartile losses the impact report found — of the 152 originally changed
-papers, this step (plus step 3) accounts for the 62 (ISSN gap) + 12
-(journal not yet in SJR for that year); the remaining ~90 are genuine
-publication-year differences the new policy is supposed to produce and
-are not something any apply step "fixes".
+the venue audit can resolve unambiguously. Requires
+`migrations/20261212_journal_issnl_fill_support.sql` (adds `IssnL` +
+`JournalIssnFillAudit`) already applied — `prepare`/`apply`/`revert` all
+check for it themselves and refuse with the exact command to run if it
+isn't there; none of them ever create that schema on their own. This is
+the fix for the 62-of-152 "Journals row has no ISSN" quartile losses the
+impact report found. Of the 152 originally changed papers: this step
+accounts for the 62 (ISSN gap); the ~90 genuine publication-year
+differences are the new policy working as intended, not something any
+apply step "fixes"; and the remaining 12 (journal not yet in SCImago for
+the paper's own year) stay unranked **by design** under the new policy —
+no apply step in this plan is meant to change that, see step 4's note.
 
 **Verify:** re-run `quartile_policy_impact_report.py --simulate-issn-fill`
 and confirm the simulated numbers match what `apply` actually wrote (spot
 check a handful of `JournalID`s against `JournalIssnFillAudit`).
 
-**What breaks if skipped:** same shape as step 3 — no crash, but every
-Journals row this would have resolved continues to have no ISSN at all,
-so SJR lookups keyed on ISSN (anything that joins on ISSN rather than
-JournalID — not `paper_quartile()` itself, which keys on `JournalID`
-directly) keep missing those journals. This step is independent of step
-3 (different gap, same symptom category) and can run before or after it.
+**What breaks if skipped, or if run AFTER step 4:** every Journals row
+this would have resolved continues to have no ISSN at all (no crash —
+SJR lookups keyed on ISSN just keep missing those journals), AND, if
+step 4 already ran, those rows missed that import pass too — they won't
+get a `Source='SCImago'` row until step 4 is re-run after this one. See
+the order note above.
+
+## 4. SCImago import apply
+
+```
+python import_scimago_rankings.py prepare
+python import_scimago_rankings.py apply reports/scimago_import/candidates.csv --apply --confirm --run-id <id>
+```
+
+Imports missing `Source='SCImago'` `JournalRankings` rows (from the
+`scimagojr<YEAR>.csv` files) for journal/year combinations
+`paper_quartile()` will need, matching each SJR row's ISSN against a
+Journals row's `ISSN_Print`, `ISSN_Online`, or `IssnL` (whichever are
+set — this is why step 3 must run first). Requires
+`migrations/20261212_scimago_import_audit.sql` (`ScimagoImportAudit`)
+already applied — `apply`/`revert` check for it themselves and refuse
+with the exact command to run if it isn't there; this tool never creates
+that table on its own.
+
+**Verify:** `migrations/20261212_scimago_import_audit_verify.sql`, plus
+re-running `prepare` afterward — the new `candidates.csv` should be
+smaller, reflecting the gaps step 3 just closed.
+
+**What breaks if skipped:** `paper_quartile()` (step 1) is already live
+in the DB by this point in the release, but for every (JournalID,
+PubYear) this step would have filled, it now returns `NULL` instead of
+the real quartile — i.e. this step is a *data completeness* prerequisite,
+not a hard dependency: nothing crashes, but every dashboard/export that
+switches to `paper_quartile()` in steps 5-6 shows more papers as
+"unranked" than it should. Running step 5/6 before this step is safe to
+do (no crash) but means a visibly worse quartile count on day one,
+self-correcting once this step runs. **This step does NOT, and is not
+meant to, fix the 12 journals the impact report found that weren't yet
+in SJR for the paper's own publication year** — under the policy those
+are correctly unranked; this step only imports SCImago data that
+actually exists, it can't manufacture a ranking SCImago never published.
 
 ## 5. View migrations
 

@@ -17,8 +17,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from import_scimago_rankings import (  # noqa: E402
     build_candidates,
     discover_sjr_files,
+    has_audit_table,
     load_journal_issn_map,
     load_sjr_rows,
+    require_audit_table,
 )
 
 MARKER_PREFIX = '[TEST-SCIMAGOIMPORT]'
@@ -63,6 +65,45 @@ def test_real_sjr_file_discovery():
     assert 2025 in files and os.path.basename(files[2025]).lower() == 'scimagojr2025.csv'
     assert len(files) >= 1
     print('PASS test_real_sjr_file_discovery (found years:', sorted(files.keys()), ')')
+
+
+def test_require_audit_table_refuses_without_creating_anything():
+    """require_audit_table() must never create "ScimagoImportAudit" itself
+    -- it only reads information_schema and refuses (exit 1) with a
+    pointer to the migration file when the table is missing."""
+    import import_scimago_rankings as mod
+
+    class FakeConn:
+        def cursor(self):
+            class FakeCursor:
+                def execute(self, *a, **k):
+                    pass
+
+                def fetchone(self):
+                    return None  # table "not found"
+
+                def close(self):
+                    pass
+            return FakeCursor()
+
+    try:
+        require_audit_table(FakeConn())
+        raised = False
+    except SystemExit as e:
+        raised = True
+        assert e.code == 1, e.code
+    assert raised, 'require_audit_table() did not refuse when the table is missing'
+    print('PASS test_require_audit_table_refuses_without_creating_anything')
+
+
+def test_require_audit_table_passes_when_present():
+    conn = raw_conn()
+    try:
+        assert has_audit_table(conn) is True
+        require_audit_table(conn)  # must not raise
+    finally:
+        conn.close()
+    print('PASS test_require_audit_table_passes_when_present')
 
 
 def main_integration():
@@ -139,6 +180,8 @@ def main_integration():
 if __name__ == '__main__':
     test_pure_matching_and_conflict_detection()
     test_real_sjr_file_discovery()
+    test_require_audit_table_refuses_without_creating_anything()
+    test_require_audit_table_passes_when_present()
     results = main_integration()
     failed = [k for k, v in results.items() if not v]
     for k, v in results.items():

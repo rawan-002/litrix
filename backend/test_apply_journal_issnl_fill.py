@@ -24,11 +24,48 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from apply_journal_issnl_fill import (  # noqa: E402
     candidate_issn_for_paper,
     compute_fill_proposals,
+    has_audit_table,
+    has_issnl_column,
     load_per_paper_audit,
+    require_schema,
     sjr_entry_any_year,
 )
 
 MARKER_PREFIX = '[TEST-ISSNL-FILL]'
+
+
+class FakeConn:
+    """Stands in for a psycopg2 connection whose Journals table has no
+    "IssnL" column and no "JournalIssnFillAudit" table -- used to prove
+    require_schema() refuses instead of creating either itself."""
+
+    def cursor(self):
+        class FakeCursor:
+            def execute(self, *a, **k):
+                pass
+
+            def fetchone(self):
+                return None  # "not found" for every information_schema check
+
+            def close(self):
+                pass
+        return FakeCursor()
+
+
+class RequireSchemaTests(unittest.TestCase):
+    def test_refuses_without_creating_anything_when_schema_missing(self):
+        with self.assertRaises(SystemExit) as ctx:
+            require_schema(FakeConn())
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_passes_when_schema_already_applied(self):
+        conn = psycopg2.connect(host="::1", port=5433, dbname="litrix_mt_test", user="postgres")
+        try:
+            self.assertTrue(has_issnl_column(conn))
+            self.assertTrue(has_audit_table(conn))
+            require_schema(conn)  # must not raise
+        finally:
+            conn.close()
 
 
 class CandidateIssnForPaperTests(unittest.TestCase):
