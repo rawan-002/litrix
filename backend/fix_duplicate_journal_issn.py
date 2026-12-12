@@ -37,8 +37,9 @@ migrations/20260804_unique_normalized_issn.sql):
   - Move every ResearchPaper + JournalRankings row from loser to winner.
   - On a (winner, RankingYear) collision, keep SCImago over Scopus (the
     project's stated ranking-source policy — see
-    scopus_attribution_fix.py's upsert_journal_ranking docstring); drop
-    the losing ranking row. Repoint any ISSN_Mapping row that referenced
+    migrations/20261212_paper_quartile_function.sql, which reads only
+    Source='SCImago'); drop the losing ranking row. Repoint any
+    ISSN_Mapping row that referenced
     it first (FK constraint) — see scrapers/scholar.py for what
     ISSN_Mapping is for.
   - Normalize winner's ISSN_Print to the plain 8-char form (the DB's

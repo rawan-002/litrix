@@ -226,24 +226,6 @@ def extract_dois(df: pd.DataFrame) -> set[str]:
 # SCOPUS ROW → DB FIELD MAPPING
 # =============================================================================
 
-def quartile_from_percentile(percentile: Any) -> str | None:
-    """Derive Q1-Q4 from a 0-100 percentile.
-
-    Scopus exports the journal's SJR percentile in its primary field.
-    Top 25% → Q1, next 25% → Q2, etc. Returns None for missing/invalid data.
-    """
-    try:
-        p = float(percentile)
-    except (TypeError, ValueError):
-        return None
-    if pd.isna(p):
-        return None
-    if p >= 75: return 'Q1'
-    if p >= 50: return 'Q2'
-    if p >= 25: return 'Q3'
-    return 'Q4'
-
-
 def safe_str(val: Any, max_len: int | None = None) -> str | None:
     """Normalize a cell value to a clean string (None for NaN/empty)."""
     if val is None or (isinstance(val, float) and pd.isna(val)):
@@ -446,108 +428,6 @@ def upsert_journal(cur, row: pd.Series) -> int | None:
         (journal_nm or '(unknown)', issn, publisher, venue_type),
     )
     return cur.fetchone()["JournalID"]
-
-
-def upsert_journal_ranking(cur, journal_id: int | None, row: pd.Series) -> int | None:
-    """Refresh (or create) the ranking row for this paper's journal.
-
-    The JournalRankings table has a UNIQUE constraint on `Issn` (single
-    column, NOT on the composite key we'd expect). So our lookup strategy:
-
-      1. If Scopus gave us an ISSN, find any existing row with that ISSN
-         and UPDATE it. This satisfies the UNIQUE constraint while keeping
-         the ranking data fresh.
-      2. Else, find by (JournalID, RankingYear, Source='Scopus') and UPDATE.
-      3. Else, INSERT a new row.
-
-    Note: Scopus ISSN values come pre-formatted with the "ISSN-" prefix
-    (e.g. "ISSN-15462218") and are normalized to the DB's plain 8-char
-    form via normalize_issn() before use, so they compare/store
-    consistently with Scimago-sourced Issn values.
-    """
-    if not journal_id:
-        return None
-
-    pub_year = safe_int(row.get('Year'))
-    if not pub_year:
-        return None
-
-    quartile = quartile_from_percentile(row.get('SJR percentile (publication year) *'))
-    if not quartile:
-        quartile = quartile_from_percentile(
-            row.get('CiteScore percentile (publication year) *')
-        )
-    impact_factor = safe_float(row.get('CiteScore (publication year)'))
-    issn = normalize_issn(safe_str(row.get('ISSN'), 30))
-    category = safe_str(
-        row.get('All Science Journal Classification (ASJC) field name'),
-        500,
-    )
-
-    # Policy: Scimago is the project's canonical source for Quartile rankings
-    # (see classification/scimago_import.py). Scopus should NEVER overwrite
-    # Scimago rows. We only fill gaps OR refresh our own previous Scopus rows.
-
-    # 1. (JournalID, RankingYear) lookup — this is the strict UNIQUE constraint.
-    cur.execute(
-        '''
-        SELECT "RankingID", "Source"
-        FROM "JournalRankings"
-        WHERE "JournalID" = %s AND "RankingYear" = %s
-        LIMIT 1
-        ''',
-        (journal_id, pub_year),
-    )
-    hit = cur.fetchone()
-    if hit:
-        rid = hit["RankingID"] if isinstance(hit, dict) else hit[0]
-        existing_source = hit["Source"] if isinstance(hit, dict) else hit[1]
-        if existing_source == 'Scopus':
-            # Our own row — refresh, but use COALESCE so we don't blank fields.
-            cur.execute(
-                '''
-                UPDATE "JournalRankings" SET
-                    "Quartile"     = COALESCE(%s, "Quartile"),
-                    "ImpactFactor" = COALESCE(%s, "ImpactFactor"),
-                    "Issn"         = COALESCE(%s, "Issn"),
-                    "Category"     = COALESCE(%s, "Category")
-                WHERE "RankingID" = %s
-                ''',
-                (quartile, impact_factor, issn, category, rid),
-            )
-        # else: Scimago (or other) wins for this journal-year. Leave it alone.
-        return rid
-
-    # 2. No (JournalID, RankingYear) match. Before INSERT, check ISSN to honor
-    #    the second UNIQUE constraint (unique_rank_issn). If an ISSN match
-    #    exists but for a different year/journal, we can't INSERT — skip
-    #    silently so the paper still imports.
-    if issn:
-        cur.execute(
-            'SELECT "RankingID", "Source" FROM "JournalRankings" '
-            'WHERE "Issn" = %s LIMIT 1',
-            (issn,),
-        )
-        hit = cur.fetchone()
-        if hit:
-            # Existing ISSN row but different (JournalID, RankingYear). Can't
-            # INSERT and shouldn't UPDATE (it belongs to a different journal/year
-            # combo). Just return the row — paper still gets linked to its
-            # Journal correctly via journal_id, ranking data just isn't refreshed.
-            return hit["RankingID"] if isinstance(hit, dict) else hit[0]
-
-    # 3. Truly new — INSERT.
-    cur.execute(
-        '''
-        INSERT INTO "JournalRankings"
-            ("JournalID", "RankingYear", "Source", "Quartile",
-             "ImpactFactor", "Issn", "Category")
-        VALUES (%s, %s, 'Scopus', %s, %s, %s, %s)
-        RETURNING "RankingID"
-        ''',
-        (journal_id, pub_year, quartile, impact_factor, issn, category),
-    )
-    return cur.fetchone()["RankingID"]
 
 
 def upsert_research_paper(cur, row: pd.Series, journal_id: int | None) -> tuple[int, str]:
@@ -956,7 +836,6 @@ def apply_for_researcher(
 
             for _, row in df_importable.iterrows():
                 jid = upsert_journal(cur, row)
-                upsert_journal_ranking(cur, jid, row)
                 paper_id, paper_action = upsert_research_paper(cur, row, jid)
                 kept_paper_ids.add(paper_id)
 
