@@ -96,7 +96,9 @@ import psycopg2  # noqa: E402
 from psycopg2.extras import RealDictCursor  # noqa: E402
 
 from litrix_db import guard_host, resolve_host, setup_utf8_stdout  # noqa: E402
-from classification.scimago_import import normalize_issn, parse_sjr  # noqa: E402
+from classification.scimago_import import (  # noqa: E402
+    extract_journal_issns, normalize_issn, parse_sjr, split_issn_field,
+)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_RANKINGS_SUSPECT = os.path.join(
@@ -145,9 +147,8 @@ def load_sjr_index(path):
             issn_raw = row.get(col_issn) or ''
             quartile = (row.get(col_quartile) or '').strip() or None
             sjr = parse_sjr(row.get(col_sjr) or '')
-            for raw in issn_raw.split(','):
-                issn = normalize_issn(raw.strip())
-                if issn and issn not in index:
+            for issn in split_issn_field(issn_raw):
+                if issn not in index:
                     index[issn] = {'quartile': quartile, 'sjr': sjr, 'title': title}
     return index
 
@@ -157,13 +158,23 @@ def load_rankings_suspect(path):
         return list(csv.DictReader(f))
 
 
+def has_issnl_column(conn):
+    cur = conn.cursor()
+    cur.execute('''SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'Journals' AND column_name = 'IssnL' ''')
+    found = cur.fetchone() is not None
+    cur.close()
+    return found
+
+
 def fetch_all_rankings(conn):
+    issnl_col = ', j."IssnL"' if has_issnl_column(conn) else ''
     cur = conn.cursor(cursor_factory=RealDictCursor)
     cur.execute(
-        '''
+        f'''
         SELECT jr."RankingID", jr."JournalID", j."JournalName", jr."RankingYear",
                jr."Source", jr."Quartile", jr."Issn" AS "RankingIssn",
-               j."ISSN_Print", j."ISSN_Online"
+               j."ISSN_Print", j."ISSN_Online"{issnl_col}
         FROM "JournalRankings" jr
         JOIN "Journals" j ON j."JournalID" = jr."JournalID"
         '''
@@ -190,7 +201,7 @@ def sjr_lookup(sjr_indexes_by_year, issn, preferred_year):
     return None, None
 
 
-def build_validation_row(ranking_issn, journal_own_issn, majority_resolved_issn,
+def build_validation_row(ranking_issn, journal_own_issns, majority_resolved_issn,
                           sjr_indexes_by_year, our_quartile, our_ranking_year):
     """Returns a dict of the Issn*/Sjr*/Verdict/Notes fields (everything
     in OUT_FIELDS except RankingID/JournalID/JournalName/RankingYear/
@@ -198,27 +209,34 @@ def build_validation_row(ranking_issn, journal_own_issn, majority_resolved_issn,
     which the caller already has). 2026-12-12 v2: checks ALL candidate
     ISSNs independently and verdicts MATCH if ANY of them agrees with
     our_quartile -- a stale RankingIssn no longer hides a perfectly good
-    JournalOwnIssn match (or vice versa)."""
+    JournalOwnIssn match (or vice versa). journal_own_issns is a LIST --
+    classification.scimago_import.extract_journal_issns() across
+    ISSN_Print/ISSN_Online/IssnL -- since a journal can legitimately have
+    a different print vs. online ISSN and either one might be the one
+    SJR has on file; every one of them is tried, not just the first
+    non-empty column."""
     candidates = [
-        ('RankingIssn', ranking_issn),
-        ('JournalOwnIssn', journal_own_issn),
-        ('MajorityResolvedIssn', majority_resolved_issn),
+        ('RankingIssn', [ranking_issn] if ranking_issn else []),
+        ('JournalOwnIssn', list(journal_own_issns or [])),
+        ('MajorityResolvedIssn', [majority_resolved_issn] if majority_resolved_issn else []),
     ]
     our_q = (our_quartile or '').strip().upper() or None
 
     resolved = []  # [(field, norm_issn, sjr_year, entry), ...]
     per_field_quartile = {}
     any_issn_present = False
-    for field, issn in candidates:
-        norm = normalize_issn(issn) if issn else None
-        if not norm:
-            per_field_quartile[field] = None
-            continue
-        any_issn_present = True
-        sjr_year, entry = sjr_lookup(sjr_indexes_by_year, norm, our_ranking_year)
-        per_field_quartile[field] = entry['quartile'] if entry else None
-        if entry:
-            resolved.append((field, norm, sjr_year, entry))
+    for field, issns in candidates:
+        per_field_quartile[field] = None
+        for raw in issns:
+            norm = normalize_issn(raw) if raw else None
+            if not norm:
+                continue
+            any_issn_present = True
+            sjr_year, entry = sjr_lookup(sjr_indexes_by_year, norm, our_ranking_year)
+            if entry:
+                if per_field_quartile[field] is None:
+                    per_field_quartile[field] = entry['quartile']
+                resolved.append((field, norm, sjr_year, entry))
 
     if not any_issn_present:
         return {
@@ -308,16 +326,16 @@ def main():
         rid = r['RankingID']
         ranking_year = r['RankingYear']
         referenced_years.add(ranking_year)
-        journal_own_issn = r['ISSN_Print'] or r['ISSN_Online'] or ''
+        journal_own_issns = extract_journal_issns(r)
         majority_resolved_issn = majority_resolved_by_ranking_id.get(rid, '')
         fields = build_validation_row(
-            r['RankingIssn'], journal_own_issn, majority_resolved_issn,
+            r['RankingIssn'], journal_own_issns, majority_resolved_issn,
             sjr_indexes_by_year, r['Quartile'], ranking_year)
         out_rows.append({
             'RankingID': rid, 'JournalID': r['JournalID'], 'JournalName': r['JournalName'],
             'RankingYear': ranking_year if ranking_year is not None else '',
             'Source': r['Source'] or '', 'OurQuartile': r['Quartile'] or '',
-            'RankingIssn': r['RankingIssn'] or '', 'JournalOwnIssn': journal_own_issn,
+            'RankingIssn': r['RankingIssn'] or '', 'JournalOwnIssn': ';'.join(journal_own_issns),
             'MajorityResolvedIssn': majority_resolved_issn,
             **fields,
         })

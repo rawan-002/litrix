@@ -80,7 +80,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))  # noqa: E402
 
 from litrix_db import guard_host, resolve_host, setup_utf8_stdout  # noqa: E402
 from classification.classify import normalize_journal_name  # noqa: E402
-from classification.scimago_import import normalize_issn  # noqa: E402
+from classification.scimago_import import normalize_issn, split_issn_field  # noqa: E402
 from validate_journal_rankings import discover_sjr_files, load_sjr_index  # noqa: E402
 
 setup_utf8_stdout()
@@ -149,11 +149,7 @@ def load_per_paper_audit(path):
             pid = row.get('PaperID')
             if not pid:
                 continue
-            resolved = []
-            for raw in (row.get('ResolvedIssns') or '').replace(';', ',').split(','):
-                n = normalize_issn(raw.strip())
-                if n and n not in resolved:
-                    resolved.append(n)
+            resolved = split_issn_field(row.get('ResolvedIssns'))
             out[int(pid)] = {
                 'verdict': (row.get('Verdict') or '').strip(),
                 'issnl': normalize_issn((row.get('ResolvedIssnL') or '').strip()),

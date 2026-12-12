@@ -52,7 +52,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # noqa: E402
 load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))  # noqa: E402
 
 from litrix_db import guard_host, resolve_host, setup_utf8_stdout  # noqa: E402
-from classification.scimago_import import normalize_issn, parse_sjr  # noqa: E402
+from classification.scimago_import import (  # noqa: E402
+    extract_journal_issns, parse_sjr, split_issn_field,
+)
 
 setup_utf8_stdout()
 
@@ -100,8 +102,7 @@ def load_sjr_rows(path):
             sjr = parse_sjr(row.get(col_sjr) or '')
             category = (row.get(col_categories) or '').strip() if col_categories else None
 
-            issns = [normalize_issn(x) for x in issn_raw.split(',')]
-            issns = [i for i in issns if i]
+            issns = split_issn_field(issn_raw)
             if not issns:
                 continue
             out.append((issns, quartile, sjr, category, title))
@@ -131,7 +132,10 @@ def require_audit_table(conn):
 
 def load_journal_issn_map(conn):
     """normalized_issn -> [(JournalID, JournalName)], from every Journals
-    row's own ISSN_Print / ISSN_Online / IssnL (if present)."""
+    row's own ISSN(s) -- classification.scimago_import.extract_journal_issns()
+    across ISSN_Print/ISSN_Online/IssnL (if present), the same shared
+    extractor validate_journal_rankings.py, quartile_policy_impact_report.py
+    and apply_journal_issnl_fill.py use."""
     cur = conn.cursor()
     cur.execute('''
         SELECT column_name FROM information_schema.columns
@@ -141,14 +145,14 @@ def load_journal_issn_map(conn):
 
     cols = '"ISSN_Print", "ISSN_Online"' + (', "IssnL"' if has_issnl else '')
     cur.execute(f'SELECT "JournalID", "JournalName", {cols} FROM "Journals"')
+    col_names = ['ISSN_Print', 'ISSN_Online'] + (['IssnL'] if has_issnl else [])
 
     issn_map = {}
     for row in cur.fetchall():
         jid, jname = row[0], row[1]
-        for raw in row[2:]:
-            norm = normalize_issn(raw) if raw else None
-            if norm:
-                issn_map.setdefault(norm, []).append((jid, jname))
+        row_dict = dict(zip(col_names, row[2:]))
+        for norm in extract_journal_issns(row_dict):
+            issn_map.setdefault(norm, []).append((jid, jname))
     cur.close()
     return issn_map, has_issnl
 

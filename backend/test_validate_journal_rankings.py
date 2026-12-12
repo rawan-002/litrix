@@ -91,9 +91,17 @@ class BuildValidationRowTests(unittest.TestCase):
         }}
 
     def test_match_via_journal_own_issn_when_ranking_issn_is_stale(self):
-        r = build_validation_row('99999999', '11111111', None, self.idx, 'Q1', 2025)
+        r = build_validation_row('99999999', ['11111111'], None, self.idx, 'Q1', 2025)
         self.assertEqual(r['Verdict'], 'MATCH')
         self.assertEqual(r['MatchedOnField'], 'JournalOwnIssn')
+
+    def test_journal_own_issn_tries_every_value_in_the_list(self):
+        # A journal can have a different print vs. online ISSN -- only
+        # the second one happens to be the one SJR has on file.
+        r = build_validation_row('99999999', ['00000001', '11111111'], None, self.idx, 'Q1', 2025)
+        self.assertEqual(r['Verdict'], 'MATCH')
+        self.assertEqual(r['MatchedOnField'], 'JournalOwnIssn')
+        self.assertEqual(r['MatchedIssn'], '11111111')
 
     def test_match_via_ranking_issn_directly(self):
         r = build_validation_row('11111111', None, None, self.idx, 'Q1', 2025)
@@ -105,7 +113,7 @@ class BuildValidationRowTests(unittest.TestCase):
         self.assertEqual(r['Verdict'], 'MISMATCH')
 
     def test_not_in_sjr_when_no_candidate_resolves(self):
-        r = build_validation_row('00000000', '00000001', None, self.idx, 'Q1', 2025)
+        r = build_validation_row('00000000', ['00000001'], None, self.idx, 'Q1', 2025)
         self.assertEqual(r['Verdict'], 'NOT_IN_SJR')
 
     def test_no_issn_when_nothing_at_all(self):
@@ -113,9 +121,18 @@ class BuildValidationRowTests(unittest.TestCase):
         self.assertEqual(r['Verdict'], 'NO_ISSN')
 
     def test_majority_resolved_issn_can_also_produce_a_match(self):
-        r = build_validation_row('99999999', '99999998', '22222222', self.idx, 'Q3', 2025)
+        r = build_validation_row('99999999', ['99999998'], '22222222', self.idx, 'Q3', 2025)
         self.assertEqual(r['Verdict'], 'MATCH')
         self.assertEqual(r['MatchedOnField'], 'MajorityResolvedIssn')
+
+    def test_journal_own_issn_already_normalized_by_extract_journal_issns(self):
+        # main() now builds journal_own_issns via classification.scimago_import.
+        # extract_journal_issns(), so by the time it reaches here a real
+        # "ISSN-22414487"-shaped raw DB value has already become '22414487'
+        # -- confirms build_validation_row still matches on the clean form.
+        r = build_validation_row('99999999', ['22222222'], None, self.idx, 'Q3', 2025)
+        self.assertEqual(r['Verdict'], 'MATCH')
+        self.assertEqual(r['MatchedOnField'], 'JournalOwnIssn')
 
 
 if __name__ == '__main__':

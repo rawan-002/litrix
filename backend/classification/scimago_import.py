@@ -48,11 +48,66 @@ def normalize_journal_name(name):
     return n if len(n) >= 3 else None
 
 
+# 2026-12-12: real Journals."ISSN_Print"/"ISSN_Online" rows store the
+# literal label baked into the value -- e.g. "ISSN-22414487",
+# "ISSN-10162364" (confirmed via validate_journal_rankings.py's own
+# JournalOwnIssn/RankingIssn output against production). Stripping only
+# non-alphanumeric characters leaves "ISSN22414487" (12 chars, not 8),
+# so every one of those silently failed to normalize -- not "not yet in
+# SJR", just never looked up at all. Strip the label first.
+_ISSN_LABEL_RE = re.compile(r'^\s*issn\s*[-:\s]*', re.IGNORECASE)
+
+# The full set of ISSN-bearing columns on "Journals" -- the one place
+# every caller that reads a Journals row's own ISSN(s) should agree on,
+# instead of each hardcoding its own subset.
+JOURNAL_ISSN_COLUMNS = ('ISSN_Print', 'ISSN_Online', 'IssnL')
+
+
 def normalize_issn(s):
+    """One ISSN-looking token -> its normalized 8-char form, or None.
+    Strips a leading 'ISSN'/'issn-'/'ISSN:' label if present, then every
+    remaining non-alphanumeric character (hyphens, spaces); uppercases
+    (the ISSN check digit can be 'X')."""
     if not s:
         return None
+    s = _ISSN_LABEL_RE.sub('', s.strip())
     n = ''.join(c for c in s.upper() if c.isalnum())
     return n if len(n) == 8 else None
+
+
+def split_issn_field(raw):
+    """One raw Journals/CSV column value -> [normalized 8-char ISSN, ...],
+    deduped, in first-seen order. A single field can hold more than one
+    ISSN separated by comma/semicolon/whitespace (e.g. print and online
+    accidentally combined into one column) -- each piece is normalized
+    independently so a bad separator choice never hides a good ISSN
+    sitting right next to it."""
+    if not raw:
+        return []
+    out = []
+    for piece in re.split(r'[,;\s]+', raw.strip()):
+        norm = normalize_issn(piece)
+        if norm and norm not in out:
+            out.append(norm)
+    return out
+
+
+def extract_journal_issns(row):
+    """row: dict-like (e.g. a RealDictCursor row, or a plain dict) with
+    some or all of "ISSN_Print", "ISSN_Online", "IssnL". Returns every
+    valid, normalized 8-char ISSN found across those columns, deduped,
+    in column order then first-seen order within a column. The ONE
+    shared extractor for every tool that reads a Journals row's own
+    ISSN(s): validate_journal_rankings.py, quartile_policy_impact_report.py,
+    import_scimago_rankings.py, apply_journal_issnl_fill.py. A column
+    missing from `row` entirely (e.g. "IssnL" not selected because the
+    column doesn't exist yet) is treated the same as it being NULL."""
+    out = []
+    for col in JOURNAL_ISSN_COLUMNS:
+        for norm in split_issn_field(row.get(col)):
+            if norm not in out:
+                out.append(norm)
+    return out
 
 
 def parse_sjr(s):

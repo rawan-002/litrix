@@ -12,9 +12,14 @@ paper_quartile() everywhere) switches anything over.
         ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1) jr ON TRUE
 
 "Under the new policy" simulates paper_quartile() exactly (see
-migrations/20261212_paper_quartile_function.sql): the journal's OWN ISSN
-only (ISSN_Print, ISSN_Online, IssnL if that column exists) -- NEVER the
-paper's own independently-resolved ISSN, since the import tool
+migrations/20261212_paper_quartile_function.sql): the journal's OWN
+ISSN(s) only -- classification.scimago_import.extract_journal_issns()
+across ISSN_Print/ISSN_Online/IssnL (if that column exists), the SAME
+shared extractor validate_journal_rankings.py, import_scimago_rankings.py
+and apply_journal_issnl_fill.py use, so a raw value with a baked-in
+"ISSN-" label (e.g. "ISSN-22414487", confirmed on real Journals rows) or
+more than one ISSN in one column is handled identically everywhere --
+NEVER the paper's own independently-resolved ISSN, since the import tool
 (import_scimago_rankings.py) matches Journals rows by their own ISSN, not
 per-paper -- looked up in the SJR file for the paper's PubYear clamped to
 [2006, 2025], EXACT year only, no falling back to a different year if
@@ -56,7 +61,7 @@ import psycopg2  # noqa: E402
 from psycopg2.extras import RealDictCursor  # noqa: E402
 
 from litrix_db import db, guard_host, require_explicit_local, resolve_host, setup_utf8_stdout  # noqa: E402
-from classification.scimago_import import normalize_issn  # noqa: E402
+from classification.scimago_import import extract_journal_issns, normalize_issn  # noqa: E402
 from validate_journal_rankings import discover_sjr_files, load_sjr_index  # noqa: E402
 from effective_quartile_audit import (  # noqa: E402
     bucket_quartile, fetch_departments_by_paper, fetch_department_names, QUARTILE_RANK,
@@ -183,9 +188,7 @@ def main():
 
     per_paper = []
     for r in rows:
-        own_issns = [r['ISSN_Print'], r['ISSN_Online']]
-        if issnl_col:
-            own_issns.append(r.get('IssnL'))
+        own_issns = extract_journal_issns(r)
         if r['JournalID'] in issnl_fill_proposals:
             own_issns.append(issnl_fill_proposals[r['JournalID']]['ProposedIssnL'])
         new_q, new_issn, new_year = new_policy_quartile(own_issns, r['PubYear'], sjr_indexes_by_year)
