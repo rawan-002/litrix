@@ -1,4 +1,4 @@
-# Rankings/quartile policy release plan (2026-12-12)
+# Rankings/quartile policy release plan (2026-12-12, reordered 2026-12-13)
 
 Release order for the "SCImago SJR Best Quartile, in the paper's own
 publication year" rankings policy. Each step lists its verify step and
@@ -12,15 +12,21 @@ every step below should be rehearsed against before it is ever run here.
 All apply tools default to dry-run; `--apply --confirm` together are
 required to actually write. All apply tools refuse to run against an
 empty `DATABASE_URL` unless `--local` is passed (`litrix_db.require_explicit_local()`).
+Against production, every apply tool (`apply_journal_issnl_fill.py`,
+`import_scimago_rankings.py`, `apply_archive_non_scimago_rankings.py`)
+is run the same way: `DATABASE_URL=<production-url>` plus
+`LITRIX_ALLOW_PROD=1` in the environment (`litrix_db.guard_host()`
+refuses any non-local host otherwise) — `--target-test` is only for
+rehearsing against `litrix_mt_test`, never required to reach production.
 `apply_journal_issnl_fill.py` and `import_scimago_rankings.py` also
 refuse outright (`prepare`/`apply`/`revert` all exit 1, pointing at the
 exact migration file) if their own required schema — `Journals."IssnL"`
-+ `JournalIssnFillAudit` for the former, `ScimagoImportAudit` for the
-latter — isn't already applied; neither tool ever creates that schema
-itself.
++ `JournalIssnFillAudit` for the former, `ScimagoImportAudit` +
+`ScimagoImportAudit."MatchedIssn"` for the latter — isn't already
+applied; neither tool ever creates that schema itself.
 
-**Order note:** ISSN fill (step 3) must run BEFORE the SCImago import
-(step 4), not after. `import_scimago_rankings.py` matches SJR rows
+**Order note 1:** ISSN fill (step 3) must run BEFORE the SCImago import
+(step 5), not after. `import_scimago_rankings.py` matches SJR rows
 against a Journals row's `ISSN_Print`, `ISSN_Online`, AND `IssnL` (if
 that column has a value) — so a Journals row that only gets its `IssnL`
 *after* the import already ran was matched against nothing that run,
@@ -28,7 +34,25 @@ got no `Source='SCImago'` rows, and `paper_quartile()` returns `NULL`
 for every paper linked to it. Running the import again later (it's
 idempotent — safe to re-run) does pick those rows up once `IssnL` is
 filled, so misordering isn't unrecoverable, just an avoidable round
-trip: do step 3 first and the step 4 run below already covers it.
+trip: do step 3 first and the step 5 run below already covers it.
+
+**Order note 2 (2026-12-13):** archiving non-SCImago rows (step 4) must
+run BEFORE the SCImago import (step 5) — this is a hard, crash-not-just-
+degraded dependency, unlike order note 1. Production has
+`UNIQUE("JournalID", "RankingYear")` (`unique_journal_year`): ONE
+`JournalRankings` row per year REGARDLESS of `Source`. A journal whose
+`(JournalID, RankingYear)` slot is already occupied by a `Source='Scopus'`
+or lowercase `Source='scimago'` row has no free slot for its SCImago row
+until that row is archived out of the live table — this is exactly what
+the very first production `import_scimago_rankings.py --apply` hit, as a
+real `UniqueViolation` on `unique_rank_issn` that then led to discovering
+`unique_journal_year` was blocking it too. `import_scimago_rankings.py`'s
+pre-check now looks for ANY existing row at that slot, any `Source` —
+if it's a non-SCImago row it skips as `blocked_by_other_source` (logged
+and counted separately from an ordinary already-exists skip) rather than
+crashing the INSERT — but a slot that's still blocked when step 5 runs
+simply stays unranked until step 4 is (re)run and step 5 is re-run after
+it (idempotent, safe to re-run, same as order note 1).
 
 ## 1. Function migration
 
@@ -46,10 +70,10 @@ a manual spot check: `SELECT paper_quartile(<a known JournalID>, <a known PubYea
 against a journal you know is in SCImago for that year.
 
 **What breaks if skipped:** nothing yet — the function isn't referenced
-by anything in production until step 5 (views) and step 6 (code) land.
+by anything in production until step 6 (views) and step 7 (code) land.
 But every later step in this plan either calls `paper_quartile()` directly
-(step 6's Django code, step 5's views) or exists specifically to feed it
-clean data (steps 3, 4, 7) — skip this step and steps 5/6 fail outright
+(step 7's Django code, step 6's views) or exists specifically to feed it
+clean data (steps 3, 4, 5) — skip this step and steps 6/7 fail outright
 with `function paper_quartile(integer, integer) does not exist`.
 
 ## 2. Archive table migration
@@ -60,21 +84,20 @@ python tools/run_migration.py migrations/20261212_journal_rankings_archive.sql
 
 Creates `JournalRankingsArchive` (mirrors `JournalRankings`'s columns +
 `ArchiveRunID`/`ArchivedAt`/`RevertedAt`) — the destination table
-`apply_archive_non_scimago_rankings.py` (step 7) moves rows into. Pure
+`apply_archive_non_scimago_rankings.py` (step 4) moves rows into. Pure
 `CREATE TABLE IF NOT EXISTS`, no data touched.
 
 **Verify:** `migrations/20261212_journal_rankings_archive_verify.sql`
 (table + column + index checks).
 
-**What breaks if skipped:** step 7 fails immediately with
+**What breaks if skipped:** step 4 fails immediately with
 `relation "JournalRankingsArchive" does not exist` — it has no fallback
 path. Nothing else depends on this table, so skipping it only blocks
-step 7, not steps 3-6.
+step 4, not the others.
 
 ## 3. ISSN fill apply
 
 ```
-python tools/run_migration.py migrations/20261212_journal_issnl_fill_support.sql   # if not already applied
 python apply_journal_issnl_fill.py --target-test prepare --per-paper-audit reports/paper_venue_audit_2026-12-11_v2/per_paper.csv   # rehearsal
 python apply_journal_issnl_fill.py prepare --per-paper-audit reports/paper_venue_audit_2026-12-11_v2/per_paper.csv
 python apply_journal_issnl_fill.py apply reports/journal_issnl_fill/candidates.csv --apply --confirm --run-id <id>
@@ -86,26 +109,66 @@ the venue audit can resolve unambiguously. Requires
 `JournalIssnFillAudit`) already applied — `prepare`/`apply`/`revert` all
 check for it themselves and refuse with the exact command to run if it
 isn't there; none of them ever create that schema on their own. This is
-the fix for the 62-of-152 "Journals row has no ISSN" quartile losses the
-impact report found. Of the 152 originally changed papers: this step
-accounts for the 62 (ISSN gap); the ~90 genuine publication-year
-differences are the new policy working as intended, not something any
-apply step "fixes"; and the remaining 12 (journal not yet in SCImago for
-the paper's own year) stay unranked **by design** under the new policy —
-no apply step in this plan is meant to change that, see step 4's note.
+the fix for the ISSN-gap quartile losses the impact report found (62 of
+the original 152; a further ~60 found on re-simulation after the shared
+ISSN extractor fix — see `classification/scimago_import.py`'s
+`extract_journal_issns()`/`split_issn_field()`). The remaining genuine
+publication-year differences are the new policy working as intended, not
+something any apply step "fixes"; journals not yet in SCImago for the
+paper's own year stay unranked **by design** under the new policy — no
+apply step in this plan is meant to change that, see step 5's note.
 
 **Verify:** re-run `quartile_policy_impact_report.py --simulate-issn-fill`
 and confirm the simulated numbers match what `apply` actually wrote (spot
 check a handful of `JournalID`s against `JournalIssnFillAudit`).
 
-**What breaks if skipped, or if run AFTER step 4:** every Journals row
+**What breaks if skipped, or if run AFTER step 5:** every Journals row
 this would have resolved continues to have no ISSN at all (no crash —
 SJR lookups keyed on ISSN just keep missing those journals), AND, if
-step 4 already ran, those rows missed that import pass too — they won't
-get a `Source='SCImago'` row until step 4 is re-run after this one. See
-the order note above.
+step 5 already ran, those rows missed that import pass too — they won't
+get a `Source='SCImago'` row until step 5 is re-run after this one. See
+order note 1 above.
 
-## 4. SCImago import apply
+## 4. Archive non-SCImago apply
+
+```
+python apply_archive_non_scimago_rankings.py --target-test archive          # rehearsal, dry-run
+python apply_archive_non_scimago_rankings.py --target-test archive --apply --confirm --run-id <id>
+DATABASE_URL=<production-url> LITRIX_ALLOW_PROD=1 python apply_archive_non_scimago_rankings.py archive
+DATABASE_URL=<production-url> LITRIX_ALLOW_PROD=1 python apply_archive_non_scimago_rankings.py archive --apply --confirm --run-id <id>
+```
+
+**Moved here from last in the plan on 2026-12-13** — see order note 2
+above. Moves every `JournalRankings` row with `Source <> 'SCImago'`
+(`Source='Scopus'` from `scopus_attribution_fix.py`, and the mislabeled-
+`RankingYear` lowercase `Source='scimago'` from `enrich_quartiles.py`)
+into `JournalRankingsArchive`, reversibly (`revert <run_id> --confirm`
+restores them with their original `RankingID`), freeing every
+`(JournalID, RankingYear)` slot step 5's import needs.
+
+Every dry-run (and the real run) also prints how many official-set
+papers (`"AffiliationVerified" = TRUE AND "ExcludedReason" IS NULL`)
+would lose their CURRENT quartile — go from showing a quartile to
+showing none, under the dashboard's existing `LATERAL` rule still live
+until step 6 — the moment this archive runs
+(`count_official_set_papers_losing_quartile()`). That gap closes paper-
+by-paper as step 5 imports a real `Source='SCImago'` row for each freed
+slot, and fully once step 6's views (or step 7's already-`paper_quartile()`-
+based code) are live — run step 5 immediately after this step, not days
+later, to keep that visible gap short.
+
+**Verify:** `migrations/20261212_journal_rankings_archive_verify.sql`
+plus `SELECT COUNT(*) FROM "JournalRankings" WHERE "Source" <> 'SCImago'`
+→ expect 0 after this step.
+
+**What breaks if skipped:** step 5's pre-check logs every blocked slot as
+`blocked_by_other_source` and skips it rather than crashing, but every
+one of those papers stays unranked under the new policy until this step
+runs and step 5 is re-run — the exact data-completeness gap step 3/5's
+own "what breaks" sections describe, just for a different cause (a
+slot still occupied by a non-SCImago row, not a missing ISSN).
+
+## 5. SCImago import apply
 
 ```
 python import_scimago_rankings.py prepare
@@ -116,31 +179,43 @@ Imports missing `Source='SCImago'` `JournalRankings` rows (from the
 `scimagojr<YEAR>.csv` files) for journal/year combinations
 `paper_quartile()` will need, matching each SJR row's ISSN against a
 Journals row's `ISSN_Print`, `ISSN_Online`, or `IssnL` (whichever are
-set — this is why step 3 must run first). Requires
-`migrations/20261212_scimago_import_audit.sql` (`ScimagoImportAudit`)
-already applied — `apply`/`revert` check for it themselves and refuse
-with the exact command to run if it isn't there; this tool never creates
-that table on its own.
+set — this is why step 3 must run first). The inserted row's own `"Issn"`
+is always `NULL` (production's `unique_rank_issn` constraint allows only
+one row per ISSN value, and a journal's own ISSN repeats across every one
+of its `RankingYear` rows) — the matched ISSN is recorded in
+`"ScimagoImportAudit"."MatchedIssn"` instead, purely for traceability;
+`paper_quartile()` never reads it. The pre-check looks for ANY existing
+row at the candidate's `(JournalID, RankingYear)` slot, any `Source` —
+already `SCImago` is skipped as `skip_already_exists` (idempotent
+re-run); a different `Source` is skipped as `blocked_by_other_source`
+(this is why step 4 must run first — see order note 2). Requires
+`migrations/20261212_scimago_import_audit.sql` (`ScimagoImportAudit`) AND
+`migrations/20261213_scimago_import_audit_matched_issn.sql`
+(`"MatchedIssn"` column) already applied — `apply`/`revert` check for
+both themselves and refuse with the exact command to run if either isn't
+there; this tool never creates that schema on its own.
 
-**Verify:** `migrations/20261212_scimago_import_audit_verify.sql`, plus
+**Verify:** `migrations/20261212_scimago_import_audit_verify.sql` and
+`migrations/20261213_scimago_import_audit_matched_issn_verify.sql`, plus
 re-running `prepare` afterward — the new `candidates.csv` should be
-smaller, reflecting the gaps step 3 just closed.
+smaller, reflecting the gaps steps 3-4 just closed, and the dry-run's
+`would_block_by_other_source` count should be 0 if step 4 fully ran.
 
 **What breaks if skipped:** `paper_quartile()` (step 1) is already live
 in the DB by this point in the release, but for every (JournalID,
 PubYear) this step would have filled, it now returns `NULL` instead of
 the real quartile — i.e. this step is a *data completeness* prerequisite,
 not a hard dependency: nothing crashes, but every dashboard/export that
-switches to `paper_quartile()` in steps 5-6 shows more papers as
-"unranked" than it should. Running step 5/6 before this step is safe to
+switches to `paper_quartile()` in steps 6-7 shows more papers as
+"unranked" than it should. Running step 6/7 before this step is safe to
 do (no crash) but means a visibly worse quartile count on day one,
 self-correcting once this step runs. **This step does NOT, and is not
-meant to, fix the 12 journals the impact report found that weren't yet
-in SJR for the paper's own publication year** — under the policy those
-are correctly unranked; this step only imports SCImago data that
-actually exists, it can't manufacture a ranking SCImago never published.
+meant to, fix journals the impact report found that weren't yet in SJR
+for the paper's own publication year** — under the policy those are
+correctly unranked; this step only imports SCImago data that actually
+exists, it can't manufacture a ranking SCImago never published.
 
-## 5. View migrations
+## 6. View migrations
 
 ```
 python tools/run_migration.py migrations/20261212_quartile_policy_views.sql
@@ -170,13 +245,13 @@ not silently.
 whichever `JournalRankings` row sorts last by year regardless of the
 paper's `PubYear` — i.e. production keeps showing the OLD, already-known-
 wrong quartile numbers (the whole reason this policy project exists)
-while steps 1-4's data fixes and step 6's new Django/export code (which
+while steps 1-5's data fixes and step 7's new Django/export code (which
 already calls `paper_quartile()` directly in its own raw SQL, bypassing
 these views entirely) show the NEW numbers — a visible split between
-dashboard pages backed by these 5 views and pages backed by step 6's
+dashboard pages backed by these 5 views and pages backed by step 7's
 code, until this step runs.
 
-## 6. Push code
+## 7. Push code
 
 Deploy the backend. `analytics/views.py`, `exports.py`, `public_views.py`,
 `researcher_views.py`, `campaign_views.py`, `my_reports_views.py` already
@@ -192,41 +267,9 @@ numbers.
 
 **What breaks if skipped:** nothing breaks (the OLD deployed code doesn't
 reference `paper_quartile()` at all) — this step is purely "ship the fix
-that depends on steps 1-4 already being live." Pushing this code BEFORE
+that depends on steps 1-5 already being live." Pushing this code BEFORE
 step 1 (the function migration) is the one truly dangerous misordering in
 this entire plan: every one of those 6 files' raw-SQL queries would fail
 at the database with `function paper_quartile(integer, integer) does not
 exist` on literally every request that touches quartile data — step 1
 must be live in production before this deploy goes out, no exceptions.
-
-## 7. Archive non-SCImago apply
-
-```
-python apply_archive_non_scimago_rankings.py archive --apply --confirm --run-id <id>
-```
-
-Moves every `JournalRankings` row with `Source <> 'SCImago'`
-(`Source='Scopus'` from `scopus_attribution_fix.py`, and the mislabeled-
-`RankingYear` lowercase `Source='scimago'` from `enrich_quartiles.py`)
-into `JournalRankingsArchive`, reversibly (`revert <run_id> --confirm`
-restores them with their original `RankingID`).
-
-**Verify:** `migrations/20261212_journal_rankings_archive_verify.sql`
-plus `SELECT COUNT(*) FROM "JournalRankings" WHERE "Source" <> 'SCImago'`
-→ expect 0 after this step.
-
-**What breaks if skipped:** nothing in `paper_quartile()`'s own results —
-it already filters to `Source = 'SCImago'` and ignores these rows
-entirely (see the function's own comment). This step is purely cleanup:
-skipping it leaves stale non-SCImago rows sitting in the live table where
-any FUTURE query/view/export that is written without going through
-`paper_quartile()` (i.e. doesn't yet exist, or is added later without
-following this policy) could read one of them and silently reproduce the
-old wrong-quartile bug. Running this step is what makes that class of
-future bug structurally impossible rather than just "currently avoided."
-Deliberately last in this order, after steps 5-6 are confirmed working on
-real `paper_quartile()`-based code, specifically so a mistake found in
-steps 1-6 can still be investigated against the full, unarchived
-`JournalRankings` history before this step makes that history hard to
-see (archived, not deleted; `--revert` exists; but easier to debug
-before archiving than after).

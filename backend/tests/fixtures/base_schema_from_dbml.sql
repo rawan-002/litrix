@@ -332,17 +332,40 @@ CREATE TABLE "PaperKeywords" (
 
 
 -- ---------------------------------------------------------------------------
--- Addendum (2026-12-13): a production constraint the DBML doesn't document
+-- Addendum (2026-12-13): production constraints the DBML doesn't document
 -- ---------------------------------------------------------------------------
--- Production enforces UNIQUE("Issn") on "JournalRankings" (constraint name
--- "unique_rank_issn") -- confirmed directly from the UniqueViolation
--- production raised on 2026-12-13 applying a real import_scimago_rankings.py
--- batch: `duplicate key value violates unique constraint "unique_rank_issn"
--- Key ("Issn")=(23065354)`. litrix_schema.dbml has no "indexes { }" entry for
--- it, so the literal DBML translation above (CREATE TABLE "JournalRankings")
--- omits it -- that gap is exactly why litrix_mt_test let
--- import_scimago_rankings.py assume one Issn value could back more than one
--- row, a bug this constraint catches. Added here, as its own statement,
--- rather than folded into the CREATE TABLE above, to keep that statement a
--- literal, unmodified DBML translation per this file's own stated scope.
+-- litrix_schema.dbml has no "indexes { }" entry for any of the constraints
+-- below, so the literal DBML translations above (the CREATE TABLE
+-- statements for "JournalRankings" and "Journals") omit them. Confirmed
+-- directly against a real production constraints/indexes dump taken
+-- 2026-12-13 (backend/reports/prod_constraints_dump_2026-12-13_output.txt,
+-- not committed -- read it, don't stage it). Added here, as their own
+-- statements, rather than folded into the CREATE TABLE statements above,
+-- to keep those statements a literal, unmodified DBML translation per this
+-- file's own stated scope.
+--
+-- unique_rank_issn: first found 2026-12-13 from the UniqueViolation
+-- production raised applying a real import_scimago_rankings.py batch:
+-- `duplicate key value violates unique constraint "unique_rank_issn" Key
+-- ("Issn")=(23065354)`. That gap is exactly why litrix_mt_test let
+-- import_scimago_rankings.py assume one Issn value could back more than
+-- one "JournalRankings" row, a bug this constraint catches.
 ALTER TABLE "JournalRankings" ADD CONSTRAINT "unique_rank_issn" UNIQUE ("Issn");
+
+-- unique_journal_year: ONE "JournalRankings" row per (JournalID,
+-- RankingYear), REGARDLESS of Source -- a SCImago import can never add its
+-- own row for a (JournalID, RankingYear) slot some other Source (Scopus,
+-- or the mislabeled lowercase 'scimago') already occupies without first
+-- freeing that slot (see apply_archive_non_scimago_rankings.py and the
+-- 2026-12-13 release-order correction in reports/quartile_policy_release_plan.md).
+-- This gap is exactly why litrix_mt_test let import_scimago_rankings.py's
+-- --apply pre-check assume a (JournalID, RankingYear) slot was free just
+-- because no SCImago row held it yet.
+ALTER TABLE "JournalRankings" ADD CONSTRAINT "unique_journal_year" UNIQUE ("JournalID", "RankingYear");
+
+-- journals_name_unique / unique_issn: ONE "Journals" row per JournalName,
+-- and one per ISSN_Print (NULLs excepted, as always under a plain UNIQUE
+-- constraint) -- relevant to apply_journal_rename_in_place.py, which
+-- writes "JournalName"/"ISSN_Print" directly.
+ALTER TABLE "Journals" ADD CONSTRAINT "journals_name_unique" UNIQUE ("JournalName");
+ALTER TABLE "Journals" ADD CONSTRAINT "unique_issn" UNIQUE ("ISSN_Print");

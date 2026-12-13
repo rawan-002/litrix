@@ -21,13 +21,22 @@ Two steps:
             summary of unmatched SJR rows per year.
 
   apply     Reads a candidates.csv (from `prepare`). Dry-run by default.
-            --apply --confirm: for each candidate, skip if a
-            (JournalID, RankingYear, Source='SCImago') row already exists
-            (idempotent -- no DB-level unique constraint backs this, see
-            migrations/20261212_scimago_import_audit.sql's own comment on
-            why), else INSERT and record one "ScimagoImportAudit" row
-            (RunID = this run's id) for --revert. One transaction per
-            candidate row. JSONL log under reports/.
+            --apply --confirm: for each candidate, checks for ANY existing
+            "JournalRankings" row at that (JournalID, RankingYear) slot,
+            any Source -- production has a real UNIQUE("JournalID",
+            "RankingYear") constraint ("unique_journal_year"), one row per
+            slot REGARDLESS of Source. If the existing row is already
+            Source='SCImago', skip as 'skip_already_exists' (idempotent
+            re-run). If it's a DIFFERENT Source (Scopus, or the mislabeled
+            lowercase 'scimago'), skip as 'blocked_by_other_source' --
+            never crash on the INSERT -- and count/log it separately from
+            an ordinary already-exists skip, since it means
+            apply_archive_non_scimago_rankings.py needs to run first to
+            free that slot (see its own docstring and
+            reports/quartile_policy_release_plan.md's release order).
+            Only when the slot is free does it INSERT and record one
+            "ScimagoImportAudit" row (RunID = this run's id) for --revert.
+            One transaction per candidate row. JSONL log under reports/.
 
             The inserted "JournalRankings" row's "Issn" is always NULL --
             production has a real UNIQUE("Issn") constraint
@@ -316,6 +325,7 @@ def cmd_apply(args):
     log_entries = []
 
     n_would_insert = n_would_skip = n_inserted = n_skipped = 0
+    n_would_block = n_blocked = 0
 
     try:
         for row in rows:
@@ -327,19 +337,35 @@ def cmd_apply(args):
             norm_name = row['NormalizedName'] or None
             issn = row['MatchedIssn'] or None
 
+            # Production has UNIQUE("JournalID", "RankingYear")
+            # (unique_journal_year) -- ONE row per year REGARDLESS of
+            # Source. Check for ANY row at this (JournalID, RankingYear)
+            # slot, not just an existing SCImago one, or the INSERT below
+            # would crash on a slot a Scopus/lowercase-'scimago' row
+            # still occupies (see apply_archive_non_scimago_rankings.py,
+            # which must run first to free those slots).
             cur.execute(
-                '''SELECT "RankingID" FROM "JournalRankings"
-                    WHERE "JournalID" = %s AND "RankingYear" = %s AND "Source" = 'SCImago' ''',
+                '''SELECT "RankingID", "Source" FROM "JournalRankings"
+                    WHERE "JournalID" = %s AND "RankingYear" = %s''',
                 (jid, year),
             )
             existing = cur.fetchone()
 
-            if existing:
+            if existing and existing['Source'] == 'SCImago':
                 n_would_skip += 1
                 entry = {'action': 'skip_already_exists', 'JournalID': jid, 'RankingYear': year,
                          'RankingID': existing['RankingID']}
                 if args.confirm:
                     n_skipped += 1
+                log_entries.append(entry)
+                continue
+
+            if existing and existing['Source'] != 'SCImago':
+                n_would_block += 1
+                entry = {'action': 'blocked_by_other_source', 'JournalID': jid, 'RankingYear': year,
+                         'RankingID': existing['RankingID'], 'Source': existing['Source']}
+                if args.confirm:
+                    n_blocked += 1
                 log_entries.append(entry)
                 continue
 
@@ -377,9 +403,11 @@ def cmd_apply(args):
     print(f'\n{log_path}')
     if args.confirm:
         print(f'RunID: {run_id}')
-        print(f'inserted={n_inserted}, skipped_already_exists={n_skipped}')
+        print(f'inserted={n_inserted}, skipped_already_exists={n_skipped}, '
+              f'blocked_by_other_source={n_blocked}')
     else:
-        print(f'[DRY RUN] would_insert={n_would_insert}, would_skip_already_exists={n_would_skip}')
+        print(f'[DRY RUN] would_insert={n_would_insert}, would_skip_already_exists={n_would_skip}, '
+              f'would_block_by_other_source={n_would_block}')
         print('Pass --apply --confirm to write.')
 
 

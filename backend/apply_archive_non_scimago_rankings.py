@@ -22,6 +22,30 @@ happened). Refuses to restore a row if a DIFFERENT row with the same
 RankingID already exists in "JournalRankings" (defensive -- should never
 happen in normal use, since RankingID is the same serial sequence either
 table came from).
+
+2026-12-13 release order: this MUST run before import_scimago_rankings.py
+--apply -- production has UNIQUE("JournalID", "RankingYear")
+("unique_journal_year"), one row per slot REGARDLESS of Source, so a
+SCImago import can never add its own row for a slot a Scopus/lowercase-
+'scimago' row still occupies until this frees it (see
+reports/quartile_policy_release_plan.md).
+
+Every archive/revert dry-run also prints how many official-set papers
+("AffiliationVerified" = TRUE AND "ExcludedReason" IS NULL) would lose
+their CURRENT quartile (go from a quartile to none, under the dashboard's
+existing LATERAL rule, still live until the views migration is applied)
+the moment this archive runs -- see count_official_set_papers_losing_quartile().
+
+db_connect() already supports production the same way every other
+apply_*.py in this repo does -- DATABASE_URL set to the production URL
+plus LITRIX_ALLOW_PROD=1 in the environment (guard_host() refuses any
+non-local host otherwise); --target-test is for litrix_mt_test only, not
+a requirement for reaching production. Usage (run from backend/):
+    python apply_archive_non_scimago_rankings.py --target-test archive
+    DATABASE_URL=<production-url> LITRIX_ALLOW_PROD=1 \\
+        python apply_archive_non_scimago_rankings.py archive
+    DATABASE_URL=<production-url> LITRIX_ALLOW_PROD=1 \\
+        python apply_archive_non_scimago_rankings.py archive --apply --confirm
 """
 import argparse
 import json
@@ -64,6 +88,44 @@ def _unique_path(base_dir, prefix, ext):
     return os.path.join(base_dir, f'{prefix}_{ts}.{ext}')
 
 
+def count_official_set_papers_losing_quartile(conn):
+    """Read-only. The official set ("AffiliationVerified" = TRUE AND
+    "ExcludedReason" IS NULL) today, under the dashboard's existing
+    LATERAL "latest JournalRankings row wins" rule (still live in
+    production until the views migration --
+    migrations/20261212_quartile_policy_views.sql -- is applied). Counts
+    papers whose winning row TODAY is a non-SCImago row this tool is
+    about to archive, and which have no OTHER row left -- i.e. they go
+    from showing a quartile to showing none, from the moment this
+    archive runs until views switch over AND a SCImago row gets imported
+    for that slot. A paper whose winning row is already 'SCImago', or
+    that has a second (older) SCImago row to fall back to, is not
+    counted."""
+    cur = conn.cursor()
+    cur.execute('''
+        SELECT count(*) FROM (
+            SELECT rp."PaperID"
+              FROM "ResearchPaper" rp
+              LEFT JOIN LATERAL (
+                  SELECT "Quartile" FROM "JournalRankings"
+                   WHERE "JournalID" = rp."JournalID"
+                   ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
+              ) jr_before ON TRUE
+              LEFT JOIN LATERAL (
+                  SELECT "Quartile" FROM "JournalRankings"
+                   WHERE "JournalID" = rp."JournalID" AND "Source" = 'SCImago'
+                   ORDER BY "RankingYear" DESC NULLS LAST LIMIT 1
+              ) jr_after ON TRUE
+             WHERE rp."AffiliationVerified" = TRUE AND rp."ExcludedReason" IS NULL
+               AND jr_before."Quartile" IS NOT NULL
+               AND jr_after."Quartile" IS NULL
+        ) x
+    ''')
+    n = cur.fetchone()[0]
+    cur.close()
+    return n
+
+
 def cmd_archive(args):
     conn = db_connect(args)
     cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -80,6 +142,11 @@ def cmd_archive(args):
             by_source[r['Source']] = by_source.get(r['Source'], 0) + 1
         for source, n in sorted(by_source.items(), key=lambda kv: (kv[0] is None, kv[0])):
             print(f'  Source={source!r}: {n}')
+
+        n_quartile_loss = count_official_set_papers_losing_quartile(conn)
+        print(f'{n_quartile_loss} official-set paper(s) would lose their current quartile '
+              f'(go from a quartile to none) once this archive runs, until the quartile-policy '
+              f'views switch over AND a SCImago row is imported for that slot.')
 
         if not args.confirm:
             for r in rows:

@@ -34,13 +34,17 @@ def main():
         )
         jid = cur.fetchone()[0]
 
+        # Production has UNIQUE("JournalID", "RankingYear") (unique_journal_year)
+        # -- one "JournalRankings" row per year REGARDLESS of Source -- so the
+        # Scopus/lowercase-scimago rows below each get their OWN year, never
+        # the same year as a SCImago row for this journal.
         cur.execute(
             '''INSERT INTO "JournalRankings" ("JournalID", "RankingYear", "Source", "Quartile")
                VALUES (%s, 2006, 'SCImago', 'Q3'),
+                      (%s, 2007, 'Scopus',  'Q4'),
                       (%s, 2015, 'SCImago', 'Q2'),
-                      (%s, 2025, 'SCImago', 'Q1'),
-                      (%s, 2025, 'Scopus',  'Q4'),
-                      (%s, 2026, 'scimago', 'Q1')''',
+                      (%s, 2016, 'scimago', 'Q1'),
+                      (%s, 2025, 'SCImago', 'Q1')''',
             (jid, jid, jid, jid, jid),
         )
 
@@ -59,8 +63,14 @@ def main():
         cur.execute('SELECT paper_quartile(%s, 2015)', (jid,))
         results['t5_exact_middle_year'] = (cur.fetchone()[0] == 'Q2')
 
+        cur.execute('SELECT paper_quartile(%s, 2007)', (jid,))
+        results['t6a_scopus_only_row_is_null_not_borrowed'] = (cur.fetchone()[0] is None)
+
+        cur.execute('SELECT paper_quartile(%s, 2016)', (jid,))
+        results['t6b_lowercase_scimago_only_row_is_null_not_borrowed'] = (cur.fetchone()[0] is None)
+
         cur.execute('SELECT paper_quartile(%s, 2025)', (jid,))
-        results['t6_exact_2025_ignores_scopus_and_lowercase_scimago'] = (cur.fetchone()[0] == 'Q1')
+        results['t6c_exact_2025_scimago_row'] = (cur.fetchone()[0] == 'Q1')
 
         cur.execute('SELECT paper_quartile(%s, 2030)', (jid,))
         results['t7_after_2025_clamps_to_2025'] = (cur.fetchone()[0] == 'Q1')

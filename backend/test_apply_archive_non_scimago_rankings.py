@@ -13,6 +13,8 @@ import psycopg2
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from apply_archive_non_scimago_rankings import count_official_set_papers_losing_quartile  # noqa: E402
+
 MARKER_PREFIX = '[TEST-ARCHIVE]'
 RANKING_COLUMNS = [
     'RankingID', 'JournalID', 'RankingYear', 'Source', 'Quartile',
@@ -37,10 +39,13 @@ def main():
         )
         jid = cur.fetchone()[0]
 
+        # Production has UNIQUE("JournalID", "RankingYear") (unique_journal_year)
+        # -- one "JournalRankings" row per year REGARDLESS of Source -- so
+        # each of these 3 rows gets its own year.
         cur.execute(
             '''INSERT INTO "JournalRankings" ("JournalID", "RankingYear", "Source", "Quartile")
                VALUES (%s, 2025, 'SCImago', 'Q1'),
-                      (%s, 2025, 'Scopus', 'Q4'),
+                      (%s, 2024, 'Scopus', 'Q4'),
                       (%s, 2026, 'scimago', 'Q2')
                RETURNING "RankingID", "Source"''',
             (jid, jid, jid),
@@ -109,6 +114,49 @@ def main():
         restored_ids = {row[0] for row in cur.fetchall()}
         results['t5_revert_restores_original_rankingids'] = (
             restored_ids == set(inserted.values())
+        )
+
+        # count_official_set_papers_losing_quartile(): 4 official-set papers --
+        # A loses its quartile (only row is Scopus), B keeps it (winning row
+        # already SCImago), C keeps it (newer Scopus row wins today, but an
+        # older SCImago row remains as a fallback once Scopus is archived),
+        # D is excluded from the official set entirely (AffiliationVerified
+        # = FALSE) so its Scopus-only row must never be counted.
+        cur.execute(
+            '''INSERT INTO "Journals" ("JournalName") VALUES (%s), (%s), (%s), (%s)
+               RETURNING "JournalID"''',
+            (f'{MARKER_PREFIX} QuartileLoss A', f'{MARKER_PREFIX} QuartileLoss B',
+             f'{MARKER_PREFIX} QuartileLoss C', f'{MARKER_PREFIX} QuartileLoss D'),
+        )
+        jid_a, jid_b, jid_c, jid_d = [r[0] for r in cur.fetchall()]
+
+        cur.execute(
+            '''INSERT INTO "JournalRankings" ("JournalID", "RankingYear", "Source", "Quartile")
+               VALUES (%s, 2025, 'Scopus', 'Q4'),
+                      (%s, 2025, 'SCImago', 'Q1'),
+                      (%s, 2026, 'Scopus', 'Q4'), (%s, 2020, 'SCImago', 'Q2'),
+                      (%s, 2025, 'Scopus', 'Q4')''',
+            (jid_a, jid_b, jid_c, jid_c, jid_d),
+        )
+
+        before_count = count_official_set_papers_losing_quartile(conn)
+
+        cur.execute(
+            '''INSERT INTO "ResearchPaper" ("Title", "PubYear", "JournalID",
+                   "AffiliationVerified", "ExcludedReason")
+               VALUES (%s, 2025, %s, TRUE, NULL),
+                      (%s, 2025, %s, TRUE, NULL),
+                      (%s, 2026, %s, TRUE, NULL),
+                      (%s, 2025, %s, FALSE, NULL)''',
+            (f'{MARKER_PREFIX} paper A', jid_a,
+             f'{MARKER_PREFIX} paper B', jid_b,
+             f'{MARKER_PREFIX} paper C', jid_c,
+             f'{MARKER_PREFIX} paper D (not official set)', jid_d),
+        )
+
+        after_count = count_official_set_papers_losing_quartile(conn)
+        results['t6_official_set_quartile_loss_counts_only_paper_a'] = (
+            after_count - before_count == 1
         )
 
     finally:

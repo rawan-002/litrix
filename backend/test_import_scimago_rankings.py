@@ -7,15 +7,20 @@ Requires migrations/20261212_paper_quartile_function.sql and
 migrations/20261212_scimago_import_audit.sql already applied to
 litrix_mt_test.
 """
+import argparse
+import csv
 import os
 import sys
+import tempfile
 
 import psycopg2
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from import_scimago_rankings import (  # noqa: E402
+    CANDIDATE_FIELDS,
     build_candidates,
+    cmd_apply,
     discover_sjr_files,
     has_audit_table,
     has_matched_issn_column,
@@ -144,6 +149,79 @@ def test_require_matched_issn_column_passes_when_present():
     finally:
         conn.close()
     print('PASS test_require_matched_issn_column_passes_when_present')
+
+
+def test_cmd_apply_blocked_by_other_source_does_not_crash():
+    """Production has UNIQUE("JournalID", "RankingYear")
+    ("unique_journal_year") -- ONE row per (JournalID, RankingYear) slot
+    REGARDLESS of Source. A Scopus/lowercase-'scimago' row already
+    occupying a slot a SCImago candidate wants must be skipped
+    ('blocked_by_other_source'), never crash the INSERT. Exercises the
+    real cmd_apply() code path (dry-run, then --confirm), not a hand-
+    rolled copy of its SQL."""
+    conn = raw_conn()
+    cur = conn.cursor()
+    jid = None
+    csv_path = None
+    try:
+        cur.execute(
+            '''INSERT INTO "Journals" ("JournalName") VALUES (%s) RETURNING "JournalID"''',
+            (f'{MARKER_PREFIX} blocked-by-other-source journal',),
+        )
+        jid = cur.fetchone()[0]
+        cur.execute(
+            '''INSERT INTO "JournalRankings" ("JournalID", "RankingYear", "Source", "Quartile")
+               VALUES (%s, 2025, 'Scopus', 'Q4') RETURNING "RankingID"''',
+            (jid,),
+        )
+        blocking_ranking_id = cur.fetchone()[0]
+        conn.commit()
+
+        fd, csv_path = tempfile.mkstemp(suffix='.csv')
+        os.close(fd)
+        with open(csv_path, 'w', encoding='utf-8', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=CANDIDATE_FIELDS)
+            writer.writeheader()
+            writer.writerow({
+                'JournalID': jid, 'JournalName': f'{MARKER_PREFIX} blocked-by-other-source journal',
+                'RankingYear': 2025, 'Quartile': 'Q1', 'ImpactFactor': '',
+                'Category': '', 'NormalizedName': '', 'MatchedIssn': '', 'MatchedField': '',
+            })
+
+        base_args = dict(target_test=True, candidates=csv_path,
+                          run_id=f'{MARKER_PREFIX}-blocked-run')
+
+        dry_run_args = argparse.Namespace(confirm=False, **base_args)
+        cmd_apply(dry_run_args)
+
+        cur.execute(
+            '''SELECT "Source" FROM "JournalRankings"
+                WHERE "JournalID" = %s AND "RankingYear" = 2025''',
+            (jid,),
+        )
+        rows_after_dry_run = cur.fetchall()
+        assert rows_after_dry_run == [('Scopus',)], rows_after_dry_run
+
+        confirm_args = argparse.Namespace(confirm=True, **base_args)
+        cmd_apply(confirm_args)  # must not raise UniqueViolation
+
+        cur.execute(
+            '''SELECT "RankingID", "Source" FROM "JournalRankings"
+                WHERE "JournalID" = %s AND "RankingYear" = 2025''',
+            (jid,),
+        )
+        rows_after_confirm = cur.fetchall()
+        assert rows_after_confirm == [(blocking_ranking_id, 'Scopus')], rows_after_confirm
+    finally:
+        if csv_path and os.path.exists(csv_path):
+            os.remove(csv_path)
+        if jid is not None:
+            cur.execute('DELETE FROM "JournalRankings" WHERE "JournalID" = %s', (jid,))
+            cur.execute('DELETE FROM "Journals" WHERE "JournalID" = %s', (jid,))
+            conn.commit()
+        cur.close()
+        conn.close()
+    print('PASS test_cmd_apply_blocked_by_other_source_does_not_crash')
 
 
 def test_two_years_same_journal_same_matched_issn_does_not_violate_unique_constraint():
@@ -285,6 +363,7 @@ if __name__ == '__main__':
     test_require_audit_table_passes_when_present()
     test_require_matched_issn_column_refuses_without_creating_anything()
     test_require_matched_issn_column_passes_when_present()
+    test_cmd_apply_blocked_by_other_source_does_not_crash()
     test_two_years_same_journal_same_matched_issn_does_not_violate_unique_constraint()
     results = main_integration()
     failed = [k for k, v in results.items() if not v]
