@@ -193,6 +193,78 @@ def author_lists_overlap(our_raw: Optional[str], their_names: Sequence[str]) -> 
     return overlap >= 2 and (overlap / shorter_len) >= 0.5
 
 
+def parse_name_candidates(name: str) -> set:
+    """(initial, surname) tuples to try for one STANDALONE name string --
+    the as-written token order, PLUS the comma-swapped order when the name
+    contains a comma. Moved here 2026-12-11 (was duplicated in
+    generate_editor_not_author_audit.py and now also needed by
+    book_part_exclusion.py) -- this is the right home since it's a name-
+    identity primitive, same family as parse_name()/author_lists_overlap().
+
+    A plain "First Last" name has no comma and gets only its one natural
+    parse. A "Surname, Initial" name (e.g. "Budiarto, A." -- AuthorNameRaw's
+    shape, and some ScholarDisplayName values) would otherwise fool
+    parse_name()'s last-token-is-surname assumption into taking the
+    INITIAL as the surname; swapping the comma halves before parsing
+    recovers the correct (initial, surname) pair. This is deliberately
+    NOT the same job as split_author_list() + its own initials-blob
+    re-merge: that function splits a combined MULTI-author raw string on
+    commas (where a comma usually separates two different people) and
+    reassembles accordingly, whereas this function assumes the WHOLE
+    string names ONE person and the comma (if any) is a surname/given-name
+    separator for that one person."""
+    candidates = set()
+    direct = parse_name(name)
+    if direct[1]:
+        candidates.add(direct)
+    if name and ',' in name:
+        before, after = name.split(',', 1)
+        swapped = parse_name(f'{after.strip()} {before.strip()}')
+        if swapped[1]:
+            candidates.add(swapped)
+    return candidates
+
+
+def name_in_list(researcher_name: str, candidate_full_names: Sequence[str]) -> bool:
+    """True iff researcher_name's (initial, surname) -- in either token
+    order, see parse_name_candidates() -- matches one of
+    candidate_full_names' (also either order). Same exact-match rule
+    author_lists_overlap() uses per-pair, applied here to check ONE name's
+    membership in a list rather than list-vs-list overlap."""
+    targets = parse_name_candidates(researcher_name)
+    if not targets:
+        return False
+    for n in candidate_full_names or []:
+        if parse_name_candidates(n) & targets:
+            return True
+    return False
+
+
+def author_name_lists_overlap(names_a: Sequence[str], names_b: Sequence[str]) -> bool:
+    """True iff two lists of STANDALONE full-name strings (e.g. Crossref
+    "given family" authorships on both sides -- NOT a combined raw blob;
+    use author_lists_overlap() above for that) share enough of the same
+    people, by (initial, surname) via parse_name_candidates() on every
+    name (so a "Surname, Initial" shaped entry on either side still
+    matches correctly). Same threshold rule as author_lists_overlap():
+    >= 50% of the shorter (deduplicated) list AND >= 2 matches, unless the
+    shorter list has exactly one name, which must itself match. Missing
+    evidence on either side is NO MATCH, never agreement."""
+    def keys(names):
+        out = set()
+        for n in names or []:
+            out |= parse_name_candidates(n)
+        return out
+    ka, kb = keys(names_a), keys(names_b)
+    if not ka or not kb:
+        return False
+    overlap = len(ka & kb)
+    shorter_len = min(len(ka), len(kb))
+    if shorter_len == 1:
+        return overlap >= 1
+    return overlap >= 2 and (overlap / shorter_len) >= 0.5
+
+
 def doi_identity_match(our_title: Optional[str], our_year, our_authors_raw: Optional[str],
                         candidate_title: Optional[str], candidate_year,
                         candidate_names: Sequence[str]) -> bool:

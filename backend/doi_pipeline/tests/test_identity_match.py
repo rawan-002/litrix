@@ -17,8 +17,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) 
 
 from identity_match import (  # noqa: E402
     author_lists_overlap,
+    author_name_lists_overlap,
     doi_identity_match,
+    name_in_list,
     parse_name,
+    parse_name_candidates,
     split_author_list,
 )
 
@@ -167,6 +170,63 @@ class AuthorListsOverlapTests(unittest.TestCase):
 
     def test_same_surname_different_initial_is_a_different_person(self):
         self.assertFalse(author_lists_overlap("A Alghamdi", ["K Alghamdi"]))
+
+
+class ParseNameCandidatesTests(unittest.TestCase):
+    def test_plain_name_one_candidate(self):
+        self.assertEqual(parse_name_candidates("John Smith"), {('j', 'smith')})
+
+    def test_comma_shaped_name_gets_swapped_candidate_too(self):
+        # "Budiarto, A." -- parse_name() alone would wrongly take "A" as
+        # the surname; the comma-swapped parse recovers ('a', 'budiarto').
+        self.assertIn(('a', 'budiarto'), parse_name_candidates("Budiarto, A."))
+
+    def test_no_comma_has_no_swapped_candidate(self):
+        self.assertEqual(len(parse_name_candidates("John Smith")), 1)
+
+    def test_unparseable_name_has_no_candidates(self):
+        self.assertEqual(parse_name_candidates("123"), set())
+
+    def test_empty_and_none(self):
+        self.assertEqual(parse_name_candidates(""), set())
+
+
+class NameInListTests(unittest.TestCase):
+    def test_budiarto_3995_shape_matches_in_either_order(self):
+        self.assertTrue(name_in_list("Budiarto, A.", ["A. Budiarto", "John Doe"]))
+        self.assertTrue(name_in_list("A. Budiarto", ["Budiarto, A.", "John Doe"]))
+
+    def test_no_match_in_list(self):
+        self.assertFalse(name_in_list("Budiarto, A.", ["John Doe"]))
+
+    def test_empty_researcher_name_is_false(self):
+        self.assertFalse(name_in_list("", ["John Doe"]))
+
+    def test_empty_candidate_list_is_false(self):
+        self.assertFalse(name_in_list("John Doe", []))
+        self.assertFalse(name_in_list("John Doe", None))
+
+
+class AuthorNameListsOverlapTests(unittest.TestCase):
+    def test_overlapping_lists_true(self):
+        a = ["John Smith", "Jane Doe", "A. Budiarto"]
+        b = ["J. Smith", "Jane Doe"]
+        self.assertTrue(author_name_lists_overlap(a, b))
+
+    def test_comma_shaped_entry_on_either_side_still_matches(self):
+        self.assertTrue(author_name_lists_overlap(["Budiarto, A."], ["A. Budiarto"]))
+
+    def test_disjoint_lists_false(self):
+        self.assertFalse(author_name_lists_overlap(["John Smith"], ["Unrelated Person"]))
+
+    def test_single_name_each_side_requires_that_one_match(self):
+        self.assertTrue(author_name_lists_overlap(["Ahmed Alghamdi"], ["Ahmed Alghamdi"]))
+        self.assertFalse(author_name_lists_overlap(["Ahmed Alghamdi"], ["Yousef Alghamdi"]))
+
+    def test_missing_evidence_either_side_is_no_match(self):
+        self.assertFalse(author_name_lists_overlap([], ["Jane Doe"]))
+        self.assertFalse(author_name_lists_overlap(["Jane Doe"], []))
+        self.assertFalse(author_name_lists_overlap(None, ["Jane Doe"]))
 
 
 class DoiIdentityMatchTests(unittest.TestCase):
