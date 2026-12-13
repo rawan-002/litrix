@@ -37,11 +37,48 @@ v3 fixes this with three changes:
      still leaves every row computed so far on disk instead of losing
      the whole write at the end.
 
-Everything below this point (verdict scheme, rankings-suspect audit,
-quartile-impact methodology) is UNCHANGED from v2 -- only the execution
-phasing, caching, and output durability changed. See the original v2
-commit for the full history of why the verdict/output *shape* looks the
-way it does (RENAME_IN_PLACE vs MIXED_ROW vs TRUE_MISLINK etc.).
+v4 (2026-12-13) fixes 5 bugs found reviewing a real planner run:
+  1. (handled in audit_venue_relink.py, not here) ResolvedIssnL/ResolvedIssns
+     below are written RAW (OpenAlex's own hyphenated form, e.g. "1546-2218"),
+     never normalized -- a consumer matching them against a normalized index
+     must normalize first.
+  2. resolve_venue() now refuses to treat a repository/aggregator/ebook-
+     platform OpenAlex source (Zenodo, DOAJ, Springer eBooks, arXiv,
+     ResearchGate, SSRN, figshare, Semantic Scholar, any "... eBooks"
+     platform) as the resolved venue -- falls back to Crossref's own
+     container-title/ISSN for that DOI; method is 'skipped-repository'
+     (treated identically to 'unresolved' everywhere) if Crossref has
+     nothing either.
+  3. classify_paper() now accepts a Crossref-ISSN tie-breaker: OpenAlex
+     sometimes merges two real journals into one source under a combined
+     "A/B" display name, which can make a correctly-linked paper look like
+     a TRUE_MISLINK against the merged ISSN. resolve_venue() fetches
+     Crossref's OWN per-DOI ISSN ONLY when the OpenAlex display name
+     contains '/' (not for every DOI); if the paper's CURRENT journal ISSN
+     matches that Crossref ISSN, the verdict is OK regardless of what the
+     (merged) OpenAlex ISSN says. Every display name containing '/' is
+     also written to merged_source_candidates.csv for human review,
+     independent of the verdict.
+  4. "before"/"after" quartiles and the rankings-suspect audit now use
+     paper_quartile() semantics: build_quartile_index()/quartile_of() key
+     on (JournalID, the PAPER'S OWN clamped PubYear) and only ever read a
+     Source='SCImago' row -- the old version picked whichever ranking row
+     had the latest RankingYear, ANY Source, ignoring the paper's own
+     PubYear entirely (a pre-quartile-policy rule that predates a journal
+     ever holding more than one ranking row). The rankings-suspect check
+     is now computed ONCE PER JOURNAL (preferring its SCImago rows for the
+     identity sample), not once per JournalRankings ROW -- a journal with
+     20 years of SCImago data used to get flagged up to 20 times for one
+     real issue.
+  5. Quartile bucketing already mapped a literal None to 'unranked'
+     correctly in this file (quartile_of() has always coerced it) -- the
+     'other' bucket in audit_venue_relink.py's planner did not; fixed
+     there.
+
+Everything else below this point (verdict scheme shape, output file
+shape) is otherwise UNCHANGED from v2/v3. See the original v2 commit for
+the full history of why the verdict/output *shape* looks the way it does
+(RENAME_IN_PLACE vs MIXED_ROW vs TRUE_MISLINK etc.).
 
 v2 verdicts (per paper, except RENAME_IN_PLACE/MIXED_ROW which describe the
 whole junk-named "Journals" ROW and are shared by every paper linked to it):
@@ -95,7 +132,8 @@ why in quartile_changes.csv.
 
 Outputs under reports/paper_venue_audit_2026-12-11_v2/: per_paper.csv,
 rename_proposals.csv, mixed_row_splits.csv, rankings_suspect.csv,
-quartile_changes.csv, summary.json. Papers without a DOI are counted only.
+quartile_changes.csv, merged_source_candidates.csv, summary.json. Papers
+without a DOI are counted only.
 Cache (survives across runs, reports/paper_venue_audit_cache/): one JSON
 per DOI with the resolved venue (or 'unresolved').
 
@@ -150,6 +188,19 @@ CONFERENCE_NOISE_RE = re.compile(
     r'\b\d{1,3}(st|nd|rd|th)\b|\b(19|20)\d{2}\b|\bproceedings\s+of\s+(the\s+)?\b|\bthe\b',
     re.IGNORECASE)
 
+# 2026-12-13: OpenAlex source types that are never a real venue -- a
+# repository/aggregator/ebook platform, not a journal or conference.
+AGGREGATOR_SOURCE_TYPES = {'repository', 'ebook platform'}
+# Defensive backstop for when OpenAlex's own `type` is missing or wrong.
+AGGREGATOR_NAME_RE = re.compile(
+    r'\bzenodo\b|\bdoaj\b|\bspringer\s+ebooks?\b|\barxiv\b|\bresearchgate\b|\bssrn\b|'
+    r'\bfigshare\b|\bsemantic\s+scholar\b|\bebooks?\b',
+    re.IGNORECASE)
+
+# resolve_venue() methods that mean "nothing usable" -- treated identically
+# to the original 'unresolved' everywhere a method is checked.
+UNRESOLVED_METHODS = {'unresolved', 'skipped-repository'}
+
 REQUEST_DELAY_SECONDS = 1.0
 
 
@@ -159,6 +210,26 @@ def is_junk_name(name):
 
 def is_preprint_platform_name(name):
     return bool(name) and bool(PREPRINT_PLATFORM_RE.search(name))
+
+
+def is_aggregator_source(display_name, source_type):
+    """True when an OpenAlex-resolved source is a repository/aggregator/
+    ebook platform rather than a real venue -- Zenodo, DOAJ, Springer
+    eBooks, arXiv, ResearchGate, SSRN, figshare, Semantic Scholar, etc.
+    Checked primarily via OpenAlex's own source `type`; the name regex is
+    a defensive backstop only."""
+    if source_type and str(source_type).lower() in AGGREGATOR_SOURCE_TYPES:
+        return True
+    return bool(display_name) and bool(AGGREGATOR_NAME_RE.search(display_name))
+
+
+def clamp_ranking_year(pub_year):
+    """Same clamp as paper_quartile() (migrations/20261212_paper_quartile_
+    function.sql): LEAST(GREATEST(p_pub_year, 2006), 2025). None in, None
+    out (never guesses a year)."""
+    if pub_year is None:
+        return None
+    return min(max(int(pub_year), 2006), 2025)
 
 
 def normalize_issn(issn):
@@ -200,18 +271,29 @@ def conference_variant_match(current_name, resolved_name, resolved_type):
 
 
 def classify_paper(current_journal_id, current_name, current_issns, resolved_issns,
-                    resolved_name, resolved_type, method, row_is_junk, row_is_consistent):
+                    resolved_name, resolved_type, method, row_is_junk, row_is_consistent,
+                    crossref_issns=None):
     """Pure (no I/O) per-paper verdict. row_is_junk/row_is_consistent are
     precomputed per-JournalID (see row_consistency()) -- every paper on a
     junk-named row gets RENAME_IN_PLACE or MIXED_ROW regardless of its own
-    ISSN, since the row-level naming problem is what matters there."""
-    if method == 'unresolved':
+    ISSN, since the row-level naming problem is what matters there.
+
+    crossref_issns (2026-12-13): a Crossref-sourced ISSN set, populated by
+    resolve_venue() ONLY when the OpenAlex display name contains '/'
+    (OpenAlex sometimes merges two distinct journals into one source under
+    a combined "A/B" name). If the paper's CURRENT journal ISSN matches
+    one of these, the paper is OK regardless of what the (possibly
+    merged) OpenAlex ISSN says -- Crossref is the tie-breaker, and a
+    paper already correctly linked is never relinked over this."""
+    if method in UNRESOLVED_METHODS:
         return 'UNRESOLVED'
     if current_journal_id is None:
         return 'NO_LINK'
     if row_is_junk:
         return 'RENAME_IN_PLACE' if row_is_consistent else 'MIXED_ROW'
     if current_issns & resolved_issns:
+        return 'OK'
+    if crossref_issns and current_issns & crossref_issns:
         return 'OK'
     if not current_issns and not resolved_issns and current_name and resolved_name:
         if normalize_journal_name(current_name) == normalize_journal_name(resolved_name):
@@ -291,7 +373,7 @@ def paper_key(resolved):
     """Grouping key for one paper's resolution: normalized ISSN-L/ISSN
     when available, else normalized resolved venue name (conference papers
     often have no ISSN at all). None if unresolved or nothing usable."""
-    if resolved['method'] == 'unresolved':
+    if resolved['method'] in UNRESOLVED_METHODS:
         return None
     n = normalize_issn(resolved['issn_l']) if resolved['issn_l'] else None
     if not n:
@@ -305,32 +387,31 @@ def paper_key(resolved):
 
 
 def build_quartile_index(all_rankings):
-    """{JournalID: quartile} for EVERY journal, computed once in memory
-    from the already-fetched all_rankings list -- replaces the old
-    fetch_quartile(conn, journal_id) query-per-JournalID (the exact call
-    that crashed on a dead connection after the network phase). Reproduces
-    that query's ordering (latest RankingYear, NULLs last, Source
-    ascending as the tie-break) in Python instead of SQL."""
-    by_journal = {}
+    """{(JournalID, RankingYear): Quartile} for Source='SCImago' rows ONLY
+    -- mirrors paper_quartile()'s own WHERE clause (migrations/20261212_
+    paper_quartile_function.sql) exactly: same JournalID, same RankingYear,
+    Source='SCImago'. Replaces the old "whichever ranking row has the
+    latest RankingYear, any Source" rule, which predates a journal ever
+    holding more than one ranking row and ignored the paper's own PubYear
+    entirely (2026-12-13 fix -- see classify_ranking_suspect()'s and
+    quartile_of()'s own notes for the two places this mattered)."""
+    index = {}
     for r in all_rankings:
         jid = r['JournalID']
-        if jid is not None:
-            by_journal.setdefault(jid, []).append(r)
-    index = {}
-    for jid, rows in by_journal.items():
-        best = sorted(rows, key=lambda r: (
-            r['RankingYear'] is None,
-            -(r['RankingYear'] or 0),
-            r['Source'] or '',
-        ))[0]
-        index[jid] = best['Quartile'] or 'unranked'
+        if jid is not None and r['Source'] == 'SCImago':
+            index[(jid, r['RankingYear'])] = r['Quartile'] or None
     return index
 
 
-def quartile_of(quartile_index, journal_id):
-    if journal_id is None:
+def quartile_of(quartile_index, journal_id, pub_year):
+    """paper_quartile(journal_id, pub_year) semantics: the SCImago row for
+    this exact journal at this paper's OWN PubYear, clamped to [2006,
+    2025] like the real SQL function -- never "whichever ranking row is
+    newest" regardless of Source or PubYear."""
+    if journal_id is None or pub_year is None:
         return 'unranked'
-    return quartile_index.get(journal_id, 'unranked')
+    year = clamp_ranking_year(pub_year)
+    return quartile_index.get((journal_id, year)) or 'unranked'
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +422,7 @@ def quartile_of(quartile_index, journal_id):
 def fetch_audit_candidates(conn):
     sql = '''
         SELECT
-            rp."PaperID", rp."DOI", rp."Title", rp."AffiliationVerified",
+            rp."PaperID", rp."DOI", rp."Title", rp."AffiliationVerified", rp."PubYear",
             rp."JournalID", j."JournalName", j."ISSN_Print", j."ISSN_Online"
         FROM "ResearchPaper" rp
         LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
@@ -486,19 +567,39 @@ def fetch_crossref_venue(doi):
 
 
 def resolve_venue(doi):
-    """(display_name, issn_l, all_issns, source_type, method). Uses
-    OpenAlex whenever it returned ANY usable source (a display name OR an
-    ISSN) -- many legitimate conference proceedings have no ISSN at all in
-    OpenAlex, and discarding a correctly-identified conference source just
-    because it lacks an ISSN would have broken CONFERENCE_VARIANT
-    detection. Crossref is a fallback only when OpenAlex gave nothing."""
+    """(display_name, issn_l, all_issns, source_type, method,
+    crossref_issns). Uses OpenAlex whenever it returned ANY usable source
+    (a display name OR an ISSN) -- many legitimate conference proceedings
+    have no ISSN at all in OpenAlex, and discarding a correctly-identified
+    conference source just because it lacks an ISSN would have broken
+    CONFERENCE_VARIANT detection. Crossref is a fallback only when
+    OpenAlex gave nothing.
+
+    2026-12-13: an OpenAlex source that's a repository/aggregator/ebook
+    platform (Zenodo, DOAJ, Springer eBooks, arXiv, ResearchGate, SSRN,
+    figshare, Semantic Scholar, ...) is never treated as the venue -- that
+    is always a Crossref-fallback (or 'skipped-repository' if Crossref has
+    nothing either), exactly like OpenAlex having returned nothing at all.
+
+    crossref_issns is populated (one EXTRA Crossref fetch) only when the
+    OpenAlex display name contains '/' -- see classify_paper()'s own note
+    on why that specific case needs a tie-breaker. Every other DOI never
+    pays for a second network call."""
     oa = fetch_openalex_source(doi)
+    if oa and is_aggregator_source(oa['display_name'], oa['type']):
+        container_title, issns = fetch_crossref_venue(doi)
+        if container_title or issns:
+            return container_title, None, issns, None, 'crossref-fallback', []
+        return None, None, [], None, 'skipped-repository', []
     if oa and (oa['display_name'] or oa['issn_l'] or oa['issn']):
-        return oa['display_name'], oa['issn_l'], oa['issn'], oa['type'], 'openalex'
+        crossref_issns = []
+        if oa['display_name'] and '/' in oa['display_name']:
+            _, crossref_issns = fetch_crossref_venue(doi)
+        return oa['display_name'], oa['issn_l'], oa['issn'], oa['type'], 'openalex', crossref_issns
     container_title, issns = fetch_crossref_venue(doi)
     if container_title or issns:
-        return container_title, None, issns, None, 'crossref-fallback'
-    return None, None, [], None, 'unresolved'
+        return container_title, None, issns, None, 'crossref-fallback', []
+    return None, None, [], None, 'unresolved', []
 
 
 def resolution_cache_path(doi, cache_dir=CACHE_DIR):
@@ -545,11 +646,11 @@ def resolve_all_dois(papers, refresh=False, cache_dir=CACHE_DIR):
             resolved[p['PaperID']] = cached
             continue
         print(f'[{i}/{total}] PaperID {p["PaperID"]}: resolving DOI {doi}...')
-        display_name, issn_l, issns, source_type, method = resolve_venue(doi)
+        display_name, issn_l, issns, source_type, method, crossref_issns = resolve_venue(doi)
         time.sleep(REQUEST_DELAY_SECONDS)
         r = {
             'display_name': display_name, 'issn_l': issn_l, 'issns': issns,
-            'type': source_type, 'method': method,
+            'type': source_type, 'method': method, 'crossref_issns': crossref_issns,
         }
         resolved[p['PaperID']] = r
         save_cached_resolution(doi, r, cache_dir)
@@ -602,7 +703,7 @@ def classify_and_write(snapshot, resolved, output_dir=OUTPUT_DIR):
             k = paper_key(r)
             if k:
                 keys.append(k)
-            if r['method'] == 'unresolved':
+            if r['method'] in UNRESOLVED_METHODS:
                 continue
             n = normalize_issn(r['issn_l']) if r['issn_l'] else None
             if not n:
@@ -656,24 +757,43 @@ def classify_and_write(snapshot, resolved, output_dir=OUTPUT_DIR):
                     'SamplePaperIDs': '; '.join(str(x) for x in g['paper_ids'][:10]),
                 })
 
-    # ---- rankings_suspect.csv ----
+    # ---- rankings_suspect.csv (2026-12-13: ONE row per suspect JOURNAL,
+    # not per JournalRankings ROW -- a journal can now hold up to 20
+    # yearly SCImago rows post-quartile-policy, so the old per-row loop
+    # flagged one real issue up to 20 times. The identity sample
+    # (ranking_issn/ranking_name) prefers the journal's SCImago rows --
+    # paper_quartile() never reads any other Source -- falling back to
+    # any row only for a journal with no SCImago data at all (e.g. one
+    # that still only has a legacy 'Scopus' row).) ----
     rankings_suspect, suspect_journal_ids = [], set()
+    rankings_by_journal = {}
     for r in all_rankings:
-        jid = r['JournalID']
+        if r['JournalID'] is not None:
+            rankings_by_journal.setdefault(r['JournalID'], []).append(r)
+
+    for jid, rows in rankings_by_journal.items():
         jinfo = journals_by_id.get(jid, {})
         jname = jinfo.get('JournalName')
         journal_own_issn = normalize_issn(jinfo.get('ISSN_Print')) or normalize_issn(jinfo.get('ISSN_Online'))
-        ranking_issn = normalize_issn(r['Issn'])
-        ranking_name = normalize_journal_name(r['NormalizedName']) if r['NormalizedName'] else None
+        scimago_rows = [r for r in rows if r['Source'] == 'SCImago']
+        sample_rows = scimago_rows or rows
+        sample = next((r for r in sample_rows if r['Issn']), sample_rows[0])
+        ranking_issn = normalize_issn(sample['Issn'])
+        ranking_name = normalize_journal_name(sample['NormalizedName']) if sample['NormalizedName'] else None
         reasons = classify_ranking_suspect(
             jname, ranking_issn, ranking_name, journal_own_issn,
             row_majority_issn_by_jid.get(jid), row_majority_name_by_jid.get(jid))
         if reasons:
             suspect_journal_ids.add(jid)
+            relevant_rows = scimago_rows or rows
+            years = sorted({r['RankingYear'] for r in relevant_rows if r['RankingYear'] is not None})
+            quartiles = sorted({r['Quartile'] for r in relevant_rows if r['Quartile']})
+            sources = sorted({r['Source'] for r in relevant_rows if r['Source']})
             rankings_suspect.append({
-                'RankingID': r['RankingID'], 'JournalID': jid or '', 'JournalName': jname or '',
-                'RankingYear': r['RankingYear'], 'Source': r['Source'], 'Quartile': r['Quartile'],
-                'RankingIssn': r['Issn'] or '',
+                'JournalID': jid or '', 'JournalName': jname or '',
+                'RankingYears': ';'.join(str(y) for y in years),
+                'Source': '+'.join(sources), 'Quartiles': ';'.join(quartiles),
+                'RankingIssn': sample['Issn'] or '',
                 'JournalOwnIssn': jinfo.get('ISSN_Print') or jinfo.get('ISSN_Online') or '',
                 'MajorityResolvedIssn': row_majority_issn_by_jid.get(jid) or '',
                 'MajorityResolvedName': row_majority_name_by_jid.get(jid) or '',
@@ -686,7 +806,7 @@ def classify_and_write(snapshot, resolved, output_dir=OUTPUT_DIR):
                   'Verdict', 'AffiliationVerified', 'CurrentQuartile',
                   'ProposedTargetJournalID', 'ProposedTargetJournalName', 'ProposedQuartile',
                   'QuartileChangeReason']
-    per_paper, verdict_counts = [], {}
+    per_paper, verdict_counts, merged_source_candidates = [], {}, []
     per_paper_path = os.path.join(output_dir, 'per_paper.csv')
     with open(per_paper_path, 'w', newline='', encoding='utf-8') as per_paper_f:
         writer = csv.DictWriter(per_paper_f, fieldnames=fieldnames)
@@ -696,12 +816,15 @@ def classify_and_write(snapshot, resolved, output_dir=OUTPUT_DIR):
         for p in papers:
             r = resolved[p['PaperID']]
             jid, jname = p['JournalID'], p['JournalName']
+            pub_year = p.get('PubYear')
 
             current_issns = {normalize_issn(p['ISSN_Print']), normalize_issn(p['ISSN_Online'])}
             current_issns.discard(None)
             resolved_issns = {normalize_issn(r['issn_l'])} if r['issn_l'] else set()
             resolved_issns.update(normalize_issn(x) for x in r['issns'])
             resolved_issns.discard(None)
+            crossref_issns = {normalize_issn(x) for x in (r.get('crossref_issns') or [])}
+            crossref_issns.discard(None)
 
             row_is_junk = jid is not None and is_junk_name(jname)
             row_is_consistent, dominant_key = (
@@ -711,10 +834,20 @@ def classify_and_write(snapshot, resolved, output_dir=OUTPUT_DIR):
                 current_journal_id=jid, current_name=jname, current_issns=current_issns,
                 resolved_issns=resolved_issns, resolved_name=r['display_name'], resolved_type=r['type'],
                 method=r['method'], row_is_junk=row_is_junk, row_is_consistent=row_is_consistent,
+                crossref_issns=crossref_issns,
             )
             verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
 
-            current_q = quartile_of(quartile_index, jid)
+            if r['display_name'] and '/' in r['display_name']:
+                merged_source_candidates.append({
+                    'PaperID': p['PaperID'], 'DOI': p['DOI'],
+                    'CurrentJournalID': jid or '', 'CurrentJournalName': jname or '',
+                    'ResolvedVenueName': r['display_name'],
+                    'CrossrefIssns': '; '.join(r.get('crossref_issns') or []),
+                    'Verdict': verdict,
+                })
+
+            current_q = quartile_of(quartile_index, jid, pub_year)
             reason, target = None, None
             this_key = paper_key(r)
             if verdict in ('NO_LINK', 'TRUE_MISLINK'):
@@ -727,7 +860,10 @@ def classify_and_write(snapshot, resolved, output_dir=OUTPUT_DIR):
                 reason = 'RANKING_SUSPECT'
                 target = find_target_journal(resolved_issns, issn_index, ranked_journal_ids)
 
-            proposed_q = (quartile_of(quartile_index, target['JournalID']) if target else 'unranked') if reason else current_q
+            proposed_q = (
+                (quartile_of(quartile_index, target['JournalID'], pub_year) if target else 'unranked')
+                if reason else current_q
+            )
 
             row = {
                 'PaperID': p['PaperID'], 'DOI': p['DOI'], 'Title': p['Title'],
@@ -757,11 +893,17 @@ def classify_and_write(snapshot, resolved, output_dir=OUTPUT_DIR):
         w.writerows(mixed_row_splits)
 
     with open(os.path.join(output_dir, 'rankings_suspect.csv'), 'w', newline='', encoding='utf-8') as f:
-        w = csv.DictWriter(f, fieldnames=['RankingID', 'JournalID', 'JournalName', 'RankingYear', 'Source',
-                                          'Quartile', 'RankingIssn', 'JournalOwnIssn', 'MajorityResolvedIssn',
+        w = csv.DictWriter(f, fieldnames=['JournalID', 'JournalName', 'RankingYears', 'Source',
+                                          'Quartiles', 'RankingIssn', 'JournalOwnIssn', 'MajorityResolvedIssn',
                                           'MajorityResolvedName', 'Reason'])
         w.writeheader()
         w.writerows(rankings_suspect)
+
+    with open(os.path.join(output_dir, 'merged_source_candidates.csv'), 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=['PaperID', 'DOI', 'CurrentJournalID', 'CurrentJournalName',
+                                          'ResolvedVenueName', 'CrossrefIssns', 'Verdict'])
+        w.writeheader()
+        w.writerows(merged_source_candidates)
 
     # ---- quartile impact (AffiliationVerified=TRUE set) + quartile_changes.csv ----
     counted_rows = [r for r in per_paper if r['AffiliationVerified']]
@@ -799,7 +941,8 @@ def classify_and_write(snapshot, resolved, output_dir=OUTPUT_DIR):
         'verdict_counts': verdict_counts,
         'rows_rename_in_place': len(rename_proposals),
         'rows_mixed': len({x['JournalID'] for x in mixed_row_splits}),
-        'rankings_suspect_count': len(rankings_suspect),
+        'rankings_suspect_count': len(rankings_suspect),  # now per-JOURNAL, not per ranking row
+        'merged_source_candidates_count': len(merged_source_candidates),
         'quartile_impact': {
             'affiliation_verified_counted_set': {
                 'papers_in_set': len(counted_rows),
@@ -819,6 +962,7 @@ def classify_and_write(snapshot, resolved, output_dir=OUTPUT_DIR):
     print(f'mixed_row_splits.csv: {len(mixed_row_splits)} rows')
     print(f'rankings_suspect.csv: {len(rankings_suspect)} rows')
     print(f'quartile_changes.csv: {len(affected_rows)} rows')
+    print(f'merged_source_candidates.csv: {len(merged_source_candidates)} rows')
     print(f'summary.json: {json.dumps(summary, indent=2, ensure_ascii=False, default=str)}')
     print(f'\nAll written under {output_dir}/')
     return summary

@@ -49,6 +49,15 @@ reports/venue_relink_2026-12-13/:
       quartile, every merge_candidates.csv non-survivor row's papers moved
       to the survivor's quartile), plus counts per planned action.
 
+2026-12-13 fixes (found reviewing a real run): resolved_issns_for_paper()
+now normalizes the raw, hyphenated ISSNs audit_paper_venue_links.py
+writes before matching them against extract_journal_issns()'s
+normalized index -- previously every relink target silently missed
+(proposed NEW even when the real Journals row existed) and every NEW
+target's quartile came back 'unranked' even when SJR data existed for
+that ISSN. quartile_bucket() now maps a literal None (paper_quartile()'s
+real SQL NULL) to 'unranked', not 'other'.
+
 Usage (run from backend/, DATABASE_URL set to the target DB; read-only,
 never falls back to Django settings):
     python audit_venue_relink.py --audit-dir reports/paper_venue_audit_2026-12-11_v2
@@ -67,7 +76,7 @@ import psycopg2  # noqa: E402
 from psycopg2.extras import RealDictCursor  # noqa: E402
 
 from litrix_db import setup_utf8_stdout, guard_host, resolve_host, _load_dotenv_once  # noqa: E402
-from classification.scimago_import import extract_journal_issns  # noqa: E402
+from classification.scimago_import import extract_journal_issns, normalize_issn  # noqa: E402
 from import_scimago_rankings import discover_sjr_files, load_sjr_rows  # noqa: E402
 
 setup_utf8_stdout()
@@ -95,6 +104,12 @@ def clamp_ranking_year(pub_year):
 
 
 def quartile_bucket(q):
+    """2026-12-13: a NULL quartile (paper_quartile() returns actual SQL
+    NULL -> Python None when no SCImago row exists for that journal/year)
+    is 'unranked', never 'other' -- only a non-None value outside the
+    known set lands in 'other'."""
+    if q is None:
+        return 'unranked'
     return q if q in ('Q1', 'Q2', 'Q3', 'Q4', 'unranked') else 'other'
 
 
@@ -153,15 +168,21 @@ def build_issn_index(journals_by_id):
 
 def resolved_issns_for_paper(paper):
     """Normalized ISSNs from a per_paper.csv row's ResolvedIssnL/
-    ResolvedIssns columns (already-normalized 8-char strings written by
-    audit_paper_venue_links.py; ResolvedIssns is a '; '-joined list)."""
+    ResolvedIssns columns. 2026-12-13 fix: those columns are written RAW
+    by audit_paper_venue_links.py -- OpenAlex's own hyphenated form (e.g.
+    "1546-2218"), NEVER normalized -- so every value here is run through
+    classification.scimago_import.normalize_issn() before use. Without
+    this, nothing here ever matched build_issn_index()'s normalized
+    8-char keys (via extract_journal_issns()), so every relink target
+    silently missed and every paper was proposed as NEW; it also fed
+    sjr_quartile_for_new_target()'s lookup, which uses the same
+    normalized keys -- so a NEW target's quartile came back 'unranked'
+    even when the SJR files had real ranking data for that ISSN."""
     out = []
-    if paper.get('ResolvedIssnL'):
-        out.append(paper['ResolvedIssnL'])
-    for piece in (paper.get('ResolvedIssns') or '').split(';'):
-        piece = piece.strip()
-        if piece and piece not in out:
-            out.append(piece)
+    for raw in [paper.get('ResolvedIssnL')] + (paper.get('ResolvedIssns') or '').split(';'):
+        norm = normalize_issn((raw or '').strip())
+        if norm and norm not in out:
+            out.append(norm)
     return out
 
 

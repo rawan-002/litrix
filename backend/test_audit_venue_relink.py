@@ -66,8 +66,12 @@ class QuartileBucketTests(unittest.TestCase):
     def test_unknown_is_other(self):
         self.assertEqual(quartile_bucket('garbage'), 'other')
 
-    def test_none_is_other(self):
-        self.assertEqual(quartile_bucket(None), 'other')
+    def test_none_is_unranked_not_other(self):
+        # Regression (2026-12-13): paper_quartile()'s real SQL NULL comes
+        # back as Python None, not the string 'unranked' -- a run that
+        # bucketed it as 'other' reported 0 unranked / 458 other instead
+        # of the real split.
+        self.assertEqual(quartile_bucket(None), 'unranked')
 
 
 class LoadResolvedPapersTests(unittest.TestCase):
@@ -131,6 +135,54 @@ class ResolvedIssnsForPaperTests(unittest.TestCase):
 
     def test_empty_is_empty(self):
         self.assertEqual(resolved_issns_for_paper({'ResolvedIssnL': '', 'ResolvedIssns': ''}), [])
+
+    def test_hyphenated_issn_is_normalized(self):
+        # Regression (2026-12-13): audit_paper_venue_links.py writes
+        # ResolvedIssnL/ResolvedIssns RAW -- OpenAlex's own hyphenated
+        # form (e.g. CMC's real ISSN, "1546-2218") -- never normalized.
+        # Before the fix this returned '1546-2218' unchanged, which never
+        # matched build_issn_index()'s normalized 8-char keys.
+        p = {'ResolvedIssnL': '1546-2218', 'ResolvedIssns': ''}
+        self.assertEqual(resolved_issns_for_paper(p), ['15462218'])
+
+    def test_hyphenated_and_normalized_duplicates_are_deduped(self):
+        p = {'ResolvedIssnL': '1757-8981', 'ResolvedIssns': '17578981; 1757-8981'}
+        self.assertEqual(resolved_issns_for_paper(p), ['17578981'])
+
+
+class FindRelinkTargetNormalizationRegressionTests(unittest.TestCase):
+    """PaperID 3946 (Computers, Materials & Continua, ISSN 1546-2218) and
+    PaperID 3878 (IOP Conf. Series: Materials Science and Engineering,
+    ISSN 1757-8981, real production JournalID 2372) -- both exist as a
+    Journals row already, but were proposed as TargetJournalID=NEW
+    because find_relink_target() never matched the raw hyphenated
+    resolved ISSN against the index's normalized keys."""
+
+    def test_paper_3946_cmc_matches_existing_journal_despite_hyphen(self):
+        journals = {501: {'JournalName': 'Computers, Materials & Continua',
+                           'ISSN_Print': '1546-2218', 'ISSN_Online': None, 'IssnL': None}}
+        idx = build_issn_index(journals)
+        resolved_issns = resolved_issns_for_paper({'ResolvedIssnL': '1546-2218', 'ResolvedIssns': ''})
+        target = find_relink_target(resolved_issns, idx, scimago_ranked_journal_ids=set())
+        self.assertIsNotNone(target)
+        self.assertEqual(target['JournalID'], 501)
+
+    def test_paper_3878_iop_conf_series_matches_journalid_2372_despite_hyphen(self):
+        journals = {2372: {'JournalName': 'IOP Conference Series: Materials Science and Engineering',
+                            'ISSN_Print': '1757-8981', 'ISSN_Online': None, 'IssnL': None}}
+        idx = build_issn_index(journals)
+        resolved_issns = resolved_issns_for_paper({'ResolvedIssnL': '1757-8981', 'ResolvedIssns': ''})
+        target = find_relink_target(resolved_issns, idx, scimago_ranked_journal_ids=set())
+        self.assertIsNotNone(target)
+        self.assertEqual(target['JournalID'], 2372)
+
+    def test_new_target_quartile_found_despite_hyphen(self):
+        # Same CMC shape, but as a NEW target (no existing Journals row) --
+        # the hyphen bug ALSO forced QuartileAfter='unranked' even when
+        # the SJR files had real ranking data for that ISSN.
+        resolved_issns = resolved_issns_for_paper({'ResolvedIssnL': '1546-2218', 'ResolvedIssns': ''})
+        sjr_quartile_index = {(2024, '15462218'): 'Q1'}
+        self.assertEqual(sjr_quartile_for_new_target(resolved_issns, 2024, sjr_quartile_index), 'Q1')
 
 
 class BuildIssnIndexTests(unittest.TestCase):
