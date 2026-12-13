@@ -23,6 +23,23 @@ transaction per CSV row, so a crash can never leave a paper pointed at
 a Journals row that doesn't exist, or a freshly-created row with its
 SCImago rankings only half-inserted.
 
+2026-12-13 fix: the exact-JournalName match above is NEVER trusted blind
+-- it previously reused ANY row with that exact name, including a real,
+unrelated journal that just happens to share a name with a book/chapter
+(production: PaperID 7981, a CRC book chapter, was linked to the
+Elsevier journal "Internet of Things" (Q1); PaperID 4842, a Springer
+book, was linked to the journal "Computational Social Networks"). A
+name match is now refused -- a distinct row is created instead (its name
+disambiguated with the Crossref publisher, e.g. "Internet of Things
+(CRC Press)") -- whenever either holds:
+  - the proposal has no ISSN of its own AND the matched row already has
+    one (ISSN_Print/ISSN_Online/IssnL) or at least one SCImago ranking;
+  - the DOI's publisher-minting convention (venue_classifiers) or,
+    failing that, Crossref's own 'type' for the DOI says this is a book
+    or book chapter -- never the same venue as a journal of the same
+    name, regardless of ISSN.
+See name_match_is_unsafe().
+
 A NEW Journals row is NEVER deleted on --revert (see migrations/
 20261213_paper_relink_audit.sql's own docstring for why: it can be
 shared by more than one relink_proposals.csv row). --revert only
@@ -55,12 +72,40 @@ import sys
 import uuid
 from datetime import datetime, timezone
 
+import requests
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from litrix_db import db, require_explicit_local, setup_utf8_stdout  # noqa: E402
 from classification.scimago_import import extract_journal_issns  # noqa: E402
 from import_scimago_rankings import discover_sjr_files, load_sjr_rows  # noqa: E402
+from venue_classifiers import BOOK, BOOK_CHAPTER, classify_from_doi  # noqa: E402
 
 setup_utf8_stdout()
+
+# Crossref 'type' values that mean "this DOI is a book or part of one" --
+# never the same venue as a journal of the same name, however the names
+# happen to line up. Used only to disambiguate a NEW-target name match
+# against an existing "Journals" row -- see name_match_is_unsafe().
+BOOK_CROSSREF_TYPES = {
+    'book', 'book-chapter', 'book-part', 'book-section', 'edited-book',
+    'monograph', 'reference-book', 'reference-entry',
+}
+
+CROSSREF_REQUEST_TIMEOUT = 15
+
+
+def crossref_user_agent():
+    """Polite User-Agent with a mailto token, read from the environment at
+    call time -- never a hardcoded email, same convention as every other
+    Crossref-calling script in this repo (e.g. audit_doi_identity_network.py's
+    own crossref_user_agent() -- kept as a local copy here rather than an
+    import, so this lightweight apply script doesn't pull in that module's
+    much heavier dependency chain (analytics/doi_pipeline/scrapers.orcid,
+    and a .env load at import time) just for two small helpers."""
+    contact_email = os.environ.get('LITRIX_CONTACT_EMAIL')
+    if contact_email:
+        return f'Litrix-ApplyPaperRelink/1.0 (mailto:{contact_email})'
+    return 'Litrix-ApplyPaperRelink/1.0'
 
 
 def _unique_path(path):
@@ -110,23 +155,92 @@ def build_sjr_years_for_issn(sjr_files, issn):
     return by_year
 
 
-def resolve_target_journal(cur, target_name, target_issn_l, sjr_files):
+def fetch_crossref_metadata(doi):
+    """(type, publisher) from Crossref for `doi` -- (None, None) if `doi`
+    is blank or the lookup fails. Used only to decide whether a NEW-
+    target name match against an existing "Journals" row is actually a
+    book/book-chapter (see name_match_is_unsafe()) and, when it is, to
+    build a distinct name for the replacement row."""
+    if not doi:
+        return None, None
+    try:
+        resp = requests.get(
+            f'https://api.crossref.org/works/{doi}',
+            headers={'User-Agent': crossref_user_agent()},
+            timeout=CROSSREF_REQUEST_TIMEOUT,
+        )
+        if resp.status_code != 200:
+            return None, None
+        item = (resp.json() or {}).get('message') or {}
+    except Exception:
+        return None, None
+    return item.get('type'), item.get('publisher')
+
+
+def name_match_is_unsafe(cur, journal_id, target_issn_l, doi, crossref_metadata_fn):
+    """True when the "Journals" row found by exact JournalName match must
+    NOT be reused for a NEW relink target -- see this module's 2026-12-13
+    fix note. Also returns the Crossref 'publisher' for `doi` when a
+    Crossref lookup actually happened, so the caller can use it to name
+    the distinct replacement row -- (unsafe: bool, publisher: str | None)."""
+    cur.execute(
+        'SELECT "ISSN_Print", "ISSN_Online", "IssnL" FROM "Journals" WHERE "JournalID" = %s',
+        (journal_id,),
+    )
+    issn_print, issn_online, issn_l = cur.fetchone()
+    has_own_issn = bool(issn_print or issn_online or issn_l)
+
+    issn_unsafe = False
+    if not target_issn_l:
+        if has_own_issn:
+            issn_unsafe = True
+        else:
+            cur.execute('SELECT 1 FROM "JournalRankings" WHERE "JournalID" = %s LIMIT 1', (journal_id,))
+            issn_unsafe = cur.fetchone() is not None
+
+    if classify_from_doi(doi) in (BOOK, BOOK_CHAPTER):
+        return True, None
+
+    crossref_type, publisher = crossref_metadata_fn(doi)
+    if crossref_type in BOOK_CROSSREF_TYPES:
+        return True, publisher
+
+    return issn_unsafe, publisher
+
+
+def resolve_target_journal(cur, target_name, target_issn_l, sjr_files, doi, crossref_metadata_fn):
     """(JournalID, created) for a 'NEW' relink_proposals.csv row -- finds
     an existing row by exact JournalName, then by IssnL, before creating
     anything (idempotent across multiple CSV rows proposing the same new
-    venue, and across re-runs)."""
+    venue, and across re-runs).
+
+    2026-12-13: an exact JournalName match is reused ONLY when
+    name_match_is_unsafe() says it's safe -- otherwise a distinct row is
+    created instead, named with the Crossref publisher appended (falling
+    back to "(Unknown Publisher)", kept stable across re-runs/multiple
+    chapters of the same book, rather than something re-run-unstable like
+    the DOI) so it never collides with journals_name_unique."""
+    create_name = target_name
     cur.execute('SELECT "JournalID" FROM "Journals" WHERE "JournalName" = %s', (target_name,))
-    row = cur.fetchone()
-    if row:
-        return row[0], False
+    name_match = cur.fetchone()
+    if name_match:
+        unsafe, publisher = name_match_is_unsafe(cur, name_match[0], target_issn_l, doi, crossref_metadata_fn)
+        if not unsafe:
+            return name_match[0], False
+        create_name = f'{target_name} ({publisher})' if publisher else f'{target_name} (Unknown Publisher)'
+        cur.execute('SELECT "JournalID" FROM "Journals" WHERE "JournalName" = %s', (create_name,))
+        distinct_match = cur.fetchone()
+        if distinct_match:
+            return distinct_match[0], False
+
     if target_issn_l:
         cur.execute('SELECT "JournalID" FROM "Journals" WHERE "IssnL" = %s', (target_issn_l,))
-        row = cur.fetchone()
-        if row:
-            return row[0], False
+        issn_match = cur.fetchone()
+        if issn_match and not (name_match and issn_match[0] == name_match[0]):
+            return issn_match[0], False
 
     cur.execute('INSERT INTO "Journals" ("JournalName", "IssnL") VALUES (%s, %s) RETURNING "JournalID"',
-                (target_name, target_issn_l))
+                (create_name, target_issn_l))
     jid = cur.fetchone()[0]
 
     for year, quartile in sorted(build_sjr_years_for_issn(sjr_files, target_issn_l).items()):
@@ -147,7 +261,7 @@ def fetch_paper_state(cur, paper_id):
     return (False, None) if row is None else (True, row[0])
 
 
-def apply_relink_row(conn, row, do_write, log_fh, run_id, sjr_files):
+def apply_relink_row(conn, row, do_write, log_fh, run_id, sjr_files, crossref_metadata_fn):
     paper_id = row['PaperID']
     cur = conn.cursor()
     try:
@@ -187,7 +301,8 @@ def apply_relink_row(conn, row, do_write, log_fh, run_id, sjr_files):
 
         created_new = False
         if row['TargetJournalID'] == 'NEW':
-            new_journal_id, created_new = resolve_target_journal(cur, target_name, target_issn_l, sjr_files)
+            new_journal_id, created_new = resolve_target_journal(
+                cur, target_name, target_issn_l, sjr_files, row.get('DOI'), crossref_metadata_fn)
         else:
             new_journal_id = int(row['TargetJournalID'])
 
@@ -211,13 +326,14 @@ def apply_relink_row(conn, row, do_write, log_fh, run_id, sjr_files):
         cur.close()
 
 
-def apply_fix(conn, csv_path, do_write, log_fh, run_id=None, sjr_files=None):
+def apply_fix(conn, csv_path, do_write, log_fh, run_id=None, sjr_files=None, crossref_metadata_fn=None):
     run_id = run_id or f'[PAPERRELINK]-{uuid.uuid4().hex[:12]}'
     sjr_files = discover_sjr_files() if sjr_files is None else sjr_files
+    crossref_metadata_fn = crossref_metadata_fn or fetch_crossref_metadata
     rows = load_relink_csv(csv_path)
     counts = {}
     for row in rows:
-        outcome = apply_relink_row(conn, row, do_write, log_fh, run_id, sjr_files)
+        outcome = apply_relink_row(conn, row, do_write, log_fh, run_id, sjr_files, crossref_metadata_fn)
         counts[outcome] = counts.get(outcome, 0) + 1
     return counts, run_id
 

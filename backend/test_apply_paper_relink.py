@@ -53,8 +53,8 @@ def write_csv(rows):
     return f.name
 
 
-def relink_row(paper_id, current_jid, target, target_name='', target_issn_l=''):
-    return {'PaperID': paper_id, 'DOI': '', 'Title': '', 'CurrentJournalID': current_jid or '',
+def relink_row(paper_id, current_jid, target, target_name='', target_issn_l='', doi=''):
+    return {'PaperID': paper_id, 'DOI': doi, 'Title': '', 'CurrentJournalID': current_jid or '',
             'CurrentJournalName': '', 'Verdict': 'TRUE_MISLINK', 'TargetJournalID': target,
             'TargetJournalName': target_name, 'TargetIssnL': target_issn_l, 'Evidence': '',
             'AffiliationVerified': 'True', 'QuartileNow': 'unranked', 'QuartileAfter': 'unranked'}
@@ -62,6 +62,24 @@ def relink_row(paper_id, current_jid, target, target_name='', target_issn_l=''):
 
 def devnull_log():
     return open(os.devnull, 'w', encoding='utf-8')
+
+
+# Fake Crossref responses for the 2026-12-13 name-collision regression --
+# no real network calls. Mirrors the two real production DOIs that
+# triggered the bug (CRC book chapter, Springer book), both of which
+# venue_classifiers' DOI-prefix rules deliberately do NOT cover (10.1201
+# isn't registered at all; 10.1007 is explicitly excluded because Springer
+# also mints journal/conference DOIs under that prefix) -- so these two
+# cases only get caught via the Crossref 'type' fallback.
+FAKE_CROSSREF_RESPONSES = {
+    '10.1201/9781003219620-6': ('book-chapter', 'CRC Press'),
+    '10.1201/9781003219620-7': ('book-chapter', 'CRC Press'),  # another chapter, same book
+    '10.1007/978-1-4471-4051-1_1': ('book-chapter', 'Springer'),
+}
+
+
+def fake_crossref_metadata_fn(doi):
+    return FAKE_CROSSREF_RESPONSES.get(doi, (None, None))
 
 
 def write_sjr_csv(tmp_dir, year, issn, quartile):
@@ -239,6 +257,110 @@ def main_integration():
         counts8.get('skipped_marker_changed') == 1 and counts8.get('reverted', 0) == 0
         and paper_journal(paper1) == wrong_current
     )
+
+    # --- T9: NEW-target name-collision regression -- the exact
+    # 2026-12-13 production shapes. PaperID 7981 (a CRC book chapter)
+    # was linked to the real Elsevier journal "Internet of Things" (Q1);
+    # PaperID 4842 (a Springer book) was linked to the journal
+    # "Computational Social Networks". Both must get a DISTINCT new row,
+    # never reuse the existing journal. create_journal() always prepends
+    # MARKER_PREFIX, so the CSV's TargetJournalName must match that exact
+    # prefixed string to actually exercise the name-collision path.
+    iot_name = f'{MARKER_PREFIX} Internet of Things'
+    csn_name = f'{MARKER_PREFIX} Computational Social Networks'
+    plain_name = f'{MARKER_PREFIX} Plain Reused Journal'
+    ambiguous_name = f'{MARKER_PREFIX} Ambiguous Name Journal'
+
+    iot_journal = create_journal('Internet of Things', issn_print='2542-6605')
+    cur.execute('INSERT INTO "JournalRankings" ("JournalID", "RankingYear", "Source", "Quartile") '
+                'VALUES (%s, %s, %s, %s)', (iot_journal, 2022, 'SCImago', 'Q1'))
+    conn.commit()
+    csn_journal = create_journal('Computational Social Networks')  # no ISSN -- still unsafe (book type)
+
+    paper9a = add_paper(None, 't9a')
+    csv9a = write_csv([relink_row(paper9a, None, 'NEW', iot_name, '',
+                                   doi='10.1201/9781003219620-6')])
+    csv_paths.append(csv9a)
+    with devnull_log() as log:
+        counts9a, run9a = apply_fix(conn, csv9a, True, log, sjr_files=sjr_files,
+                                     crossref_metadata_fn=fake_crossref_metadata_fn)
+    distinct9a = journal_by_name(f'{iot_name} (CRC Press)')
+    results['t9a_book_chapter_gets_distinct_row_not_real_journal'] = (
+        counts9a.get('relinked') == 1
+        and distinct9a is not None
+        and paper_journal(paper9a) == distinct9a[0]
+        and distinct9a[0] != iot_journal
+    )
+    if distinct9a:
+        created_journal_ids.append(distinct9a[0])
+
+    paper9b = add_paper(None, 't9b')
+    csv9b = write_csv([relink_row(paper9b, None, 'NEW', csn_name, '',
+                                   doi='10.1007/978-1-4471-4051-1_1')])
+    csv_paths.append(csv9b)
+    with devnull_log() as log:
+        counts9b, run9b = apply_fix(conn, csv9b, True, log, sjr_files=sjr_files,
+                                     crossref_metadata_fn=fake_crossref_metadata_fn)
+    distinct9b = journal_by_name(f'{csn_name} (Springer)')
+    results['t9b_springer_book_gets_distinct_row_not_real_journal'] = (
+        counts9b.get('relinked') == 1
+        and distinct9b is not None
+        and paper_journal(paper9b) == distinct9b[0]
+        and distinct9b[0] != csn_journal
+    )
+    if distinct9b:
+        created_journal_ids.append(distinct9b[0])
+
+    # --- T9c: a SECOND chapter of the SAME book reuses the distinct row
+    # (not the real journal, and not a THIRD new row) ---
+    paper9c = add_paper(None, 't9c')
+    csv9c = write_csv([relink_row(paper9c, None, 'NEW', iot_name, '',
+                                   doi='10.1201/9781003219620-7')])
+    csv_paths.append(csv9c)
+    with devnull_log() as log:
+        counts9c, run9c = apply_fix(conn, csv9c, True, log, sjr_files=sjr_files,
+                                     crossref_metadata_fn=fake_crossref_metadata_fn)
+    results['t9c_second_chapter_of_same_book_reuses_distinct_row'] = (
+        counts9c.get('relinked') == 1 and distinct9a is not None
+        and paper_journal(paper9c) == distinct9a[0]
+    )
+
+    # --- T9d: negative control -- an ordinary journal-article DOI whose
+    # target name matches an existing row with NO ISSN/rankings still
+    # reuses it (the fix must not over-block the common case) ---
+    plain_journal = create_journal('Plain Reused Journal')
+    paper9d = add_paper(None, 't9d')
+    csv9d = write_csv([relink_row(paper9d, None, 'NEW', plain_name, '',
+                                   doi='10.1109/plain-article-doi')])
+    csv_paths.append(csv9d)
+    with devnull_log() as log:
+        counts9d, run9d = apply_fix(conn, csv9d, True, log, sjr_files=sjr_files,
+                                     crossref_metadata_fn=fake_crossref_metadata_fn)
+    results['t9d_normal_reuse_still_works'] = (
+        counts9d.get('relinked') == 1 and paper_journal(paper9d) == plain_journal
+    )
+
+    # --- T9e: ISSN-only condition, independent of book/chapter -- a NEW
+    # target with no ISSN of its own must not silently absorb an
+    # EXISTING, already-ISSN'd journal of the same name even for an
+    # ordinary journal-article DOI. ---
+    issnd_journal = create_journal('Ambiguous Name Journal', issn_print='1234-5678')
+    paper9e = add_paper(None, 't9e')
+    csv9e = write_csv([relink_row(paper9e, None, 'NEW', ambiguous_name, '',
+                                   doi='10.1109/plain-article-doi-2')])
+    csv_paths.append(csv9e)
+    with devnull_log() as log:
+        counts9e, run9e = apply_fix(conn, csv9e, True, log, sjr_files=sjr_files,
+                                     crossref_metadata_fn=fake_crossref_metadata_fn)
+    distinct9e = journal_by_name(f'{ambiguous_name} (Unknown Publisher)')
+    results['t9e_issn_mismatch_blocked_even_for_plain_article'] = (
+        counts9e.get('relinked') == 1
+        and distinct9e is not None
+        and paper_journal(paper9e) == distinct9e[0]
+        and distinct9e[0] != issnd_journal
+    )
+    if distinct9e:
+        created_journal_ids.append(distinct9e[0])
 
     print("\n=== Results ===")
     all_pass = True
