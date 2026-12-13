@@ -329,3 +329,20 @@ CREATE TABLE "PaperKeywords" (
     "KeywordID"  INTEGER NOT NULL REFERENCES "Keywords"("KeywordID"),
     PRIMARY KEY ("PaperID", "KeywordID")
 );
+
+
+-- ---------------------------------------------------------------------------
+-- Addendum (2026-12-13): a production constraint the DBML doesn't document
+-- ---------------------------------------------------------------------------
+-- Production enforces UNIQUE("Issn") on "JournalRankings" (constraint name
+-- "unique_rank_issn") -- confirmed directly from the UniqueViolation
+-- production raised on 2026-12-13 applying a real import_scimago_rankings.py
+-- batch: `duplicate key value violates unique constraint "unique_rank_issn"
+-- Key ("Issn")=(23065354)`. litrix_schema.dbml has no "indexes { }" entry for
+-- it, so the literal DBML translation above (CREATE TABLE "JournalRankings")
+-- omits it -- that gap is exactly why litrix_mt_test let
+-- import_scimago_rankings.py assume one Issn value could back more than one
+-- row, a bug this constraint catches. Added here, as its own statement,
+-- rather than folded into the CREATE TABLE above, to keep that statement a
+-- literal, unmodified DBML translation per this file's own stated scope.
+ALTER TABLE "JournalRankings" ADD CONSTRAINT "unique_rank_issn" UNIQUE ("Issn");

@@ -29,6 +29,19 @@ Two steps:
             (RunID = this run's id) for --revert. One transaction per
             candidate row. JSONL log under reports/.
 
+            The inserted "JournalRankings" row's "Issn" is always NULL --
+            production has a real UNIQUE("Issn") constraint
+            ("unique_rank_issn"), and a journal with more than one
+            RankingYear in the candidates matches the SAME Issn for every
+            one of its rows, which collided on that constraint on the very
+            first production --apply. paper_quartile()
+            (migrations/20261212_paper_quartile_function.sql) keys on
+            JournalID + RankingYear, never on Issn, so nothing reads this
+            column off these rows. The ISSN that matched is recorded in
+            "ScimagoImportAudit"."MatchedIssn" instead
+            (migrations/20261213_scimago_import_audit_matched_issn.sql),
+            purely for traceability.
+
             --revert RUN_ID: deletes only the "JournalRankings" rows this
             exact run inserted (via "ScimagoImportAudit"."RunID"), and only
             if they still have Source='SCImago' (defensive -- same
@@ -127,6 +140,28 @@ def require_audit_table(conn):
         print('Missing schema: "ScimagoImportAudit" table.', file=sys.stderr)
         print('Run: python tools/run_migration.py migrations/20261212_scimago_import_audit.sql',
               file=sys.stderr)
+        sys.exit(1)
+
+
+def has_matched_issn_column(conn):
+    cur = conn.cursor()
+    cur.execute('''SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'ScimagoImportAudit' AND column_name = 'MatchedIssn' ''')
+    found = cur.fetchone() is not None
+    cur.close()
+    return found
+
+
+def require_matched_issn_column(conn):
+    """Read-only check, same pattern as require_audit_table. cmd_apply
+    records the matched ISSN here instead of on "JournalRankings"."Issn"
+    (which production's "unique_rank_issn" constraint allows only one row
+    per value) -- refuse rather than crash mid-apply if the column is
+    missing."""
+    if not has_matched_issn_column(conn):
+        print('Missing schema: "ScimagoImportAudit"."MatchedIssn" column.', file=sys.stderr)
+        print('Run: python tools/run_migration.py '
+              'migrations/20261213_scimago_import_audit_matched_issn.sql', file=sys.stderr)
         sys.exit(1)
 
 
@@ -272,6 +307,7 @@ def cmd_apply(args):
 
     conn = db_connect(args)
     require_audit_table(conn)
+    require_matched_issn_column(conn)
     cur = conn.cursor(cursor_factory=RealDictCursor)
 
     run_id = args.run_id or f'scimago-import-{uuid.uuid4().hex[:12]}'
@@ -317,14 +353,15 @@ def cmd_apply(args):
                 '''INSERT INTO "JournalRankings"
                        ("JournalID", "RankingYear", "Source", "Quartile", "ImpactFactor",
                         "Issn", "Category", "NormalizedName")
-                   VALUES (%s, %s, 'SCImago', %s, %s, %s, %s, %s)
+                   VALUES (%s, %s, 'SCImago', %s, %s, NULL, %s, %s)
                    RETURNING "RankingID"''',
-                (jid, year, quartile, impact_factor, issn, category, norm_name),
+                (jid, year, quartile, impact_factor, category, norm_name),
             )
             ranking_id = cur.fetchone()['RankingID']
             cur.execute(
-                '''INSERT INTO "ScimagoImportAudit" ("RankingID", "RunID") VALUES (%s, %s)''',
-                (ranking_id, run_id),
+                '''INSERT INTO "ScimagoImportAudit" ("RankingID", "RunID", "MatchedIssn")
+                   VALUES (%s, %s, %s)''',
+                (ranking_id, run_id, issn),
             )
             conn.commit()
             n_inserted += 1

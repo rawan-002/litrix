@@ -18,9 +18,11 @@ from import_scimago_rankings import (  # noqa: E402
     build_candidates,
     discover_sjr_files,
     has_audit_table,
+    has_matched_issn_column,
     load_journal_issn_map,
     load_sjr_rows,
     require_audit_table,
+    require_matched_issn_column,
 )
 
 MARKER_PREFIX = '[TEST-SCIMAGOIMPORT]'
@@ -106,6 +108,105 @@ def test_require_audit_table_passes_when_present():
     print('PASS test_require_audit_table_passes_when_present')
 
 
+def test_require_matched_issn_column_refuses_without_creating_anything():
+    """Same guard pattern as require_audit_table(), for the "MatchedIssn"
+    column added by migrations/20261213_scimago_import_audit_matched_issn.sql."""
+    import import_scimago_rankings as mod
+
+    class FakeConn:
+        def cursor(self):
+            class FakeCursor:
+                def execute(self, *a, **k):
+                    pass
+
+                def fetchone(self):
+                    return None  # column "not found"
+
+                def close(self):
+                    pass
+            return FakeCursor()
+
+    try:
+        require_matched_issn_column(FakeConn())
+        raised = False
+    except SystemExit as e:
+        raised = True
+        assert e.code == 1, e.code
+    assert raised, 'require_matched_issn_column() did not refuse when the column is missing'
+    print('PASS test_require_matched_issn_column_refuses_without_creating_anything')
+
+
+def test_require_matched_issn_column_passes_when_present():
+    conn = raw_conn()
+    try:
+        assert has_matched_issn_column(conn) is True
+        require_matched_issn_column(conn)  # must not raise
+    finally:
+        conn.close()
+    print('PASS test_require_matched_issn_column_passes_when_present')
+
+
+def test_two_years_same_journal_same_matched_issn_does_not_violate_unique_constraint():
+    """Production has a real UNIQUE("Issn") constraint on "JournalRankings"
+    ("unique_rank_issn") -- a journal with SJR rows for more than one
+    RankingYear matches the SAME Issn for every year, so inserting it onto
+    "Issn" itself collides on the second row. cmd_apply's real fix: the
+    inserted row's "Issn" is always NULL (paper_quartile() keys on
+    JournalID + RankingYear, never on Issn); the matched ISSN is recorded
+    in "ScimagoImportAudit"."MatchedIssn" instead. This exercises that
+    exact INSERT shape for two years of the same journal/ISSN and asserts
+    both succeed -- it would have caught the production UniqueViolation
+    before the fix."""
+    conn = raw_conn()
+    cur = conn.cursor()
+    matched_issn = '23065354'
+    run_id = f'{MARKER_PREFIX}-same-issn-run'
+    try:
+        cur.execute(
+            '''INSERT INTO "Journals" ("JournalName", "ISSN_Print")
+               VALUES (%s, %s) RETURNING "JournalID"''',
+            (f'{MARKER_PREFIX} same-ISSN multi-year journal', matched_issn),
+        )
+        jid = cur.fetchone()[0]
+
+        ranking_ids = []
+        for year, quartile in ((2020, 'Q3'), (2025, 'Q1')):
+            cur.execute(
+                '''INSERT INTO "JournalRankings"
+                       ("JournalID", "RankingYear", "Source", "Quartile", "ImpactFactor",
+                        "Issn", "Category", "NormalizedName")
+                   VALUES (%s, %s, 'SCImago', %s, NULL, NULL, NULL, NULL)
+                   RETURNING "RankingID"''',
+                (jid, year, quartile),
+            )
+            ranking_id = cur.fetchone()[0]
+            cur.execute(
+                '''INSERT INTO "ScimagoImportAudit" ("RankingID", "RunID", "MatchedIssn")
+                   VALUES (%s, %s, %s)''',
+                (ranking_id, run_id, matched_issn),
+            )
+            ranking_ids.append(ranking_id)
+
+        cur.execute('SELECT paper_quartile(%s, 2020)', (jid,))
+        assert cur.fetchone()[0] == 'Q3'
+        cur.execute('SELECT paper_quartile(%s, 2025)', (jid,))
+        assert cur.fetchone()[0] == 'Q1'
+
+        cur.execute(
+            '''SELECT "RankingID", "MatchedIssn" FROM "ScimagoImportAudit"
+                WHERE "RunID" = %s ORDER BY "RankingID"''',
+            (run_id,),
+        )
+        audited = cur.fetchall()
+        assert [r[1] for r in audited] == [matched_issn, matched_issn], audited
+        assert [r[0] for r in audited] == ranking_ids, (audited, ranking_ids)
+    finally:
+        conn.rollback()
+        cur.close()
+        conn.close()
+    print('PASS test_two_years_same_journal_same_matched_issn_does_not_violate_unique_constraint')
+
+
 def main_integration():
     conn = raw_conn()
     cur = conn.cursor()
@@ -182,6 +283,9 @@ if __name__ == '__main__':
     test_real_sjr_file_discovery()
     test_require_audit_table_refuses_without_creating_anything()
     test_require_audit_table_passes_when_present()
+    test_require_matched_issn_column_refuses_without_creating_anything()
+    test_require_matched_issn_column_passes_when_present()
+    test_two_years_same_journal_same_matched_issn_does_not_violate_unique_constraint()
     results = main_integration()
     failed = [k for k, v in results.items() if not v]
     for k, v in results.items():
