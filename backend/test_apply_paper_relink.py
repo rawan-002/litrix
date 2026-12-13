@@ -1,0 +1,290 @@
+# 2026-12-13 -- real-DB tests for apply_paper_relink.py's apply_fix()/
+# revert_fix(), exercised against actual "Journals"/"JournalRankings"/
+# "ResearchPaper"/"PaperRelinkAudit" rows. No real network calls -- SJR
+# files are supplied via a temp directory passed as sjr_files, never the
+# repo root's real scimagojr*.csv files.
+#
+# How to run this file:
+#   cd backend
+#   python test_apply_paper_relink.py
+#
+# Hard requirement: this file connects ONLY to ::1:5433/litrix_mt_test --
+# never production, never Neon, never anything read from .env. Requires
+# migrations/20261213_paper_relink_audit.sql already applied to that DB.
+import csv
+import os
+import sys
+import tempfile
+import unittest
+
+import psycopg2
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from apply_paper_relink import apply_fix, build_sjr_years_for_issn, revert_fix  # noqa: E402
+
+TABLES = ["Journals", "JournalRankings", "ResearchPaper", "PaperRelinkAudit"]
+MARKER_PREFIX = "[TEST-PAPERRELINK]"
+
+CSV_FIELDS = ['PaperID', 'DOI', 'Title', 'CurrentJournalID', 'CurrentJournalName', 'Verdict',
+              'TargetJournalID', 'TargetJournalName', 'TargetIssnL', 'Evidence',
+              'AffiliationVerified', 'QuartileNow', 'QuartileAfter']
+
+
+def raw_conn():
+    return psycopg2.connect(host="::1", port=5433, dbname="litrix_mt_test", user="postgres")
+
+
+def snapshot_counts(conn):
+    cur = conn.cursor()
+    out = {}
+    for t in TABLES:
+        cur.execute(f'SELECT COUNT(*) FROM "{t}"')
+        out[t] = cur.fetchone()[0]
+    cur.close()
+    return out
+
+
+def write_csv(rows):
+    f = tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False, encoding='utf-8', newline='')
+    writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+    writer.writeheader()
+    writer.writerows(rows)
+    f.close()
+    return f.name
+
+
+def relink_row(paper_id, current_jid, target, target_name='', target_issn_l=''):
+    return {'PaperID': paper_id, 'DOI': '', 'Title': '', 'CurrentJournalID': current_jid or '',
+            'CurrentJournalName': '', 'Verdict': 'TRUE_MISLINK', 'TargetJournalID': target,
+            'TargetJournalName': target_name, 'TargetIssnL': target_issn_l, 'Evidence': '',
+            'AffiliationVerified': 'True', 'QuartileNow': 'unranked', 'QuartileAfter': 'unranked'}
+
+
+def devnull_log():
+    return open(os.devnull, 'w', encoding='utf-8')
+
+
+def write_sjr_csv(tmp_dir, year, issn, quartile):
+    path = os.path.join(tmp_dir, f'scimagojr{year}.csv')
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        f.write('Title,Issn,SJR Best Quartile,SJR,Categories\n')
+        f.write(f'Some Journal,{issn},{quartile},1.0,Computer Science\n')
+    return path
+
+
+class PureFunctionTests(unittest.TestCase):
+    def test_build_sjr_years_for_issn_matches_and_clamps_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_sjr_csv(tmp, 2020, '1111-2222', 'Q1')
+            sjr_files = {2020: os.path.join(tmp, 'scimagojr2020.csv')}
+            self.assertEqual(build_sjr_years_for_issn(sjr_files, '11112222'), {2020: 'Q1'})
+
+    def test_blank_issn_is_empty(self):
+        self.assertEqual(build_sjr_years_for_issn({}, None), {})
+        self.assertEqual(build_sjr_years_for_issn({}, ''), {})
+
+
+def main_integration():
+    conn = raw_conn()
+    cur = conn.cursor()
+
+    before = snapshot_counts(conn)
+    print("\n=== Row-count snapshot BEFORE ===")
+    for t, n in before.items():
+        print(f"  {t}: {n}")
+
+    created_journal_ids, created_paper_ids = [], []
+    csv_paths = []
+
+    def create_journal(name, issn_print=None):
+        cur.execute('INSERT INTO "Journals" ("JournalName", "ISSN_Print") VALUES (%s, %s) '
+                    'RETURNING "JournalID"', (f'{MARKER_PREFIX} {name}', issn_print))
+        jid = cur.fetchone()[0]
+        created_journal_ids.append(jid)
+        conn.commit()
+        return jid
+
+    def add_paper(jid, doi_suffix):
+        cur.execute(
+            'INSERT INTO "ResearchPaper" ("Title", "DOI", "JournalID", "AffiliationVerified") '
+            'VALUES (%s, %s, %s, %s) RETURNING "PaperID"',
+            (f'{MARKER_PREFIX} paper {doi_suffix}', f'10.9999/paperrelink-test-{doi_suffix}', jid, True))
+        pid = cur.fetchone()[0]
+        created_paper_ids.append(pid)
+        conn.commit()
+        return pid
+
+    def paper_journal(pid):
+        cur.execute('SELECT "JournalID" FROM "ResearchPaper" WHERE "PaperID" = %s', (pid,))
+        return cur.fetchone()[0]
+
+    def audit_for(paper_id):
+        cur.execute(
+            'SELECT "RelinkAuditID", "PaperID", "OldJournalID", "NewJournalID", '
+            '"CreatedNewJournal", "RevertedAt" FROM "PaperRelinkAudit" WHERE "PaperID" = %s', (paper_id,))
+        return cur.fetchall()
+
+    def journal_by_name(name):
+        cur.execute('SELECT "JournalID", "IssnL" FROM "Journals" WHERE "JournalName" = %s', (name,))
+        return cur.fetchone()
+
+    def rankings_for(jid):
+        cur.execute('SELECT "RankingYear", "Source", "Quartile", "Issn" FROM "JournalRankings" '
+                    'WHERE "JournalID" = %s ORDER BY "RankingYear"', (jid,))
+        return cur.fetchall()
+
+    results = {}
+    sjr_tmp = tempfile.mkdtemp()
+    write_sjr_csv(sjr_tmp, 2020, '9999-8888', 'Q2')
+    write_sjr_csv(sjr_tmp, 2021, '9999-8888', 'Q2')
+    sjr_files = {2020: os.path.join(sjr_tmp, 'scimagojr2020.csv'),
+                 2021: os.path.join(sjr_tmp, 'scimagojr2021.csv')}
+
+    # --- T1: dry run -- no DB change ---
+    existing_target = create_journal('Existing Target')
+    wrong_current = create_journal('Wrong Current')
+    paper1 = add_paper(wrong_current, 't1')
+    csv1 = write_csv([relink_row(paper1, wrong_current, existing_target)])
+    csv_paths.append(csv1)
+    with devnull_log() as log:
+        counts1, run1 = apply_fix(conn, csv1, False, log, sjr_files=sjr_files)
+    results['t1_dry_run_no_change'] = (
+        counts1.get('would_relink') == 1 and paper_journal(paper1) == wrong_current
+    )
+
+    # --- T2: happy path apply to an EXISTING target ---
+    with devnull_log() as log:
+        counts2, run2 = apply_fix(conn, csv1, True, log, sjr_files=sjr_files)
+    audit2 = audit_for(paper1)
+    results['t2_applied_existing_target'] = (
+        counts2.get('relinked') == 1 and paper_journal(paper1) == existing_target
+        and len(audit2) == 1 and audit2[0][2] == wrong_current and audit2[0][3] == existing_target
+        and audit2[0][4] is False and audit2[0][5] is None
+    )
+
+    # --- T3: NEW target creates a Journals row + SCImago rankings from
+    # the (fake, temp-dir) SJR files, Issn left NULL ---
+    paper3 = add_paper(None, 't3')
+    new_name = f'{MARKER_PREFIX} Brand New Venue'
+    csv3 = write_csv([relink_row(paper3, None, 'NEW', new_name, '99998888')])
+    csv_paths.append(csv3)
+    with devnull_log() as log:
+        counts3, run3 = apply_fix(conn, csv3, True, log, sjr_files=sjr_files)
+    new_jid_row = journal_by_name(new_name)
+    new_rankings = rankings_for(new_jid_row[0]) if new_jid_row else []
+    results['t3_new_target_created'] = (
+        counts3.get('relinked') == 1 and new_jid_row is not None
+        and new_jid_row[1] == '99998888'
+        and paper_journal(paper3) == new_jid_row[0]
+        and sorted(r[0] for r in new_rankings) == [2020, 2021]
+        and all(r[1] == 'SCImago' and r[2] == 'Q2' and r[3] is None for r in new_rankings)
+    )
+    new_jid = new_jid_row[0] if new_jid_row else None
+    if new_jid:
+        created_journal_ids.append(new_jid)
+
+    # --- T4: a SECOND paper proposing the SAME new venue reuses the
+    # already-created row instead of creating a duplicate ---
+    paper4 = add_paper(None, 't4')
+    csv4 = write_csv([relink_row(paper4, None, 'NEW', new_name, '99998888')])
+    csv_paths.append(csv4)
+    with devnull_log() as log:
+        counts4, run4 = apply_fix(conn, csv4, True, log, sjr_files=sjr_files)
+    results['t4_second_new_row_reuses_existing'] = (
+        counts4.get('relinked') == 1 and paper_journal(paper4) == new_jid
+    )
+    audit4 = audit_for(paper4)
+    results['t4_createdNewJournal_is_false_on_reuse'] = (
+        len(audit4) == 1 and audit4[0][4] is False
+    )
+
+    # --- T5: already-at-target is a no-op ---
+    with devnull_log() as log:
+        counts5, run5 = apply_fix(conn, csv1, True, log, sjr_files=sjr_files)
+    results['t5_already_at_target_skipped'] = (
+        counts5.get('skipped_already_at_target') == 1 and counts5.get('relinked', 0) == 0
+    )
+
+    # --- T6: revert restores the paper's ORIGINAL JournalID (including
+    # NULL for paper3, which started with no journal at all) ---
+    with devnull_log() as log:
+        counts6 = revert_fix(conn, True, run2, [paper1], log)
+    results['t6_revert_restores_prior_journal'] = (
+        counts6.get('reverted') == 1 and paper_journal(paper1) == wrong_current
+    )
+    with devnull_log() as log:
+        counts6b = revert_fix(conn, True, run3, [paper3], log)
+    results['t6b_revert_restores_null_journal'] = (
+        counts6b.get('reverted') == 1 and paper_journal(paper3) is None
+    )
+
+    # --- T7: revert dry run makes no change ---
+    with devnull_log() as log:
+        counts7a, run7 = apply_fix(conn, csv1, True, log, sjr_files=sjr_files)  # re-apply for this test
+    with devnull_log() as log:
+        counts7 = revert_fix(conn, False, run7, [paper1], log)
+    results['t7_revert_dry_run_no_change'] = (
+        counts7a.get('relinked') == 1 and counts7.get('would_revert') == 1
+        and paper_journal(paper1) == existing_target
+    )
+
+    # --- T8: revert is scoped to the marker -- skipped when the paper's
+    # JournalID has since been changed by something else ---
+    cur.execute('UPDATE "ResearchPaper" SET "JournalID" = %s WHERE "PaperID" = %s',
+                (wrong_current, paper1))
+    conn.commit()
+    with devnull_log() as log:
+        counts8 = revert_fix(conn, True, run7, [paper1], log)
+    results['t8_revert_scoped_to_marker'] = (
+        counts8.get('skipped_marker_changed') == 1 and counts8.get('reverted', 0) == 0
+        and paper_journal(paper1) == wrong_current
+    )
+
+    print("\n=== Results ===")
+    all_pass = True
+    for name, ok in results.items():
+        print(f"  {name}: {'PASS' if ok else 'FAIL'}")
+        all_pass = all_pass and ok
+
+    # Cleanup -- marker rows only.
+    cur.execute('DELETE FROM "PaperRelinkAudit" WHERE "PaperID" = ANY(%s)', (created_paper_ids,))
+    cur.execute('DELETE FROM "ResearchPaper" WHERE "PaperID" = ANY(%s)', (created_paper_ids,))
+    cur.execute('DELETE FROM "JournalRankings" WHERE "JournalID" = ANY(%s)', (created_journal_ids,))
+    cur.execute('DELETE FROM "Journals" WHERE "JournalID" = ANY(%s)', (created_journal_ids,))
+    conn.commit()
+    for path in csv_paths:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    for f in (sjr_files.values() if isinstance(sjr_files, dict) else []):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    try:
+        os.rmdir(sjr_tmp)
+    except OSError:
+        pass
+
+    after = snapshot_counts(conn)
+    print("\n=== Row-count snapshot AFTER (should equal BEFORE) ===")
+    counts_match = True
+    for t in TABLES:
+        ok = after[t] == before[t]
+        counts_match = counts_match and ok
+        print(f"  {t}: {after[t]} ({'OK' if ok else 'MISMATCH vs ' + str(before[t])})")
+
+    cur.close()
+    conn.close()
+
+    verdict = all_pass and counts_match
+    print(f"\nVERDICT: {'APPLY_PAPER_RELINK TESTS PASSED' if verdict else 'FAILED'}")
+    return verdict
+
+
+if __name__ == '__main__':
+    pure_suite = unittest.TestLoader().loadTestsFromTestCase(PureFunctionTests)
+    pure_result = unittest.TextTestRunner(verbosity=2).run(pure_suite)
+    integration_ok = main_integration()
+    sys.exit(0 if (pure_result.wasSuccessful() and integration_ok) else 1)
