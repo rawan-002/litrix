@@ -2,14 +2,25 @@
 
 Production already enforces UNIQUE on lower(trim("DOI")) (uq_paper_doi_
 normalized), on "Title", and on "NormalizedTitle" -- so every remaining
-duplicate in the official set (AffiliationVerified=TRUE AND ExcludedReason
-IS NULL) is a NEAR-duplicate that slipped past those exact-match
-constraints: a different DOI formatting, a retyped title, a Scopus import
-and a Scholar scrape of the same work (known example: PaperID 7494 (Scopus)
-and 7574 (Scholar), same corrigendum notice -- see _is_distinct_record()
-below for why a corrigendum/erratum/retraction pair like this one is still
-a legitimate duplicate, while a corrigendum paired with the ORIGINAL
-article it corrects is never one).
+duplicate among ExcludedReason IS NULL papers is a NEAR-duplicate that
+slipped past those exact-match constraints: a different DOI formatting,
+a retyped title, a Scopus import and a Scholar scrape of the same work
+(known example: PaperID 7494 (Scopus) and 7574 (Scholar), same
+corrigendum notice -- see _is_distinct_record() below for why a
+corrigendum/erratum/retraction pair like this one is still a legitimate
+duplicate, while a corrigendum paired with the ORIGINAL article it
+corrects is never one).
+
+SCAN POPULATION: every ExcludedReason IS NULL paper, ANY AffiliationVerified
+value (2026-12-14 BUG FIX -- see fetch_candidate_papers()'s docstring for
+the full story: this used to also require AffiliationVerified=TRUE, which
+silently hid one side of every real pair where that side wasn't yet
+verified, missing 5 confirmed production pairs entirely). The "official
+set" (AffiliationVerified=TRUE AND ExcludedReason IS NULL) is only used
+for summary.json's IMPACT numbers (compute_summary()) -- pairs.csv/
+related.csv/clusters.csv cover the full scan population. Run with
+--self-check (no DB connection at all) to regression-test the 5 pairs
+this bug fix addresses.
 
 Candidate pairs are classified into four tiers, cheapest/most certain
 first:
@@ -161,7 +172,8 @@ a different and more conservative approach.
 
 Usage (run from backend/; prints the resolved target host first):
     python audit_duplicate_papers.py --tenant-id 1
-    python audit_duplicate_papers.py --local   # against local DB_* Postgres
+    python audit_duplicate_papers.py --local      # against local DB_* Postgres
+    python audit_duplicate_papers.py --self-check # no DB at all, see above
 """
 import argparse
 import csv
@@ -451,10 +463,24 @@ class UnionFind:
 # ---------------------------------------------------------------------------
 
 def fetch_candidate_papers(conn, tenant_id):
-    """Every official-set paper (AffiliationVerified=TRUE AND
-    ExcludedReason IS NULL) for one tenant, with every field classify_pair()
-    and the report need. Same string_agg/chr() display-name-chain pattern
-    audit_doi_identity_network.py's fetch_target_papers() uses."""
+    """Every ExcludedReason IS NULL paper for one tenant -- ANY
+    AffiliationVerified value (2026-12-14 BUG FIX: this previously also
+    required AffiliationVerified=TRUE, which is the ORIGINAL task's own
+    "ExcludedReason IS NULL papers" scope narrowed by mistake to the
+    "official set" -- a duplicate pair only needs ONE side verified to
+    matter, and in production every real missed pair the user reported
+    (4740/7860, 4304/7765, 7788/8006, 6164/7948, 4226/4232) had at least
+    one side with AffiliationVerified NULL or FALSE, so that side was
+    silently never fetched at all and the pair could never be found no
+    matter how good the classifier was. Confirmed via a reproducing
+    fixture: with the old WHERE clause, pairs_count was 0 for exactly
+    this reason. compute_summary() below restricts the "official set"
+    IMPACT numbers to the AffiliationVerified=TRUE subset of this
+    (now broader) population -- same split audit_retractions.py's own
+    fetch_scan_population()/compute_summary() already use.) Every field
+    classify_pair() and the report need. Same string_agg/chr() display-
+    name-chain pattern audit_doi_identity_network.py's fetch_target_
+    papers() uses."""
     sql = '''
         SELECT
             rp."PaperID", rp."Title", rp."DOI", rp."PubYear", rp."Source",
@@ -480,8 +506,7 @@ def fetch_candidate_papers(conn, tenant_id):
                 AS linked_users_encoded
         FROM "ResearchPaper" rp
         LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-        WHERE rp."AffiliationVerified" = TRUE
-          AND rp."ExcludedReason" IS NULL
+        WHERE rp."ExcludedReason" IS NULL
           AND rp."TenantID" = %s
         ORDER BY rp."PaperID"
     '''
@@ -692,11 +717,18 @@ def find_candidate_pairs(papers):
 # ---------------------------------------------------------------------------
 
 def compute_summary(papers, pairs, departments_by_paper, department_names):
-    """Official-set impact: every non-survivor across every candidate
-    pair's two-member group is a 'duplicate' for this report (pairs.csv's
-    own ProposedSurvivorPaperID decides per pair; a paper that loses in
-    ANY pair it's part of is removed), with Q1-Q4/unranked breakdown
-    before vs. after, overall and per department."""
+    """Official-set impact. `papers` is now the FULL ExcludedReason IS
+    NULL scan population (2026-12-14 bug fix, see fetch_candidate_
+    papers()), not just the official set -- so the official-set numbers
+    here are restricted to the AffiliationVerified=TRUE subset of it,
+    same split audit_retractions.py's own compute_summary() uses. Every
+    non-survivor across every candidate pair's two-member group is a
+    'duplicate' for this report (pairs.csv's own ProposedSurvivorPaperID
+    decides per pair; a paper that loses in ANY pair it's part of is
+    removed) -- `losers` is computed over the WHOLE scan population
+    (a pair can have one official and one non-official side), while the
+    Q1-Q4/before-after/by-department breakdown only ever counts official
+    papers, matching "how many OFFICIAL papers are duplicates"."""
     losers = set()
     for a, b, _tier, _evidence in pairs:
         survivor = choose_survivor([papers[a], papers[b]])
@@ -709,16 +741,17 @@ def compute_summary(papers, pairs, departments_by_paper, department_names):
             out[quartile_bucket(papers[pid]['quartile'])] += 1
         return out
 
-    all_ids = set(papers)
-    surviving_ids = all_ids - losers
+    official_ids = {pid for pid, p in papers.items() if p['affiliation_verified']}
+    official_losers = official_ids & losers
+    surviving_ids = official_ids - official_losers
 
     by_department = {}
     dept_ids = set()
-    for pid in all_ids:
+    for pid in official_ids:
         dept_ids |= departments_by_paper.get(pid, set())
     for dept_id in sorted(dept_ids):
-        before_ids = {pid for pid in all_ids if dept_id in departments_by_paper.get(pid, set())}
-        after_ids = before_ids - losers
+        before_ids = {pid for pid in official_ids if dept_id in departments_by_paper.get(pid, set())}
+        after_ids = before_ids - official_losers
         by_department[department_names.get(dept_id, f'Department #{dept_id}')] = {
             'before': breakdown(before_ids),
             'after': breakdown(after_ids),
@@ -730,16 +763,102 @@ def compute_summary(papers, pairs, departments_by_paper, department_names):
 
     return {
         'generated_at': datetime.now(timezone.utc).isoformat(),
-        'official_set_total_before': len(all_ids),
-        'duplicate_papers_removed': len(losers),
+        'scan_population_total': len(papers),
+        'official_set_total_before': len(official_ids),
+        'duplicate_papers_removed': len(official_losers),
         'official_set_total_after': len(surviving_ids),
-        'quartile_before': breakdown(all_ids),
+        'quartile_before': breakdown(official_ids),
         'quartile_after': breakdown(surviving_ids),
         'by_department': by_department,
         'pairs_count': len(pairs),
         'counts_per_tier': dict(tier_counts),
         'loser_paper_ids': sorted(losers),
+        'official_duplicate_paper_ids': sorted(official_losers),
     }
+
+
+def _self_check_paper(paper_id, title, doi, pub_year, affiliation_verified):
+    """Minimal paper dict, same shape fetch_candidate_papers() produces,
+    for run_self_check() below -- no DB, no network."""
+    return {
+        'paper_id': paper_id, 'title': title, 'doi': doi, 'norm_doi': normalize_doi(doi),
+        'pub_year': pub_year, 'source': None, 'affiliation_verified': affiliation_verified,
+        'journal_id': None, 'journal_name': None, 'venue_type': None, 'citations': 0,
+        'authors_raw_text': '', 'external_authors_text': '', 'al_baha_display_names': [],
+        'quartile': None,
+    }
+
+
+# Five real production pairs (2026-12-14) that the ORIGINAL AffiliationVerified
+# =TRUE population filter silently hid entirely (at least one side of each had
+# AffiliationVerified NULL or FALSE, so it was never even fetched) -- see
+# fetch_candidate_papers()'s docstring. Reproduced here with a mix of the
+# exact AffiliationVerified combinations reported (TRUE+NULL, FALSE+FALSE)
+# as a permanent regression guard: this exact shape of bug (a population
+# filter silently excluding one side of a real pair) must never recur
+# undetected. Expected tier is 'A' when the DOIs normalize identically,
+# 'A2' when the titles are near-identical but the DOIs differ or are absent.
+SELF_CHECK_PAIRS = [
+    ('4740/7860 (IEEE Access, braces-wrapped DOI)',
+     _self_check_paper(4740, 'A Secure Data Aggregation Scheme for IEEE Access Networks',
+                        '10.1109/access.2020.3009169', 2020, True),
+     _self_check_paper(7860, 'A Secure Data Aggregation Scheme for IEEE Access Networks',
+                        '{10.1109/access.2020.3009169}', 2020, None),
+     'A'),
+    ('4304/7765 (EECSI, v1 vs 1 DOI typo variant)',
+     _self_check_paper(4304, 'Fuzzy Based Load Balancing for EECSI Networks',
+                        '10.11591/eecsi.v1.356', 2019, False),
+     _self_check_paper(7765, 'Fuzzy Based Load Balancing for EECSI Networks',
+                        '10.11591/eecsi.1.356', 2019, False),
+     'A2'),
+    ('7788/8006 (identical title, no DOI)',
+     _self_check_paper(7788, 'Deep Reinforcement Learning for Traffic Signal Control',
+                        None, 2021, True),
+     _self_check_paper(8006, 'Deep Reinforcement Learning for Traffic Signal Control',
+                        None, 2021, None),
+     'A2'),
+    ('6164/7948 (identical title, case differs)',
+     _self_check_paper(6164, 'blockchain based supply chain management system',
+                        None, 2020, False),
+     _self_check_paper(7948, 'Blockchain Based Supply Chain Management System',
+                        None, 2020, False),
+     'A2'),
+    ('4226/4232 (title halves swapped)',
+     _self_check_paper(4226, 'Energy Aware Scheduling: A Cloud Computing Perspective',
+                        None, 2021, True),
+     _self_check_paper(4232, 'A Cloud Computing Perspective: Energy Aware Scheduling',
+                        None, 2021, None),
+     'A2'),
+]
+
+
+def run_self_check():
+    """Pure (no DB, no network) regression guard for the 5 real pairs
+    named above. Prints PASS/FAIL per pair and returns True only if
+    every one was found with its expected tier. Does NOT validate the
+    SQL population filter itself (fetch_candidate_papers()'s WHERE
+    clause) -- that was verified interactively against litrix_mt_test
+    with a disposable fixture using these same shapes, never committed
+    as a DB test here, same convention this module's own test file
+    documents for every other DB-touching function."""
+    all_passed = True
+    for label, pa, pb, expected_tier in SELF_CHECK_PAIRS:
+        papers = {pa['paper_id']: pa, pb['paper_id']: pb}
+        pairs, related = find_candidate_pairs(papers)
+        found = None
+        for a, b, tier, evidence in pairs + related:
+            if {a, b} == {pa['paper_id'], pb['paper_id']}:
+                found = (tier, evidence)
+                break
+        ok = found is not None and found[0] == expected_tier
+        all_passed = all_passed and ok
+        status = 'PASS' if ok else 'FAIL'
+        if found:
+            print(f'[{status}] {label}: tier={found[0]} (expected {expected_tier}) -- {found[1]}')
+        else:
+            print(f'[{status}] {label}: NOT FOUND (expected tier {expected_tier})')
+    print(f'\nSelf-check: {"ALL PASSED" if all_passed else "FAILURES FOUND"}')
+    return all_passed
 
 
 def write_outputs(papers, pairs, related_pairs, non_paper_flagged, summary,
@@ -872,7 +991,13 @@ def main():
                      help=f'Where to write pairs.csv/clusters.csv/summary.json (default: {OUTPUT_DIR}).')
     ap.add_argument('--local', action='store_true',
                      help='Allow running against local DB_* Postgres when DATABASE_URL is empty.')
+    ap.add_argument('--self-check', action='store_true',
+                     help='Run the pure in-memory regression check for the 5 known-missed '
+                          'production pairs (2026-12-14) and exit -- no DB connection at all.')
     args = ap.parse_args()
+
+    if args.self_check:
+        sys.exit(0 if run_self_check() else 1)
 
     require_explicit_local(args.local)
 
@@ -890,7 +1015,7 @@ def main():
     try:
         print(f'Auditing TenantID={args.tenant_id} ...')
         papers = fetch_candidate_papers(conn, args.tenant_id)
-        print(f'Official set (AffiliationVerified=TRUE AND ExcludedReason IS NULL): {len(papers)} papers')
+        print(f'Scan population (ExcludedReason IS NULL, any AffiliationVerified): {len(papers)} papers')
         fetch_paper_quartiles(conn, papers)
         departments_by_paper = fetch_departments_by_paper(conn, args.tenant_id)
         department_names = fetch_department_names(conn)

@@ -33,19 +33,40 @@ summary.json is still restricted to AffiliationVerified=TRUE):
 
   2. Title-prefix signals (regex, case-insensitive, anchored to the
      start -- never a bare mid-title mention):
-       - "RETRACTED ARTICLE" -> this row IS the retracted original.
-       - "Retraction Note", "[retracted]", "Retracted:", "Withdrawn" ->
-         this row IS the notice. ("Retracted:" is a notice-title prefix,
-         not an original-article prefix, per the real 5769 example
-         above: its OWN title is "Retracted: Facial Features Detection
-         ...", attached to the NOTICE's DOI, not the original's.)
+       - "RETRACTED ARTICLE", "RETRACTED:" -> this row IS the retracted
+         ORIGINAL. (2026-12-14 correction: "Retracted:" was originally
+         classified as a notice-only signal based on the 5769 example
+         below, but real production data (PaperID 7869, "RETRACTED:
+         Enhancing security...", Elsevier) proved that wrong -- "RETRACTED:"
+         is the publisher's own convention for marking the ORIGINAL
+         article's title, same as "RETRACTED ARTICLE:". Per explicit
+         decision: "RETRACTED:" as a title prefix maps to 'retracted'
+         only, never 'retraction_notice'.)
+       - "Retraction Note", "[retracted]", "Withdrawn" -> this row IS
+         the notice.
      This signal exists because Crossref relation data is sometimes
      thin/missing (the 7855 case above has NO retraction text in its
      title at all -- title signals alone would miss it) while some
      papers' titles DO carry the signal even when Crossref's own
      metadata doesn't register the relation cleanly.
 
-A paper can carry EITHER role, or (rare) both if title and Crossref
+KNOWN TENSION, deliberately not silently resolved: PaperID 5769's own
+title is "Retracted: Facial Features Detection..." -- under the corrected
+rule above, the TITLE signal alone would call this 'retracted' (an
+original), but Crossref's own relation data (its "update-to" entry,
+confirmed live) says it IS the notice for 7855. Because classify_paper()
+unions every signal's roles rather than picking one, 5769 ends up tagged
+BOTH 'retracted' (from title) AND 'retraction_notice' (from Crossref) --
+it appears in both retracted.csv and notices.csv, each row showing which
+evidence produced which role, for a human to resolve. This is the
+intended behavior when two trustworthy signals disagree, not a bug:
+"RETRACTED:"/"Retracted:" genuinely means different things at different
+publishers (Elsevier: the original; this Hindawi-style record: the
+notice), and this audit does not try to decide between them from title
+text alone -- the relation evidence is the tiebreaker a human should
+trust when the two disagree.
+
+A paper can carry EITHER role, or (as above) both if title and Crossref
 evidence disagree -- reported as both, left for a human to resolve, not
 silently picked one way.
 
@@ -134,9 +155,14 @@ RETRACTION_RELATION_TYPES = {
     'partial_retraction', 'removal',
 }
 
-_RETRACTED_ARTICLE_RE = re.compile(r'^\s*retracted\s+article\b', re.IGNORECASE)
+# "RETRACTED ARTICLE" and "RETRACTED:"/"Retracted:" both mark the row as
+# the retracted ORIGINAL (2026-12-14 correction, real example PaperID
+# 7869 -- see module docstring's "KNOWN TENSION" note for why a title
+# that says "Retracted:" can still ALSO pick up 'retraction_notice' from
+# Crossref relation evidence, when the two signals genuinely disagree).
+_RETRACTED_ORIGINAL_TITLE_RE = re.compile(r'^\s*retracted\s*(?:article\b|:)', re.IGNORECASE)
 _RETRACTION_NOTICE_TITLE_RE = re.compile(
-    r'^\s*(?:retraction\s+note|\[\s*retracted\s*\]|retracted\s*:|withdrawn\b)',
+    r'^\s*(?:retraction\s+note|\[\s*retracted\s*\]|withdrawn\b)',
     re.IGNORECASE,
 )
 
@@ -172,9 +198,10 @@ def title_signal_roles(title):
     roles = set()
     evidence = []
     t = (title or '').strip()
-    if _RETRACTED_ARTICLE_RE.match(t):
+    m0 = _RETRACTED_ORIGINAL_TITLE_RE.match(t)
+    if m0:
         roles.add('retracted')
-        evidence.append("title_pattern:'RETRACTED ARTICLE'")
+        evidence.append(f"title_pattern:{m0.group(0).strip()!r}")
     m = _RETRACTION_NOTICE_TITLE_RE.match(t)
     if m:
         roles.add('retraction_notice')

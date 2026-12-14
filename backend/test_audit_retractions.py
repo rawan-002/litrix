@@ -51,12 +51,21 @@ class TitleSignalRolesTests(unittest.TestCase):
         roles, _ = title_signal_roles('[retracted] Facial Features Detection System')
         self.assertEqual(roles, {'retraction_notice'})
 
-    def test_retracted_colon_prefix_is_a_notice_not_an_original(self):
-        # Real example: PaperID 5769's own title is "Retracted: Facial
-        # Features Detection..." -- attached to the NOTICE's DOI, not
-        # the original's.
+    def test_retracted_colon_prefix_is_the_original_not_a_notice(self):
+        # 2026-12-14 correction, real example: PaperID 7869 ("RETRACTED:
+        # Enhancing security...", Elsevier) is the retracted ORIGINAL,
+        # not a notice -- "RETRACTED:"/"Retracted:" maps to 'retracted'
+        # only. (PaperID 5769, "Retracted: Facial Features Detection...",
+        # is a real Hindawi-style counterexample where this title-only
+        # signal is wrong -- Crossref relation evidence there supplies
+        # the correct 'retraction_notice' role too; see classify_paper()
+        # 's own "both roles" test below for that combined shape.)
         roles, _ = title_signal_roles('Retracted: Facial Features Detection System')
-        self.assertEqual(roles, {'retraction_notice'})
+        self.assertEqual(roles, {'retracted'})
+
+    def test_retracted_article_colon_variant(self):
+        roles, _ = title_signal_roles('RETRACTED: Enhancing security in cloud computing')
+        self.assertEqual(roles, {'retracted'})
 
     def test_withdrawn_prefix(self):
         roles, _ = title_signal_roles('Withdrawn: A Study of Something')
@@ -123,7 +132,10 @@ class ClassifyPaperTests(unittest.TestCase):
         self.assertEqual(len(evidence), 1)
 
     def test_both_kinds_of_evidence_combine(self):
-        p = make_paper(1, 'Retracted: Something')
+        # Agreeing signals (both say 'retraction_notice') -> one role,
+        # two pieces of evidence. Contrast with test_disagreeing_signals_
+        # produce_both_roles() below, where the two signals disagree.
+        p = make_paper(1, 'Retraction Note: Something')
         relations = {'updated_by': [], 'update_to': [{'doi': '10.1/orig', 'type': 'retraction', 'source': 'publisher'}]}
         roles, evidence = classify_paper(p, relations)
         self.assertEqual(roles, {'retraction_notice'})
@@ -134,6 +146,18 @@ class ClassifyPaperTests(unittest.TestCase):
         roles, evidence = classify_paper(p, None)
         self.assertEqual(roles, set())
         self.assertEqual(evidence, [])
+
+    def test_disagreeing_signals_produce_both_roles(self):
+        # Real shape, PaperID 5769: title says "Retracted:" (-> 'retracted'
+        # under the corrected title rule) but Crossref's own "update-to"
+        # relation says this row IS the notice for another paper (->
+        # 'retraction_notice'). Both roles are kept, not silently
+        # resolved -- see module docstring's "KNOWN TENSION" note.
+        p = make_paper(1, 'Retracted: Facial Features Detection System')
+        relations = {'updated_by': [], 'update_to': [{'doi': '10.1155/2022/3941049', 'type': 'retraction', 'source': 'retraction-watch'}]}
+        roles, evidence = classify_paper(p, relations)
+        self.assertEqual(roles, {'retracted', 'retraction_notice'})
+        self.assertEqual(len(evidence), 2)
 
 
 class QuartileBucketTests(unittest.TestCase):

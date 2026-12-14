@@ -20,10 +20,12 @@ from audit_duplicate_papers import (  # noqa: E402
     UnionFind,
     choose_survivor,
     classify_pair,
+    compute_summary,
     is_distinct_record,
     is_related_not_duplicate,
     pair_is_blocked,
     quartile_bucket,
+    run_self_check,
     shared_al_baha_authors,
     title_prefix_or_suffix,
     venue_class,
@@ -343,6 +345,42 @@ class UnionFindTests(unittest.TestCase):
         groups = {frozenset(g) for g in uf.groups()}
         self.assertIn(frozenset({1, 2}), groups)
         self.assertIn(frozenset({3}), groups)
+
+
+class RunSelfCheckTests(unittest.TestCase):
+    def test_all_five_known_pairs_pass(self):
+        # Permanent regression guard for the 2026-12-14 population-filter
+        # bug: 5 real production pairs were silently hidden because at
+        # least one side of each had AffiliationVerified NULL/FALSE and
+        # the old WHERE clause required TRUE.
+        self.assertTrue(run_self_check())
+
+
+class ComputeSummaryOfficialSetScopeTests(unittest.TestCase):
+    def test_only_affiliation_verified_true_counted_as_official(self):
+        # The scan population is now broader than the official set
+        # (2026-12-14 fix) -- compute_summary() must still restrict its
+        # official-set impact numbers to AffiliationVerified=TRUE.
+        a = make_paper(1, 'Some Title', doi='10.1234/x', affiliation_verified=True)
+        b = make_paper(2, 'Some Title', doi='10.1234/x', affiliation_verified=None)
+        papers = {1: a, 2: b}
+        summary = compute_summary(papers, [(1, 2, 'A', 'same DOI')], {}, {})
+        self.assertEqual(summary['scan_population_total'], 2)
+        self.assertEqual(summary['official_set_total_before'], 1)  # only paper 1
+        # paper 2 (unverified) is the loser (survivor_score prefers
+        # affiliation_verified=True) -- not an OFFICIAL duplicate.
+        self.assertEqual(summary['duplicate_papers_removed'], 0)
+        self.assertEqual(summary['official_duplicate_paper_ids'], [])
+        self.assertEqual(summary['loser_paper_ids'], [2])
+
+    def test_official_loser_counted_when_both_sides_verified(self):
+        a = make_paper(1, 'Some Title', doi='10.1234/x', affiliation_verified=True, citations=10)
+        b = make_paper(2, 'Some Title', doi='10.1234/x', affiliation_verified=True, citations=5)
+        papers = {1: a, 2: b}
+        summary = compute_summary(papers, [(1, 2, 'A', 'same DOI')], {}, {})
+        self.assertEqual(summary['official_set_total_before'], 2)
+        self.assertEqual(summary['duplicate_papers_removed'], 1)
+        self.assertEqual(summary['official_duplicate_paper_ids'], [2])
 
 
 if __name__ == '__main__':
