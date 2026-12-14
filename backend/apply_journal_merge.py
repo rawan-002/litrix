@@ -17,6 +17,21 @@ per non-survivor member -- see audit_venue_relink.py's plan_merge()):
      NEVER deletes a "Journals" row -- every paper/ranking/rename that
      still names the member JournalID elsewhere stays resolvable.
 
+2026-12-13 fix: production has an "ISSN_Mapping" table (ISSN -> RankingID,
+used by scrapers/scholar.py as a journal-resolution-by-ISSN fallback) whose
+FK ("ISSN_Mapping_RankingID_fkey") blocks step 3's DELETE whenever an
+ISSN_Mapping row still points at the ranking row being archived (hit 4
+times in the 2026-12-13T173613Z production run: RankingID 24230, 12876,
+21920, 20728 -- each failure individually rolled back by the existing
+per-row transaction, so no partial damage). Before archiving/deleting an
+overlapping ranking row, every "ISSN_Mapping" row pointing at it is now
+repointed to the survivor's ranking row for the same RankingYear (the
+reason it's "overlapping" in the first place is that the survivor already
+has a row for that year), in the SAME transaction, and recorded in
+"JournalMergeAudit"."RepointedIssnMappings" (migrations/20261213_journal_
+merge_audit_add_issn_mapping.sql) so --revert repoints them back to the
+member's original RankingID after its archived row is reinserted.
+
 The movable/overlapping split is NOT trusted from the CSV -- both are
 RECOMPUTED fresh from the live "JournalRankings" state under the same
 transaction that does the move/archive, since the CSV is a point-in-time
@@ -118,6 +133,27 @@ def fetch_ranking_years(cur, journal_id):
     return {r[0] for r in cur.fetchall()}
 
 
+def fetch_ranking_ids_by_year(cur, journal_id):
+    cur.execute('SELECT "RankingYear", "RankingID" FROM "JournalRankings" WHERE "JournalID" = %s',
+                (journal_id,))
+    return {r[0]: r[1] for r in cur.fetchall()}
+
+
+def repoint_issn_mappings(cur, old_ranking_id, new_ranking_id):
+    """Re-points every "ISSN_Mapping" row currently pointing at
+    `old_ranking_id` to `new_ranking_id`, so a later DELETE of
+    `old_ranking_id` from "JournalRankings" never hits
+    "ISSN_Mapping_RankingID_fkey". Returns the list of
+    {ISSN, OldRankingID, NewRankingID} dicts repointed, for the caller to
+    persist into "JournalMergeAudit" (so --revert can undo it)."""
+    cur.execute(
+        'UPDATE "ISSN_Mapping" SET "RankingID" = %s WHERE "RankingID" = %s RETURNING "ISSN"',
+        (new_ranking_id, old_ranking_id),
+    )
+    return [{'ISSN': issn, 'OldRankingID': old_ranking_id, 'NewRankingID': new_ranking_id}
+            for (issn,) in cur.fetchall()]
+
+
 def split_movable_overlapping(member_years, survivor_years):
     movable = sorted(y for y in member_years if y not in survivor_years)
     overlapping = sorted(y for y in member_years if y in survivor_years)
@@ -157,7 +193,8 @@ def apply_merge_row(conn, row, do_write, log_fh, run_id):
             return 'skipped_survivor_itself_merged'
 
         member_years = fetch_ranking_years(cur, member_id)
-        survivor_years = fetch_ranking_years(cur, survivor_id)
+        survivor_ranking_ids = fetch_ranking_ids_by_year(cur, survivor_id)
+        survivor_years = set(survivor_ranking_ids)
         movable, overlapping = split_movable_overlapping(member_years, survivor_years)
 
         cur.execute('SELECT "PaperID" FROM "ResearchPaper" WHERE "JournalID" = %s', (member_id,))
@@ -184,6 +221,7 @@ def apply_merge_row(conn, row, do_write, log_fh, run_id):
             moved_ranking_ids = [r[0] for r in cur.fetchall()]
 
         archived_rankings = []
+        repointed_issn_mappings = []
         if overlapping:
             cols = ', '.join(f'"{c}"' for c in RANKING_COLUMNS)
             cur.execute(
@@ -191,6 +229,11 @@ def apply_merge_row(conn, row, do_write, log_fh, run_id):
                 (member_id, overlapping),
             )
             archived_rankings = [dict(zip(RANKING_COLUMNS, r)) for r in cur.fetchall()]
+
+            for ranking in archived_rankings:
+                repointed_issn_mappings.extend(repoint_issn_mappings(
+                    cur, ranking['RankingID'], survivor_ranking_ids[ranking['RankingYear']]))
+
             cur.execute(
                 'DELETE FROM "JournalRankings" WHERE "JournalID" = %s AND "RankingYear" = ANY(%s)',
                 (member_id, overlapping),
@@ -202,14 +245,16 @@ def apply_merge_row(conn, row, do_write, log_fh, run_id):
         cur.execute(
             'INSERT INTO "JournalMergeAudit" '
             '("RunID", "MemberJournalID", "SurvivorJournalID", "RepointedPaperIds", '
-            '"MovedRankingIds", "ArchivedRankings") VALUES (%s, %s, %s, %s, %s, %s)',
+            '"MovedRankingIds", "ArchivedRankings", "RepointedIssnMappings") '
+            'VALUES (%s, %s, %s, %s, %s, %s, %s)',
             (run_id, member_id, survivor_id, paper_ids, moved_ranking_ids,
-             json.dumps(archived_rankings, default=str)),
+             json.dumps(archived_rankings, default=str), json.dumps(repointed_issn_mappings, default=str)),
         )
         conn.commit()
         _write_log(log_fh, memberJournalId=member_id, survivorJournalId=survivor_id,
                    action='merged', paperCount=len(paper_ids),
-                   movedRankingIds=moved_ranking_ids, archivedRankingCount=len(archived_rankings))
+                   movedRankingIds=moved_ranking_ids, archivedRankingCount=len(archived_rankings),
+                   repointedIssnMappingCount=len(repointed_issn_mappings))
         return 'merged'
     except Exception as e:
         conn.rollback()
@@ -232,7 +277,7 @@ def apply_fix(conn, csv_path, do_write, log_fh, run_id=None):
 
 def revert_merge_row(conn, audit_row, do_write, log_fh):
     (audit_id, run_id, member_id, survivor_id, repointed_paper_ids,
-     moved_ranking_ids, archived_rankings) = audit_row
+     moved_ranking_ids, archived_rankings, repointed_issn_mappings) = audit_row
     cur = conn.cursor()
     try:
         member = fetch_journal_merge_state(cur, member_id)
@@ -246,7 +291,8 @@ def revert_merge_row(conn, audit_row, do_write, log_fh):
         if not do_write:
             _write_log(log_fh, memberJournalId=member_id, auditId=audit_id, action='would_revert',
                        paperCount=len(repointed_paper_ids), movedRankingCount=len(moved_ranking_ids),
-                       archivedRankingCount=len(archived_rankings))
+                       archivedRankingCount=len(archived_rankings),
+                       repointedIssnMappingCount=len(repointed_issn_mappings))
             conn.rollback()
             return 'would_revert'
 
@@ -281,6 +327,14 @@ def revert_merge_row(conn, audit_row, do_write, log_fh):
             )
             restored_archives += 1
 
+        restored_issn_mappings = 0
+        for m in repointed_issn_mappings:
+            cur.execute(
+                'UPDATE "ISSN_Mapping" SET "RankingID" = %s WHERE "ISSN" = %s AND "RankingID" = %s',
+                (m['OldRankingID'], m['ISSN'], m['NewRankingID']),
+            )
+            restored_issn_mappings += cur.rowcount
+
         cur.execute('UPDATE "Journals" SET "MergedIntoJournalID" = NULL WHERE "JournalID" = %s',
                     (member_id,))
         cur.execute('UPDATE "JournalMergeAudit" SET "RevertedAt" = now() WHERE "MergeAuditID" = %s',
@@ -288,7 +342,7 @@ def revert_merge_row(conn, audit_row, do_write, log_fh):
         conn.commit()
         _write_log(log_fh, memberJournalId=member_id, auditId=audit_id, action='reverted',
                    revertedPapers=reverted_papers, revertedRankings=reverted_rankings,
-                   restoredArchives=restored_archives)
+                   restoredArchives=restored_archives, restoredIssnMappings=restored_issn_mappings)
         return 'reverted'
     except Exception as e:
         conn.rollback()
@@ -302,7 +356,7 @@ def revert_fix(conn, do_write, run_id, journal_ids, log_fh):
     sel = conn.cursor()
     sql = (
         'SELECT "MergeAuditID", "RunID", "MemberJournalID", "SurvivorJournalID", '
-        '"RepointedPaperIds", "MovedRankingIds", "ArchivedRankings" '
+        '"RepointedPaperIds", "MovedRankingIds", "ArchivedRankings", "RepointedIssnMappings" '
         'FROM "JournalMergeAudit" WHERE "RunID" = %s AND "RevertedAt" IS NULL'
     )
     params = [run_id]
@@ -317,6 +371,7 @@ def revert_fix(conn, do_write, run_id, journal_ids, log_fh):
     for audit_row in targets:
         audit_row = list(audit_row)
         audit_row[6] = json.loads(audit_row[6]) if isinstance(audit_row[6], str) else audit_row[6]
+        audit_row[7] = json.loads(audit_row[7]) if isinstance(audit_row[7], str) else audit_row[7]
         outcome = revert_merge_row(conn, audit_row, do_write, log_fh)
         counts[outcome] = counts.get(outcome, 0) + 1
     return counts

@@ -21,7 +21,7 @@ import psycopg2
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from apply_journal_merge import apply_fix, revert_fix  # noqa: E402
 
-TABLES = ["Journals", "JournalRankings", "ResearchPaper", "JournalMergeAudit"]
+TABLES = ["Journals", "JournalRankings", "ResearchPaper", "JournalMergeAudit", "ISSN_Mapping"]
 MARKER_PREFIX = "[TEST-JOURNALMERGE]"
 
 CSV_FIELDS = ['GroupID', 'GroupSource', 'SurvivorJournalID', 'SurvivorJournalName',
@@ -116,10 +116,22 @@ def main_integration():
         cur.execute('SELECT "JournalID" FROM "ResearchPaper" WHERE "PaperID" = %s', (pid,))
         return cur.fetchone()[0]
 
+    def ranking_id(jid, year):
+        cur.execute('SELECT "RankingID" FROM "JournalRankings" WHERE "JournalID" = %s AND "RankingYear" = %s',
+                    (jid, year))
+        r = cur.fetchone()
+        return r[0] if r else None
+
+    def issn_mapping_ranking_id(issn):
+        cur.execute('SELECT "RankingID" FROM "ISSN_Mapping" WHERE "ISSN" = %s', (issn,))
+        r = cur.fetchone()
+        return r[0] if r else None
+
     def audit_for(member_id):
         cur.execute(
             'SELECT "MergeAuditID", "RunID", "MemberJournalID", "SurvivorJournalID", '
-            '"RepointedPaperIds", "MovedRankingIds", "ArchivedRankings", "RevertedAt" '
+            '"RepointedPaperIds", "MovedRankingIds", "ArchivedRankings", "RevertedAt", '
+            '"RepointedIssnMappings" '
             'FROM "JournalMergeAudit" WHERE "MemberJournalID" = %s', (member_id,))
         return cur.fetchall()
 
@@ -225,6 +237,52 @@ def main_integration():
         and journal_state(member1) == elsewhere
     )
     cur.execute('UPDATE "Journals" SET "MergedIntoJournalID" = NULL WHERE "JournalID" = %s', (member1,))
+    conn.commit()
+
+    # --- T8: ISSN_Mapping FK regression -- the exact shape that broke the
+    # 2026-12-13 production run (RankingID 24230/12876/21920/20728 each hit
+    # "ISSN_Mapping_RankingID_fkey" on this exact DELETE). An ISSN_Mapping
+    # row points at the member's OVERLAPPING ranking row -- merge must
+    # repoint it to the survivor's same-year row instead of crashing on the
+    # DELETE, record the repoint in JournalMergeAudit, and repoint it back
+    # on revert. ---
+    survivor8 = create_journal('Survivor 8')
+    member8 = create_journal('Member 8')
+    add_ranking(survivor8, 2019, 'SCImago', 'Q1')
+    add_ranking(member8, 2019, 'Scopus', 'Q3')  # same year as survivor's -> overlap/archive
+    member8_old_ranking_id = ranking_id(member8, 2019)
+    test_issn = f'{MARKER_PREFIX}-ISSN-8'
+    cur.execute('INSERT INTO "ISSN_Mapping" ("ISSN", "RankingID") VALUES (%s, %s)',
+                (test_issn, member8_old_ranking_id))
+    conn.commit()
+
+    csv8 = write_csv([merge_row(survivor8, member8)])
+    csv_paths.append(csv8)
+    with devnull_log() as log:
+        counts8, run8 = apply_fix(conn, csv8, True, log)
+    survivor8_ranking_id = ranking_id(survivor8, 2019)
+    audit8 = audit_for(member8)
+    repointed8_raw = audit8[0][8] if audit8 else []
+    repointed8 = json.loads(repointed8_raw) if isinstance(repointed8_raw, str) else repointed8_raw
+    results['t8_merge_repoints_issn_mapping_instead_of_crashing'] = (
+        counts8.get('merged') == 1
+        and counts8.get('error', 0) == 0
+        and issn_mapping_ranking_id(test_issn) == survivor8_ranking_id
+        and len(repointed8) == 1
+        and repointed8[0]['ISSN'] == test_issn
+        and repointed8[0]['OldRankingID'] == member8_old_ranking_id
+        and repointed8[0]['NewRankingID'] == survivor8_ranking_id
+    )
+
+    with devnull_log() as log:
+        counts8r = revert_fix(conn, True, run8, [member8], log)
+    results['t8_revert_repoints_issn_mapping_back'] = (
+        counts8r.get('reverted') == 1
+        and issn_mapping_ranking_id(test_issn) == member8_old_ranking_id
+        and ranking_id(member8, 2019) == member8_old_ranking_id
+    )
+
+    cur.execute('DELETE FROM "ISSN_Mapping" WHERE "ISSN" = %s', (test_issn,))
     conn.commit()
 
     print("\n=== Results ===")
