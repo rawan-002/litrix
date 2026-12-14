@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from non_paper_filter import (  # noqa: E402
     classify_non_paper_title, matches_ieee_footer, matches_title_pattern,
-    is_known_venue_title,
+    is_known_venue_title, is_dataset_doi,
 )
 
 
@@ -146,6 +146,25 @@ class KnownVenueTitleTests(unittest.TestCase):
     def test_empty_venue_set(self):
         self.assertFalse(is_known_venue_title('Human Computer Interaction', set()))
         self.assertFalse(is_known_venue_title('Human Computer Interaction', None))
+
+
+class IsDatasetDoiTests(unittest.TestCase):
+
+    def test_mendeley_data_prefix(self):
+        self.assertTrue(is_dataset_doi('10.17632/abc123xyz.1'))
+
+    def test_zenodo_prefix(self):
+        self.assertTrue(is_dataset_doi('10.5281/zenodo.1234567'))
+
+    def test_case_and_whitespace_insensitive(self):
+        self.assertTrue(is_dataset_doi('  10.17632/ABC123.1  '))
+
+    def test_real_paper_doi_not_flagged(self):
+        self.assertFalse(is_dataset_doi('10.1109/access.2020.3009169'))
+
+    def test_none_and_empty_safe(self):
+        self.assertFalse(is_dataset_doi(None))
+        self.assertFalse(is_dataset_doi(''))
 
 
 class ClassifyNonPaperTitleTests(unittest.TestCase):

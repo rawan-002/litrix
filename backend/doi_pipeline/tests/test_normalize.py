@@ -141,6 +141,22 @@ class NormalizeDoi(unittest.TestCase):
             self.assertEqual(normalize_doi(f'10.1109/abc{suffix}'), '10.1109/abc',
                               msg=f'suffix={suffix!r}')
 
+    def test_curly_braces_stripped(self):
+        # Real production shape: PaperID 7860's stored "DOI" was the
+        # literal string "{10.1109/access.2020.3009169}" -- the leading
+        # '{' previously survived (only a trailing '}' was stripped),
+        # failing the shape check and hiding this duplicate from Tier A.
+        self.assertEqual(normalize_doi('{10.1109/access.2020.3009169}'),
+                          '10.1109/access.2020.3009169')
+
+    def test_brackets_and_parens_stripped(self):
+        self.assertEqual(normalize_doi('[10.1109/abc]'), '10.1109/abc')
+        self.assertEqual(normalize_doi('(10.1109/abc)'), '10.1109/abc')
+
+    def test_braces_around_wrapped_url_stripped(self):
+        self.assertEqual(
+            normalize_doi('{https://doi.org/10.1109/abc}'), '10.1109/abc')
+
     def test_malformed_doi_returns_none_not_a_guess(self):
         self.assertIsNone(normalize_doi('not-a-doi'))
         self.assertIsNone(normalize_doi('-'))

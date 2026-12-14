@@ -21,10 +21,12 @@ from audit_duplicate_papers import (  # noqa: E402
     choose_survivor,
     classify_pair,
     is_distinct_record,
+    is_related_not_duplicate,
     pair_is_blocked,
     quartile_bucket,
     shared_al_baha_authors,
     title_prefix_or_suffix,
+    venue_class,
 )
 
 
@@ -61,6 +63,19 @@ class IsDistinctRecordTests(unittest.TestCase):
         # concept) is not itself an errata notice -- only a leading
         # prefix is, same rule as tools/dedup_papers.py.
         self.assertFalse(is_distinct_record('A survey of erratum handling in digital libraries'))
+
+    def test_correction_notice_prefixes_match(self):
+        # Real bug, PaperID 5451: a bare "Correction:" notice slipped
+        # past the original 3-prefix guard entirely (2026-12-14 fix).
+        self.assertTrue(is_distinct_record('Correction: Some Title'))
+        self.assertTrue(is_distinct_record('Correction to: Some Title'))
+        self.assertTrue(is_distinct_record('Publisher Correction: Some Title'))
+        self.assertTrue(is_distinct_record('Author Correction: Some Title'))
+
+    def test_correction_as_a_topic_does_not_match(self):
+        # Mirrors non_paper_filter's own anchoring: discussing correction
+        # mid-title (not a leading notice prefix) must not match.
+        self.assertFalse(is_distinct_record('Error correction codes for flash memory'))
 
 
 class QuartileBucketTests(unittest.TestCase):
@@ -110,21 +125,26 @@ class ClassifyPairTests(unittest.TestCase):
         self.assertEqual(tier, 'A')
 
     def test_tier_b_one_sided_doi_high_jaccard_author_overlap(self):
-        a = make_paper(1, 'Secure Routing Protocols for VANETs', doi='10.5/x',
-                        authors_raw_text='Saad Alqithami, Hassan Khan')
-        b = make_paper(2, 'Secure Routing Protocols for VANETs:', doi=None,
-                        authors_raw_text='S Alqithami, H Khan')
+        # title_jaccard=0.909 here -- in [0.9, 0.95), i.e. above Tier B's
+        # floor but below Tier A2's 0.95 same-title floor, so this stays
+        # a Tier B (author-overlap-gated) match, not A2.
+        a = make_paper(1, 'Secure Energy Aware Clustering Routing Protocol for Large Scale Wireless Sensor Networks',
+                        doi='10.5/x', authors_raw_text='Saad Alqithami, Hassan Khan')
+        b = make_paper(2, 'Secure Energy Aware Clustering Routing for Large Scale Wireless Sensor Networks',
+                        doi=None, authors_raw_text='S Alqithami, H Khan')
         tier, evidence = classify_pair(a, b)
         self.assertEqual(tier, 'B')
         self.assertIn('one side has a DOI', evidence)
 
     def test_tier_b_rejected_when_both_sides_have_different_dois(self):
         # Spec: Tier B requires "one has DOI, other none (or both none)" --
-        # two DIFFERENT real DOIs is never Tier B even at jaccard 1.0.
-        a = make_paper(1, 'Secure Routing Protocols for VANETs', doi='10.5555/one',
-                        authors_raw_text='Saad Alqithami')
-        b = make_paper(2, 'Secure Routing Protocols for VANETs', doi='10.5555/two',
-                        authors_raw_text='S Alqithami')
+        # two DIFFERENT real DOIs is never Tier B even at jaccard=0.909
+        # (above B's 0.9 floor, below A2's 0.95 same-title floor, so this
+        # unambiguously exercises the one_sided_doi gate, not A2).
+        a = make_paper(1, 'Secure Energy Aware Clustering Routing Protocol for Large Scale Wireless Sensor Networks',
+                        doi='10.5555/one', authors_raw_text='Saad Alqithami')
+        b = make_paper(2, 'Secure Energy Aware Clustering Routing for Large Scale Wireless Sensor Networks',
+                        doi='10.5555/two', authors_raw_text='S Alqithami')
         tier, _ = classify_pair(a, b) or (None, None)
         self.assertNotEqual(tier, 'B')
 
@@ -136,11 +156,40 @@ class ClassifyPairTests(unittest.TestCase):
         tier, _ = classify_pair(a, b)
         self.assertEqual(tier, 'C')
 
-    def test_no_match_without_author_overlap(self):
+    def test_no_match_without_author_overlap_below_a2_floor(self):
+        # title_jaccard=0.857 here -- inside the Tier C band but below
+        # A2's 0.95 same-title floor, so author overlap still gates it.
+        a = make_paper(1, 'Fuzzy logic routing for ad hoc networks', doi=None,
+                        authors_raw_text='Saad Alqithami')
+        b = make_paper(2, 'Fuzzy logic based routing for mobile ad hoc networks', doi=None,
+                        authors_raw_text='Totally Different Person')
+        self.assertIsNone(classify_pair(a, b))
+
+    def test_identical_title_matches_a2_even_without_author_overlap(self):
+        # The flip side of the above: an EXACT title match (jaccard=1.0)
+        # clears the A2 floor and needs no author evidence at all -- the
+        # 2026-12-14 recall fix (task 2b): author-name formatting often
+        # differs across scrape sources for the same real paper.
         a = make_paper(1, 'Deep Learning for Edge Devices', doi=None,
                         authors_raw_text='Saad Alqithami')
         b = make_paper(2, 'Deep Learning for Edge Devices', doi=None,
                         authors_raw_text='Totally Different Person')
+        tier, evidence = classify_pair(a, b)
+        self.assertEqual(tier, 'A2')
+        self.assertIn('no author evidence required', evidence)
+
+    def test_a2_title_halves_swapped(self):
+        # Real example shape (PaperID 4226/4232): the two halves of the
+        # title are swapped -- title_token_jaccard() operates on a SET,
+        # so word order never affects the score.
+        a = make_paper(1, 'Energy Efficient Routing: A Survey of Wireless Sensor Networks', doi=None)
+        b = make_paper(2, 'A Survey of Wireless Sensor Networks: Energy Efficient Routing', doi=None)
+        tier, _ = classify_pair(a, b)
+        self.assertEqual(tier, 'A2')
+
+    def test_a2_still_requires_year_within_one(self):
+        a = make_paper(1, 'Deep Learning for Edge Devices', pub_year=2018)
+        b = make_paper(2, 'Deep Learning for Edge Devices', pub_year=2022)
         self.assertIsNone(classify_pair(a, b))
 
     def test_no_match_when_year_gap_exceeds_one(self):
@@ -181,6 +230,50 @@ class PairIsBlockedTests(unittest.TestCase):
         a = make_paper(1, 'Some Title')
         b = make_paper(2, 'Some Other Title')
         self.assertFalse(pair_is_blocked(a, b))
+
+    def test_correction_notice_vs_original_is_blocked(self):
+        # Real bug, PaperID 5451: a bare "Correction:" notice was not
+        # blocked against its own original article before this fix.
+        original = make_paper(1, 'Some Title About Clustering')
+        correction = make_paper(2, 'Correction: Some Title About Clustering')
+        self.assertTrue(pair_is_blocked(original, correction))
+
+
+class VenueClassTests(unittest.TestCase):
+    def test_conference_variants(self):
+        self.assertEqual(venue_class(make_paper(1, 'A', venue_type='Conference')), 'Conference')
+        self.assertEqual(venue_class(make_paper(1, 'A', venue_type='Conference Paper')), 'Conference')
+
+    def test_journal_default(self):
+        self.assertEqual(venue_class(make_paper(1, 'A', venue_type='Journal')), 'Journal')
+        self.assertEqual(venue_class(make_paper(1, 'A', venue_type=None)), 'Journal')
+
+    def test_other_bucket(self):
+        for vt in ('Book', 'BookChapter', 'Preprint'):
+            self.assertEqual(venue_class(make_paper(1, 'A', venue_type=vt)), 'Other')
+
+
+class IsRelatedNotDuplicateTests(unittest.TestCase):
+    def test_conference_vs_journal_different_dois_is_related(self):
+        a = make_paper(1, 'A', doi='10.1109/conf', venue_type='Conference')
+        b = make_paper(2, 'B', doi='10.1109/journal', venue_type='Journal')
+        self.assertTrue(is_related_not_duplicate(a, b, 'C'))
+
+    def test_tier_a_never_downgraded_to_related(self):
+        a = make_paper(1, 'A', doi='10.1109/conf', venue_type='Conference')
+        b = make_paper(2, 'B', doi='10.1109/journal', venue_type='Journal')
+        self.assertFalse(is_related_not_duplicate(a, b, 'A'))
+        self.assertFalse(is_related_not_duplicate(a, b, 'A2'))
+
+    def test_same_venue_class_not_related(self):
+        a = make_paper(1, 'A', doi='10.1109/one', venue_type='Journal')
+        b = make_paper(2, 'B', doi='10.1109/two', venue_type='Journal')
+        self.assertFalse(is_related_not_duplicate(a, b, 'C'))
+
+    def test_one_sided_doi_not_related(self):
+        a = make_paper(1, 'A', doi='10.1109/conf', venue_type='Conference')
+        b = make_paper(2, 'B', doi=None, venue_type='Journal')
+        self.assertFalse(is_related_not_duplicate(a, b, 'B'))
 
 
 class ChooseSurvivorTests(unittest.TestCase):

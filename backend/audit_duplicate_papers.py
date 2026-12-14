@@ -11,36 +11,74 @@ below for why a corrigendum/erratum/retraction pair like this one is still
 a legitimate duplicate, while a corrigendum paired with the ORIGINAL
 article it corrects is never one).
 
-Candidate pairs are classified into three tiers, cheapest/most certain
+Candidate pairs are classified into four tiers, cheapest/most certain
 first:
 
   A) same DOI after full normalization (doi_pipeline.normalize.normalize_
-     doi() -- strips the https://doi.org/ | dx.doi.org | "doi:" wrapper,
-     trailing punctuation, lowercases; the same canonicalization
-     production's uq_paper_doi_normalized constraint intends, per that
-     function's own docstring) -- CERTAIN.
+     doi() -- strips surrounding whitespace/quotes/brackets/braces/
+     parens, the https://doi.org/ | dx.doi.org | "doi:" wrapper, trailing
+     punctuation, lowercases; the same canonicalization production's
+     uq_paper_doi_normalized constraint intends, per that function's own
+     docstring) -- CERTAIN.
+
+  A2) near-identical title (doi_pipeline.normalize.title_token_jaccard
+     >= 0.95 -- a token SET comparison, so a title whose two halves are
+     swapped scores no differently than an exact match; "token-set
+     equality" is just the jaccard==1.0 case, already inside this
+     threshold), same year +-1, NO author evidence required -- CERTAIN.
+     Added 2026-12-14 (task 2b) after real near-duplicates were missed
+     because their author-name formatting differed too much ACROSS
+     scrape sources (Scholar vs Scopus vs OpenAlex) to pass the author-
+     overlap gate Tiers B/C both still require -- a near-identical title
+     is strong enough evidence on its own. Found via a dedicated title-
+     token blocking index (build_title_token_index()), not the author-
+     surname index, specifically so a pair with no usable author overlap
+     can still be discovered at all.
 
   B) one side has a DOI, the other none (or neither has one), title token
-     Jaccard >= 0.9 (doi_pipeline.normalize.title_token_jaccard, the
-     project's own established title-similarity metric -- preferred over
-     SequenceMatcher per that function's docstring), PubYear within 1,
-     AND author overlap (doi_pipeline.identity_match.author_name_lists_
-     overlap(), surname + first-initial) -- LIKELY.
+     Jaccard >= 0.9, PubYear within 1, AND author overlap (doi_pipeline.
+     identity_match.author_name_lists_overlap(), surname + first-initial)
+     -- LIKELY.
 
   C) title Jaccard in [0.8, 0.9), or one (normalized) title is a prefix/
      suffix of the other (a subtitle difference), same year +-1, author
      overlap -- REVIEW.
 
+A Tier B/C pair is reclassified out of "duplicate" entirely into a
+separate RELATED bucket (related.csv, task 2c) when both sides have a
+DOI, the two DOIs are DIFFERENT, and the two papers' venue class differs
+(Conference vs Journal, via venue_class()/is_related_not_duplicate()) --
+e.g. a conference paper later extended into a journal article. Tier A/A2
+pairs are never reclassified this way. BOTH papers in a RELATED pair
+still count toward the official set -- this is explicitly NOT a
+duplicate-removal signal, just a separate, reviewable observation. Known
+limitation (not special-cased, see is_related_not_duplicate()'s own
+docstring): this mechanical rule cannot distinguish that shape from a
+conference POSTER/abstract of a full journal paper, which IS still a
+duplicate -- a human must confirm every related.csv row.
+
+A paper whose normalized DOI's registrant prefix is a dataset/code
+repository rather than a publisher (non_paper_filter.is_dataset_doi() --
+10.17632 Mendeley Data, 10.5281 Zenodo; found via PaperID 7934,
+"Replication Package for ...") is flagged to non_paper_flagged.csv and
+excluded from the candidate pool entirely -- pairing a dataset against a
+real paper is meaningless and would only produce noise.
+
 Two pairs are NEVER candidates, regardless of tier, even though the
 population this audit reads (ExcludedReason IS NULL) should already
 exclude most of them -- defensive, per the task:
-  - exactly one side's title matches the erratum/corrigendum/retraction
-    pattern (non_paper_filter.TITLE_PATTERN_RE's errata/corrigenda leg,
-    plus "retraction", the same three-prefix set tools/dedup_papers.py's
+  - exactly one side's title matches the erratum/corrigendum/retraction/
+    correction-notice pattern (_DISTINCT_RECORD_RE: non_paper_filter.
+    TITLE_PATTERN_RE's errata/corrigenda AND correction-notice legs,
+    plus "retraction", the same prefix set tools/dedup_papers.py's
     _DISTINCT_RECORD_PREFIXES already uses) and the other does not -- that
     is the "corrigendum paired with its original article" shape, never a
     duplicate. BOTH sides matching (the 7494/7574 shape: two copies of the
-    SAME corrigendum notice) is fine and proceeds to normal tiering.
+    SAME corrigendum notice) is fine and proceeds to normal tiering. The
+    "correction" leg was added 2026-12-14 after PaperID 5451 (a bare
+    "Correction:" notice) slipped past the original 3-prefix guard
+    entirely and surfaced as an unresolved duplicate candidate against
+    its own original article instead of being blocked outright.
   - exactly one side's VenueType (COALESCE(rp.VenueType, j.VenueType), the
     same precedence 20260617_views_prefer_paper_venuetype.sql established)
     is 'Preprint' and the other is not -- the "preprint paired with its
@@ -55,8 +93,15 @@ human reviewer's benefit, via the same display-name chain audit_doi_
 identity_network.py's fetch_target_papers() uses (analytics.display_name).
 
 Outputs under reports/duplicate_audit_2026-12-14/ (or --output-dir):
-  pairs.csv     one row per candidate pair.
-  clusters.csv  transitive-closure groups over every pair (any tier) via
+  pairs.csv     one row per duplicate-candidate pair (Tier A/A2/B/C,
+                excluding anything reclassified RELATED -- see above).
+  related.csv   Tier B/C pairs reclassified RELATED (task 2c) -- NOT
+                duplicates, both papers still count; needs human review
+                (see is_related_not_duplicate()'s known limitation).
+  non_paper_flagged.csv  official-set rows flagged as a dataset/code DOI
+                (non_paper_filter.is_dataset_doi()) -- excluded from the
+                candidate pool entirely, listed here for awareness.
+  clusters.csv  transitive-closure groups over every pairs.csv pair via
                 plain union-find -- NOT the order-invariant "Evidence-
                 Based Equivalence Classes" design the phase-5 clustering
                 research (reports/Litrix_Duplicate_Clustering_Final_
@@ -122,6 +167,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -133,9 +179,10 @@ import psycopg2  # noqa: E402
 from psycopg2.extras import RealDictCursor  # noqa: E402
 
 from litrix_db import db, guard_host, require_explicit_local, resolve_host, setup_utf8_stdout  # noqa: E402
-from doi_pipeline.normalize import normalize_doi, normalize_title, title_token_jaccard  # noqa: E402
+from doi_pipeline.normalize import normalize_doi, normalize_title, title_token_jaccard, title_tokens  # noqa: E402
 from doi_pipeline.identity_match import author_name_lists_overlap, split_author_list, parse_name_candidates  # noqa: E402
 from analytics.display_name import decode_linked_user_display_names  # noqa: E402
+from non_paper_filter import is_dataset_doi  # noqa: E402
 
 setup_utf8_stdout()
 
@@ -143,17 +190,37 @@ OUTPUT_DIR = os.path.join('reports', 'duplicate_audit_2026-12-14')
 
 QUARTILE_KEYS = ('Q1', 'Q2', 'Q3', 'Q4', 'unranked', 'other')
 
+TITLE_JACCARD_SAME_TITLE_MIN = 0.95  # Tier A2 -- see classify_pair()
 TITLE_JACCARD_TIER_B_MIN = 0.9
 TITLE_JACCARD_TIER_C_MIN = 0.8
 YEAR_DIFF_MAX = 1
 
-# Same three prefixes tools/dedup_papers.py's _DISTINCT_RECORD_PREFIXES
-# uses (errata/corrigenda phrasing per non_paper_filter.TITLE_PATTERN_RE,
+# A title-token-index blocking bucket this large is too generic a word to
+# usefully narrow candidates (a real >=0.95-Jaccard match needs almost
+# every token shared, which a huge bucket can't deliver cheaply) -- skip
+# it rather than pay O(bucket^2) on it. Not expected to trigger at this
+# audit's ~1000-paper scale; a defensive cap, not a tuned value.
+MAX_TITLE_BLOCK_BUCKET_SIZE = 40
+
+# Same prefix set tools/dedup_papers.py's _DISTINCT_RECORD_PREFIXES uses
+# (errata/corrigenda phrasing per non_paper_filter.TITLE_PATTERN_RE,
 # "retraction" is that module's own addition since it is "a formally
-# distinct record type with its own handling", per its docstring). Kept
-# as a local copy (not an import of a private tools.dedup_papers name)
-# since both modules independently need just this one small constant.
-_DISTINCT_RECORD_PREFIXES = ('corrigendum', 'erratum', 'retraction')
+# distinct record type with its own handling", per its docstring), PLUS
+# non_paper_filter.TITLE_PATTERN_RE's own "Correction:"/"Correction
+# to:"/"Publisher Correction"/"Author Correction" clause (added here
+# 2026-12-14, after PaperID 5451 -- a bare "Correction:" notice -- slipped
+# past this guard entirely and surfaced as an unresolved duplicate
+# candidate against its original article instead of being blocked
+# outright). Kept as a local copy (not an import of a private tools.
+# dedup_papers name, nor of non_paper_filter.TITLE_PATTERN_RE itself,
+# which also matches unrelated junk-row signals like "committee"/
+# "editorial board" that have no "original article" to guard against here)
+# since this module only needs the "notice about one other paper" subset.
+_DISTINCT_RECORD_RE = re.compile(
+    r'^\s*(?:corrigendum|erratum|retraction|'
+    r'correction\s*(?:to\b|:)|publisher\s+correction\b|author\s+correction\b)',
+    re.IGNORECASE,
+)
 
 PREFERRED_SOURCES = {'Scopus', 'OpenAlex'}
 
@@ -163,11 +230,13 @@ PREFERRED_SOURCES = {'Scopus', 'OpenAlex'}
 # ---------------------------------------------------------------------------
 
 def is_distinct_record(title):
-    """True if `title` (trimmed, lowercased) STARTS WITH 'corrigendum',
-    'erratum', or 'retraction' -- same rule and prefix set as tools/
-    dedup_papers.py's _is_distinct_record()."""
-    t = (title or '').strip().lower()
-    return any(t.startswith(p) for p in _DISTINCT_RECORD_PREFIXES)
+    """True if `title` (trimmed) starts with 'corrigendum', 'erratum',
+    'retraction', or one of non_paper_filter's own correction-notice
+    phrasings ('Correction:'/'Correction to:'/'Publisher Correction'/
+    'Author Correction') -- see _DISTINCT_RECORD_RE above."""
+    if not title:
+        return False
+    return bool(_DISTINCT_RECORD_RE.match(title.strip()))
 
 
 def quartile_bucket(q):
@@ -233,10 +302,19 @@ def shared_al_baha_authors(paper_a, paper_b):
 
 def classify_pair(paper_a, paper_b):
     """(tier, evidence) for one candidate pair, or None if no tier's
-    conditions are met. Tier 'A' is checked first and short-circuits --
-    a certain same-DOI match never needs title/author evidence at all.
-    Callers must already have applied the corrigendum/preprint asymmetry
-    guards (see module docstring) before calling this."""
+    conditions are met. Tier 'A' (same DOI) and 'A2' (near-identical
+    title) are checked first and short-circuit -- neither needs author
+    evidence. 'A2' exists specifically because author evidence is often
+    unreliable ACROSS scrape sources (different name-formatting between
+    e.g. Scholar vs Scopus for the same real author), which was silently
+    hiding genuine near-duplicates behind the author-overlap gate below
+    (2026-12-14 recall fix, task 2b) -- title_token_jaccard() already
+    operates on a token SET, so word-order differences (e.g. a title
+    whose two halves are swapped) score no differently than an exact
+    match; "token-set equality" is just the jaccard==1.0 case, already
+    covered by the >=0.95 threshold, not a separate check. Callers must
+    already have applied the corrigendum/preprint asymmetry guards (see
+    module docstring) before calling this."""
     doi_a, doi_b = paper_a['norm_doi'], paper_b['norm_doi']
     if doi_a and doi_b and doi_a == doi_b:
         return 'A', f'same DOI after normalization ({doi_a})'
@@ -245,12 +323,16 @@ def classify_pair(paper_a, paper_b):
     if year_a is not None and year_b is not None and abs(year_a - year_b) > YEAR_DIFF_MAX:
         return None
 
+    jaccard = title_token_jaccard(paper_a['title'], paper_b['title'])
+
+    if jaccard >= TITLE_JACCARD_SAME_TITLE_MIN:
+        return 'A2', f'same title (title_jaccard={jaccard:.2f}), no author evidence required'
+
     names_a = combined_author_names(paper_a)
     names_b = combined_author_names(paper_b)
     if not author_name_lists_overlap(names_a, names_b):
         return None
 
-    jaccard = title_token_jaccard(paper_a['title'], paper_b['title'])
     prefix_suffix = title_prefix_or_suffix(paper_a['title'], paper_b['title'])
 
     one_sided_doi = not (doi_a and doi_b)
@@ -262,6 +344,44 @@ def classify_pair(paper_a, paper_b):
         return 'C', f'{reason}, year diff<=1, author overlap'
 
     return None
+
+
+def venue_class(paper):
+    """Coarse Conference / Journal / Other bucket from venue_type, for
+    is_related_not_duplicate() below. 'Other' (Book/BookChapter/Preprint)
+    deliberately never participates in the conference-vs-journal check --
+    the task names that pair of venue kinds specifically."""
+    vt = (paper['venue_type'] or '').strip().lower()
+    if vt.startswith('conference'):
+        return 'Conference'
+    if vt in ('book', 'bookchapter', 'preprint'):
+        return 'Other'
+    return 'Journal'
+
+
+def is_related_not_duplicate(paper_a, paper_b, tier):
+    """True if a Tier B/C candidate is a conference-vs-journal 'related
+    version' (2026-12-14, task 2c) rather than a genuine duplicate: both
+    sides have a DOI, the two DOIs are DIFFERENT, and the two papers'
+    venue_class() differs (Conference vs Journal). Tier A/A2 (certain
+    same-DOI or near-identical-title matches) are never downgraded this
+    way -- a same-DOI or same-title pair is a duplicate regardless of
+    venue.
+
+    KNOWN LIMITATION, deliberately not special-cased: this cannot tell
+    apart a conference POSTER/abstract of a full journal paper (no new
+    contribution -- still a duplicate; e.g. the reviewed ICDE-poster vs.
+    TKDE-paper pair) from a genuinely extended version with new material
+    at another venue (a real RELATED pair; e.g. the reviewed "improved
+    version at another venue" pair) -- both have this exact shape. A
+    human must confirm every related.csv row, same as every pairs.csv
+    row already requires."""
+    if tier not in ('B', 'C'):
+        return False
+    doi_a, doi_b = paper_a['norm_doi'], paper_b['norm_doi']
+    if not (doi_a and doi_b and doi_a != doi_b):
+        return False
+    return {venue_class(paper_a), venue_class(paper_b)} == {'Conference', 'Journal'}
 
 
 def pair_is_blocked(paper_a, paper_b):
@@ -478,10 +598,10 @@ def fetch_merge_approval_index(conn, tenant_id):
 
 def build_author_surname_index(papers):
     """surname -> set of PaperIDs, from every (initial, surname) pair of
-    every credited author on every paper -- the blocking index: two
-    papers are only ever compared for title/author-overlap evidence if
-    they share at least one surname, which keeps this audit fast even
-    at full official-set scale (no O(n^2) over the whole population)."""
+    every credited author on every paper -- a blocking index: two papers
+    are compared for Tier B/C evidence if they share at least one
+    surname, which keeps this audit fast even at full official-set scale
+    (no O(n^2) over the whole population)."""
     index = defaultdict(set)
     for p in papers.values():
         for name in combined_author_names(p):
@@ -491,52 +611,80 @@ def build_author_surname_index(papers):
     return index
 
 
+def build_title_token_index(papers):
+    """token -> set of PaperIDs -- the "title-only" blocking index
+    (2026-12-14, task 2b) that lets a near-identical-title (Tier A2)
+    pair be found even when author evidence is missing or unreliable
+    (different name-formatting between scrape sources), which is exactly
+    why A2 must be reachable WITHOUT going through the author-surname
+    index above -- if it only used that index, a pair whose author
+    overlap check genuinely fails would never even reach classify_pair()
+    to be considered for A2 in the first place."""
+    index = defaultdict(set)
+    for p in papers.values():
+        for tok in title_tokens(p['title']):
+            index[tok].add(p['paper_id'])
+    return index
+
+
 def find_candidate_pairs(papers):
-    """Every (PaperID, PaperID) pair worth evidence-checking: Tier A via
-    an exact normalized-DOI group (O(n) dict grouping), plus every pair
-    sharing an author surname (via the blocking index) for Tier B/C.
-    Blocked pairs (see pair_is_blocked()) are never classified."""
+    """Every (PaperID, PaperID) pair worth evidence-checking, deduplicated
+    across three blocking passes: an exact normalized-DOI group (Tier A),
+    a shared title token (Tier A2 reachability), and a shared author
+    surname (Tier B/C). Blocked pairs (see pair_is_blocked()) are never
+    classified. Returns (duplicate_pairs, related_pairs) -- a classified
+    pair is routed to `related_pairs` instead of `duplicate_pairs` when
+    is_related_not_duplicate() says so (task 2c); both are lists of
+    (paper_id_a, paper_id_b, tier, evidence)."""
     seen_pairs = set()
-    results = []  # (paper_id_a, paper_id_b, tier, evidence)
+    duplicate_pairs = []
+    related_pairs = []
+
+    def consider(a, b):
+        key = (a, b)
+        if key in seen_pairs:
+            return
+        seen_pairs.add(key)
+        pa, pb = papers[a], papers[b]
+        if pair_is_blocked(pa, pb):
+            return
+        classified = classify_pair(pa, pb)
+        if not classified:
+            return
+        tier, evidence = classified
+        if is_related_not_duplicate(pa, pb, tier):
+            related_pairs.append((a, b, tier, evidence))
+        else:
+            duplicate_pairs.append((a, b, tier, evidence))
 
     doi_groups = defaultdict(list)
     for p in papers.values():
         if p['norm_doi']:
             doi_groups[p['norm_doi']].append(p['paper_id'])
-
     for group in doi_groups.values():
         if len(group) < 2:
             continue
         for a, b in combinations(sorted(group), 2):
-            key = (a, b)
-            if key in seen_pairs:
-                continue
-            seen_pairs.add(key)
-            pa, pb = papers[a], papers[b]
-            if pair_is_blocked(pa, pb):
-                continue
-            tier, evidence = classify_pair(pa, pb) or (None, None)
-            if tier:
-                results.append((a, b, tier, evidence))
+            consider(a, b)
+
+    title_index = build_title_token_index(papers)
+    for pids in title_index.values():
+        if len(pids) < 2:
+            continue
+        if len(pids) > MAX_TITLE_BLOCK_BUCKET_SIZE:
+            print(f'  (skipping an oversized title-token bucket of {len(pids)} papers -- too generic a word to block on)')
+            continue
+        for a, b in combinations(sorted(pids), 2):
+            consider(a, b)
 
     surname_index = build_author_surname_index(papers)
     for pids in surname_index.values():
         if len(pids) < 2:
             continue
         for a, b in combinations(sorted(pids), 2):
-            key = (a, b)
-            if key in seen_pairs:
-                continue
-            seen_pairs.add(key)
-            pa, pb = papers[a], papers[b]
-            if pair_is_blocked(pa, pb):
-                continue
-            classified = classify_pair(pa, pb)
-            if classified:
-                tier, evidence = classified
-                results.append((a, b, tier, evidence))
+            consider(a, b)
 
-    return results
+    return duplicate_pairs, related_pairs
 
 
 # ---------------------------------------------------------------------------
@@ -594,7 +742,8 @@ def compute_summary(papers, pairs, departments_by_paper, department_names):
     }
 
 
-def write_outputs(papers, pairs, summary, merge_approval_index, output_dir):
+def write_outputs(papers, pairs, related_pairs, non_paper_flagged, summary,
+                   merge_approval_index, output_dir):
     os.makedirs(output_dir, exist_ok=True)
 
     pair_rows = []
@@ -668,7 +817,47 @@ def write_outputs(papers, pairs, summary, merge_approval_index, output_dir):
     with open(os.path.join(output_dir, 'summary.json'), 'w', encoding='utf-8') as f:
         json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
 
+    related_rows = []
+    for a, b, tier, evidence in related_pairs:
+        pa, pb = papers[a], papers[b]
+        related_rows.append({
+            'PaperID_A': pa['paper_id'], 'PaperID_B': pb['paper_id'],
+            'Title_A': pa['title'], 'Title_B': pb['title'],
+            'DOI_A': pa['doi'] or '', 'DOI_B': pb['doi'] or '',
+            'PubYear_A': pa['pub_year'], 'PubYear_B': pb['pub_year'],
+            'VenueClass_A': venue_class(pa), 'VenueClass_B': venue_class(pb),
+            'Journal_A': pa['journal_name'] or '', 'Journal_B': pb['journal_name'] or '',
+            'SharedAlBahaAuthors': '; '.join(shared_al_baha_authors(pa, pb)),
+            'Tier': tier, 'Evidence': evidence,
+            'Note': ('Different DOIs, different venue class (Conference vs Journal), '
+                     'similar titles -- review manually: may be a genuinely different/'
+                     'extended version (RELATED, both count) or a poster/abstract-only '
+                     'duplicate of the other (confirm against content, not just venue).'),
+        })
+    with open(os.path.join(output_dir, 'related.csv'), 'w', newline='', encoding='utf-8') as f:
+        fieldnames = [
+            'PaperID_A', 'PaperID_B', 'Title_A', 'Title_B', 'DOI_A', 'DOI_B',
+            'PubYear_A', 'PubYear_B', 'VenueClass_A', 'VenueClass_B',
+            'Journal_A', 'Journal_B', 'SharedAlBahaAuthors', 'Tier', 'Evidence', 'Note',
+        ]
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerows(related_rows)
+
+    non_paper_rows = [{
+        'PaperID': p['paper_id'], 'DOI': p['doi'] or '', 'Title': p['title'],
+        'AffiliationVerified': p['affiliation_verified'],
+        'Reason': f'dataset_doi_prefix:{p["norm_doi"].split("/")[0]}',
+    } for p in non_paper_flagged]
+    with open(os.path.join(output_dir, 'non_paper_flagged.csv'), 'w', newline='', encoding='utf-8') as f:
+        fieldnames = ['PaperID', 'DOI', 'Title', 'AffiliationVerified', 'Reason']
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerows(non_paper_rows)
+
     print(f'pairs.csv: {len(pair_rows)} rows')
+    print(f'related.csv: {len(related_rows)} rows')
+    print(f'non_paper_flagged.csv: {len(non_paper_rows)} rows')
     print(f'clusters.csv: {len(cluster_rows)} clusters (of {sum(len(g) for g in clusters)} papers)')
     print(f'summary.json: {json.dumps(summary, indent=2, ensure_ascii=False, default=str)}')
     print(f'\nAll written under {output_dir}/')
@@ -711,11 +900,19 @@ def main():
     finally:
         conn.close()
 
-    pairs = find_candidate_pairs(papers)
-    print(f'Candidate pairs found: {len(pairs)}')
+    non_paper_flagged = [p for p in papers.values() if is_dataset_doi(p['norm_doi'])]
+    if non_paper_flagged:
+        print(f'Flagged as dataset DOIs (excluded from pairing): {len(non_paper_flagged)} paper(s)')
+    non_paper_ids = {p['paper_id'] for p in non_paper_flagged}
+    candidate_papers = {pid: p for pid, p in papers.items() if pid not in non_paper_ids}
+
+    pairs, related_pairs = find_candidate_pairs(candidate_papers)
+    print(f'Candidate duplicate pairs found: {len(pairs)}')
+    print(f'Related (conference-vs-journal, not duplicate) pairs found: {len(related_pairs)}')
 
     summary = compute_summary(papers, pairs, departments_by_paper, department_names)
-    write_outputs(papers, pairs, summary, merge_approval_index, output_dir=args.output_dir)
+    write_outputs(papers, pairs, related_pairs, non_paper_flagged, summary,
+                  merge_approval_index, output_dir=args.output_dir)
 
 
 if __name__ == '__main__':

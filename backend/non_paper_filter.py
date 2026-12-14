@@ -62,6 +62,26 @@ IEEE_FOOTER_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# 2026-12-14: a DOI-PREFIX signal, not a title phrase -- these two
+# registrants mint DOIs for general-purpose data/software repositories,
+# not publishers, so a row with one of these prefixes is a dataset/code
+# artifact rather than a paper (found via PaperID 7934, "Replication
+# Package for ..." with a 10.17632 DOI). Kept separate from
+# classify_non_paper_title() below, same reasoning as is_known_venue_
+# title() -- not audited at Phase 0 for ingestion-time false-positive
+# risk, so callers (currently duplicate/retraction audits) use it for
+# flagging only, never as an ingestion-time drop.
+DATASET_DOI_PREFIXES = ('10.17632', '10.5281')  # Mendeley Data, Zenodo
+
+
+def is_dataset_doi(doi):
+    """True if `doi` starts with a known dataset-repository DOI prefix.
+    Callers should pass an already-normalized DOI (e.g. doi_pipeline.
+    normalize.normalize_doi()'s output) for a reliable match."""
+    if not doi:
+        return False
+    return doi.strip().lower().startswith(DATASET_DOI_PREFIXES)
+
 
 def matches_title_pattern(title):
     """Signal (a) -- returns True if `title` (trimmed) matches the

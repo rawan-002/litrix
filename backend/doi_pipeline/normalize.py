@@ -142,22 +142,32 @@ def author_surname(name: Optional[str]) -> str:
 # DOI normalization
 # -----------------------------------------------------------------------------
 
+_LEADING_WRAP_RE = re.compile(r'''^[\s"'{\[(]+''')
 _DOI_WRAPPER_RE = re.compile(
     r'^\s*(?:https?://)?(?:dx\.)?doi\.org/|^\s*doi:\s*', re.IGNORECASE)
 _DOI_SHAPE_RE = re.compile(r'^10\.\d{4,9}/\S+$')
-_TRAILING_PUNCT_RE = re.compile(r'''[.,;:)\]}'"]+$''')
+_TRAILING_PUNCT_RE = re.compile(r'''[\s.,;:)\]}'"]+$''')
 
 
 def normalize_doi(text: Optional[str]) -> Optional[str]:
     """Canonicalize a DOI string for comparison/duplicate-detection.
 
-    Strips (in order): surrounding whitespace/quotes, a leading
-    https://doi.org/ | http://doi.org/ | https://dx.doi.org/ | doi: wrapper
-    (case-insensitive), trailing punctuation (. , ; : ) ] } ' "), then
-    lowercases. DOIs are case-insensitive by the DOI Foundation's own
-    specification, so lowercasing here does not change the DOI's identity
-    -- it mirrors the DB's own `uq_paper_doi_normalized` unique index
-    (`lower(trim("DOI"))`).
+    Strips (in order): surrounding whitespace/quotes/brackets/braces/
+    parens (2026-12-14: extended from whitespace+quotes only, after
+    PaperID 7860's real stored "DOI" value, a literal
+    "{10.1109/access.2020.3009169}" -- some import path wrapped it in
+    curly braces, which the previous version's leading-strip never
+    touched, only a TRAILING '}' via _TRAILING_PUNCT_RE -- leaving a
+    leading '{' that failed the shape check and made that duplicate
+    invisible to Tier A entirely), a leading https://doi.org/ |
+    http://doi.org/ | https://dx.doi.org/ | doi: wrapper (case-
+    insensitive), then the same leading-wrap strip again (in case the
+    wrapper removal exposed another layer, e.g. "{https://doi.org/
+    10.1234/x}"), then trailing punctuation (. , ; : ) ] } ' " and
+    whitespace), then lowercases. DOIs are case-insensitive by the DOI
+    Foundation's own specification, so lowercasing here does not change
+    the DOI's identity -- it mirrors the DB's own `uq_paper_doi_
+    normalized` unique index (`lower(trim("DOI"))`).
 
     Returns None -- never a guessed/repaired value -- if the result does
     not match the canonical `10.<4-9 digits>/<suffix>` shape. This
@@ -167,9 +177,9 @@ def normalize_doi(text: Optional[str]) -> Optional[str]:
     """
     if not text:
         return None
-    t = text.strip().strip('"\'')
+    t = _LEADING_WRAP_RE.sub('', text)
     t = _DOI_WRAPPER_RE.sub('', t)
-    t = t.strip()
+    t = _LEADING_WRAP_RE.sub('', t)
     t = _TRAILING_PUNCT_RE.sub('', t)
     t = t.lower()
     if not _DOI_SHAPE_RE.match(t):
