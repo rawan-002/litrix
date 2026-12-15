@@ -14,8 +14,12 @@ every year that ISSN appears in them -- "Issn" stays NULL on every
 inserted row, same as import_scimago_rankings.py, because production's
 "unique_rank_issn" allows only one row per Issn value in the whole
 table and a journal's own multiple RankingYear rows would all match the
-same ISSN. If TargetIssnL is blank (no ISSN resolved at all -- common
-for conference papers), the new row is created with no IssnL and no
+same ISSN -- matched via the NORMALIZED form of TargetIssnL (see
+resolve_target_journal()'s 2026-12-15 fix note), with the DOI's own
+Crossref ISSN list as a fallback whenever TargetIssnL (normalized) finds
+no SJR years at all -- including when TargetIssnL is blank outright
+(common for conference papers). Only when NEITHER TargetIssnL nor any of
+the DOI's Crossref ISSNs match an SJR row is the new row created with no
 rankings; it stays unranked until a human supplies one.
 
 The NEW-journal creation and the paper's own repoint happen in ONE
@@ -76,7 +80,7 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from litrix_db import db, require_explicit_local, setup_utf8_stdout  # noqa: E402
-from classification.scimago_import import extract_journal_issns  # noqa: E402
+from classification.scimago_import import extract_journal_issns, normalize_issn  # noqa: E402
 from import_scimago_rankings import discover_sjr_files, load_sjr_rows  # noqa: E402
 from venue_classifiers import BOOK, BOOK_CHAPTER, classify_from_doi  # noqa: E402
 
@@ -156,13 +160,18 @@ def build_sjr_years_for_issn(sjr_files, issn):
 
 
 def fetch_crossref_metadata(doi):
-    """(type, publisher) from Crossref for `doi` -- (None, None) if `doi`
-    is blank or the lookup fails. Used only to decide whether a NEW-
-    target name match against an existing "Journals" row is actually a
-    book/book-chapter (see name_match_is_unsafe()) and, when it is, to
-    build a distinct name for the replacement row."""
+    """(type, publisher, issns) from Crossref for `doi` -- (None, None, [])
+    if `doi` is blank or the lookup fails. `type`/`publisher` decide
+    whether a NEW-target name match against an existing "Journals" row is
+    actually a book/book-chapter (see name_match_is_unsafe()) and, when it
+    is, build a distinct name for the replacement row. `issns` (2026-12-15)
+    is the DOI's own Crossref ISSN list -- resolve_target_journal()'s
+    fallback when the proposal's own TargetIssnL has no SJR rankings (see
+    that function's docstring); reusing this ONE call/response for both
+    purposes, instead of a second Crossref request, is why this function
+    returns three values instead of splitting into two helpers."""
     if not doi:
-        return None, None
+        return None, None, []
     try:
         resp = requests.get(
             f'https://api.crossref.org/works/{doi}',
@@ -170,11 +179,11 @@ def fetch_crossref_metadata(doi):
             timeout=CROSSREF_REQUEST_TIMEOUT,
         )
         if resp.status_code != 200:
-            return None, None
+            return None, None, []
         item = (resp.json() or {}).get('message') or {}
     except Exception:
-        return None, None
-    return item.get('type'), item.get('publisher')
+        return None, None, []
+    return item.get('type'), item.get('publisher'), item.get('ISSN') or []
 
 
 def name_match_is_unsafe(cur, journal_id, target_issn_l, doi, crossref_metadata_fn):
@@ -182,7 +191,11 @@ def name_match_is_unsafe(cur, journal_id, target_issn_l, doi, crossref_metadata_
     NOT be reused for a NEW relink target -- see this module's 2026-12-13
     fix note. Also returns the Crossref 'publisher' for `doi` when a
     Crossref lookup actually happened, so the caller can use it to name
-    the distinct replacement row -- (unsafe: bool, publisher: str | None)."""
+    the distinct replacement row -- (unsafe: bool, publisher: str | None).
+    `crossref_metadata_fn` now returns a 3-tuple (type, publisher, issns)
+    -- see fetch_crossref_metadata()'s own docstring (2026-12-15); the
+    issns are unused here, read only by resolve_target_journal()'s own
+    caller of the same memoized function."""
     cur.execute(
         'SELECT "ISSN_Print", "ISSN_Online", "IssnL" FROM "Journals" WHERE "JournalID" = %s',
         (journal_id,),
@@ -201,7 +214,7 @@ def name_match_is_unsafe(cur, journal_id, target_issn_l, doi, crossref_metadata_
     if classify_from_doi(doi) in (BOOK, BOOK_CHAPTER):
         return True, None
 
-    crossref_type, publisher = crossref_metadata_fn(doi)
+    crossref_type, publisher, _issns = crossref_metadata_fn(doi)
     if crossref_type in BOOK_CROSSREF_TYPES:
         return True, publisher
 
@@ -219,12 +232,38 @@ def resolve_target_journal(cur, target_name, target_issn_l, sjr_files, doi, cros
     created instead, named with the Crossref publisher appended (falling
     back to "(Unknown Publisher)", kept stable across re-runs/multiple
     chapters of the same book, rather than something re-run-unstable like
-    the DOI) so it never collides with journals_name_unique."""
+    the DOI) so it never collides with journals_name_unique.
+
+    2026-12-15 fix (production: journals 1683, 7, 2546, 1832 all created
+    with an IssnL but zero "JournalRankings" rows): build_sjr_years_for_issn()
+    matches against load_sjr_rows()'s NORMALIZED (no hyphen, uppercase X)
+    ISSNs, but `target_issn_l` arrives straight from relink_proposals.csv
+    in whatever hyphenated form the planner wrote (e.g. OpenAlex's own
+    "2088-8708") -- normalize it first (classification.scimago_import.
+    normalize_issn()) before the SJR lookup. "Journals"."IssnL" itself is
+    still stored exactly as given (the ISSN-match query above, and every
+    downstream reader of IssnL, is untouched).
+
+    Second gap, same production evidence (JournalID 2546's own IssnL,
+    1351-0622, simply isn't one of the ISSNs the SJR files list for that
+    series -- 1472-0205 / 1472-0213): if the normalized IssnL finds no SJR
+    years at all, fall back to the DOI's own Crossref ISSN list (the first
+    one, in Crossref's own order, that DOES have SJR years wins). Reuses
+    `crossref_metadata_fn` -- memoized here so a DOI already fetched for
+    the name-collision check above (name_match_is_unsafe()) is never
+    fetched from Crossref a second time for this fallback."""
     create_name = target_name
+    crossref_cache = {}
+
+    def memoized_crossref_fn(d):
+        if d not in crossref_cache:
+            crossref_cache[d] = crossref_metadata_fn(d)
+        return crossref_cache[d]
+
     cur.execute('SELECT "JournalID" FROM "Journals" WHERE "JournalName" = %s', (target_name,))
     name_match = cur.fetchone()
     if name_match:
-        unsafe, publisher = name_match_is_unsafe(cur, name_match[0], target_issn_l, doi, crossref_metadata_fn)
+        unsafe, publisher = name_match_is_unsafe(cur, name_match[0], target_issn_l, doi, memoized_crossref_fn)
         if not unsafe:
             return name_match[0], False
         create_name = f'{target_name} ({publisher})' if publisher else f'{target_name} (Unknown Publisher)'
@@ -243,7 +282,15 @@ def resolve_target_journal(cur, target_name, target_issn_l, sjr_files, doi, cros
                 (create_name, target_issn_l))
     jid = cur.fetchone()[0]
 
-    for year, quartile in sorted(build_sjr_years_for_issn(sjr_files, target_issn_l).items()):
+    sjr_years = build_sjr_years_for_issn(sjr_files, normalize_issn(target_issn_l))
+    if not sjr_years:
+        _type, _publisher, crossref_issns = memoized_crossref_fn(doi)
+        for issn in crossref_issns:
+            sjr_years = build_sjr_years_for_issn(sjr_files, normalize_issn(issn))
+            if sjr_years:
+                break
+
+    for year, quartile in sorted(sjr_years.items()):
         cur.execute(
             'INSERT INTO "JournalRankings" ("JournalID", "RankingYear", "Source", "Quartile", "Issn") '
             'VALUES (%s, %s, %s, %s, NULL)',

@@ -21,6 +21,7 @@ import psycopg2
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from apply_paper_relink import apply_fix, build_sjr_years_for_issn, revert_fix  # noqa: E402
+from classification.scimago_import import normalize_issn  # noqa: E402
 
 TABLES = ["Journals", "JournalRankings", "ResearchPaper", "PaperRelinkAudit"]
 MARKER_PREFIX = "[TEST-PAPERRELINK]"
@@ -72,14 +73,14 @@ def devnull_log():
 # also mints journal/conference DOIs under that prefix) -- so these two
 # cases only get caught via the Crossref 'type' fallback.
 FAKE_CROSSREF_RESPONSES = {
-    '10.1201/9781003219620-6': ('book-chapter', 'CRC Press'),
-    '10.1201/9781003219620-7': ('book-chapter', 'CRC Press'),  # another chapter, same book
-    '10.1007/978-1-4471-4051-1_1': ('book-chapter', 'Springer'),
+    '10.1201/9781003219620-6': ('book-chapter', 'CRC Press', []),
+    '10.1201/9781003219620-7': ('book-chapter', 'CRC Press', []),  # another chapter, same book
+    '10.1007/978-1-4471-4051-1_1': ('book-chapter', 'Springer', []),
 }
 
 
 def fake_crossref_metadata_fn(doi):
-    return FAKE_CROSSREF_RESPONSES.get(doi, (None, None))
+    return FAKE_CROSSREF_RESPONSES.get(doi, (None, None, []))
 
 
 def write_sjr_csv(tmp_dir, year, issn, quartile):
@@ -100,6 +101,18 @@ class PureFunctionTests(unittest.TestCase):
     def test_blank_issn_is_empty(self):
         self.assertEqual(build_sjr_years_for_issn({}, None), {})
         self.assertEqual(build_sjr_years_for_issn({}, ''), {})
+
+    def test_hyphenated_issn_does_not_match_unnormalized(self):
+        # Documents the exact 2026-12-15 root cause: build_sjr_years_for_issn()
+        # compares against load_sjr_rows()'s NORMALIZED (no hyphen) ISSNs --
+        # a caller must normalize first (see normalize_issn() below), which
+        # resolve_target_journal() now does.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_sjr_csv(tmp, 2020, '1111-2222', 'Q1')
+            sjr_files = {2020: os.path.join(tmp, 'scimagojr2020.csv')}
+            self.assertEqual(build_sjr_years_for_issn(sjr_files, '1111-2222'), {})
+            self.assertEqual(
+                build_sjr_years_for_issn(sjr_files, normalize_issn('1111-2222')), {2020: 'Q1'})
 
 
 def main_integration():
@@ -361,6 +374,73 @@ def main_integration():
     )
     if distinct9e:
         created_journal_ids.append(distinct9e[0])
+
+    # --- T10a: 2026-12-15 fix -- a HYPHENATED TargetIssnL (the real
+    # production shape; T3 above already covered the normalized-no-hyphen
+    # form, which never exercised the bug) still gets its SCImago
+    # rankings. Before the fix, build_sjr_years_for_issn() compared the
+    # raw hyphenated string against load_sjr_rows()'s normalized ISSNs
+    # and never matched anything. ---
+    hyphen_name = f'{MARKER_PREFIX} Hyphenated IssnL Venue'
+    paper10a = add_paper(None, 't10a')
+    csv10a = write_csv([relink_row(paper10a, None, 'NEW', hyphen_name, '9999-8888')])
+    csv_paths.append(csv10a)
+    with devnull_log() as log:
+        counts10a, run10a = apply_fix(conn, csv10a, True, log, sjr_files=sjr_files,
+                                       crossref_metadata_fn=fake_crossref_metadata_fn)
+    hyphen_jid_row = journal_by_name(hyphen_name)
+    hyphen_rankings = rankings_for(hyphen_jid_row[0]) if hyphen_jid_row else []
+    results['t10a_hyphenated_issn_l_gets_rankings'] = (
+        counts10a.get('relinked') == 1 and hyphen_jid_row is not None
+        and hyphen_jid_row[1] == '9999-8888'  # IssnL stored exactly as given
+        and sorted(r[0] for r in hyphen_rankings) == [2020, 2021]
+        and all(r[1] == 'SCImago' and r[2] == 'Q2' and r[3] is None for r in hyphen_rankings)
+    )
+    if hyphen_jid_row:
+        created_journal_ids.append(hyphen_jid_row[0])
+
+    # --- T10b: IssnL miss, Crossref-ISSN hit -- TargetIssnL (1351-0622,
+    # the real production JournalID-2546 shape) matches nothing in the
+    # SJR files, but the DOI's own Crossref ISSN list does (also returned
+    # hyphenated, proving the fallback normalizes too). ---
+    FAKE_CROSSREF_RESPONSES['10.1234/crossref-issn-fallback'] = (None, None, ['9999-8888'])
+    fallback_name = f'{MARKER_PREFIX} Crossref ISSN Fallback Venue'
+    paper10b = add_paper(None, 't10b')
+    csv10b = write_csv([relink_row(paper10b, None, 'NEW', fallback_name, '1351-0622',
+                                    doi='10.1234/crossref-issn-fallback')])
+    csv_paths.append(csv10b)
+    with devnull_log() as log:
+        counts10b, run10b = apply_fix(conn, csv10b, True, log, sjr_files=sjr_files,
+                                       crossref_metadata_fn=fake_crossref_metadata_fn)
+    fallback_jid_row = journal_by_name(fallback_name)
+    fallback_rankings = rankings_for(fallback_jid_row[0]) if fallback_jid_row else []
+    results['t10b_issn_l_miss_falls_back_to_crossref_issn'] = (
+        counts10b.get('relinked') == 1 and fallback_jid_row is not None
+        and fallback_jid_row[1] == '1351-0622'  # IssnL stored exactly as given, even on fallback
+        and sorted(r[0] for r in fallback_rankings) == [2020, 2021]
+        and all(r[1] == 'SCImago' and r[2] == 'Q2' and r[3] is None for r in fallback_rankings)
+    )
+    if fallback_jid_row:
+        created_journal_ids.append(fallback_jid_row[0])
+
+    # --- T10c: neither TargetIssnL nor the DOI's Crossref ISSNs match
+    # anything -- zero "JournalRankings" rows, same as before the fix. ---
+    nomatch_name = f'{MARKER_PREFIX} No SJR Match Venue'
+    paper10c = add_paper(None, 't10c')
+    csv10c = write_csv([relink_row(paper10c, None, 'NEW', nomatch_name, '0000-0000',
+                                    doi='10.1234/no-crossref-fake-entry')])
+    csv_paths.append(csv10c)
+    with devnull_log() as log:
+        counts10c, run10c = apply_fix(conn, csv10c, True, log, sjr_files=sjr_files,
+                                       crossref_metadata_fn=fake_crossref_metadata_fn)
+    nomatch_jid_row = journal_by_name(nomatch_name)
+    nomatch_rankings = rankings_for(nomatch_jid_row[0]) if nomatch_jid_row else []
+    results['t10c_no_match_anywhere_gets_zero_rankings'] = (
+        counts10c.get('relinked') == 1 and nomatch_jid_row is not None
+        and nomatch_rankings == []
+    )
+    if nomatch_jid_row:
+        created_journal_ids.append(nomatch_jid_row[0])
 
     print("\n=== Results ===")
     all_pass = True
