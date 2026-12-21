@@ -30,6 +30,20 @@ interface User {
   // From the LATERAL Works_In join - lets admins see a user's department at a
   // glance, which matters when promoting a Researcher to HoD of it.
   departmentname: string | null;
+  AcademicRank: string | null;
+}
+
+interface Department {
+  department_id: number;
+  department_name: string;
+}
+
+// Canonical Arabic rank labels, mirroring backend/academic_rank.py's
+// ALLOWED_RANK_ARABIC_LABELS - kept in sync with that module.
+const RANK_OPTIONS = ['أستاذ', 'أستاذ مشارك', 'أستاذ مساعد', 'محاضر', 'معيد'];
+
+function todayIso(): string {
+  return new Date().toISOString().slice(0, 10);
 }
 
 // Editable fields, mirroring the backend whitelist in update_user. UserID,
@@ -67,9 +81,11 @@ export class UsersComponent {
 
   readonly users = signal<User[]>([]);
   readonly roles = signal<Role[]>([]);
+  readonly departments = signal<Department[]>([]);
   readonly loading = signal(true);
   readonly search = signal('');
   readonly editingId = signal<number | null>(null);
+  readonly rankOptions = RANK_OPTIONS;
 
   displayName(u: User): string {
     const fallbackEn = joinEnglishName(u.FirstName, u.LastName);
@@ -87,6 +103,16 @@ export class UsersComponent {
   readonly editingUser = signal<User | null>(null);
   readonly editForm   = signal<EditForm | null>(null);
   readonly savingEdit = signal(false);
+
+  // Transfer-department modal state; null means closed.
+  readonly transferringUser = signal<User | null>(null);
+  readonly transferForm = signal<{ department_id: number | null; effective_date: string } | null>(null);
+  readonly savingTransfer = signal(false);
+
+  // Rank-change modal state; null means closed.
+  readonly rankEditingUser = signal<User | null>(null);
+  readonly rankForm = signal<{ rank: string; effective_date: string } | null>(null);
+  readonly savingRank = signal(false);
 
   // Previously only matched Email/FullName_Ar - but the row shows
   // displayName() (ScholarDisplayName, or First+Last), so searching the
@@ -141,6 +167,11 @@ export class UsersComponent {
       .subscribe({
         next: r => this.roles.set(r.roles || []),
         error: () => this.roles.set([]),
+      });
+    this.http.get<{ departments: Department[] }>(`${this.API}/departments/`)
+      .subscribe({
+        next: r => this.departments.set(r.departments || []),
+        error: () => this.departments.set([]),
       });
   }
 
@@ -221,6 +252,81 @@ export class UsersComponent {
       error: err => {
         this.deletingId.set(null);
         alert(err?.error?.error || 'Failed to delete user');
+      },
+    });
+  }
+
+  // Transfer department: open modal on a clone, default effective_date to
+  // today, submit via POST.
+  askTransfer(user: User) {
+    this.transferringUser.set(user);
+    this.transferForm.set({ department_id: null, effective_date: todayIso() });
+  }
+
+  cancelTransfer() {
+    this.transferringUser.set(null);
+    this.transferForm.set(null);
+  }
+
+  confirmTransfer() {
+    const u = this.transferringUser();
+    const f = this.transferForm();
+    if (!u || !f || !f.department_id) return;
+
+    this.savingTransfer.set(true);
+    this.http.post(`${this.API}/users/${u.UserID}/transfer/`, {
+      department_id: f.department_id,
+      effective_date: f.effective_date,
+    }).subscribe({
+      next: () => {
+        this.savingTransfer.set(false);
+        this.cancelTransfer();
+        this.load();
+      },
+      error: err => {
+        this.savingTransfer.set(false);
+        const body = err?.error;
+        alert(body?.error_ar || body?.error || 'Failed to transfer department');
+      },
+    });
+  }
+
+  // Rank change: open modal on a clone, default effective_date to today and
+  // the rank select to the user's current rank (or the first option).
+  askRankChange(user: User) {
+    this.rankEditingUser.set(user);
+    this.rankForm.set({
+      rank: (user.AcademicRank && this.rankOptions.includes(user.AcademicRank))
+        ? user.AcademicRank
+        : this.rankOptions[0],
+      effective_date: todayIso(),
+    });
+  }
+
+  cancelRankChange() {
+    this.rankEditingUser.set(null);
+    this.rankForm.set(null);
+  }
+
+  confirmRankChange() {
+    const u = this.rankEditingUser();
+    const f = this.rankForm();
+    if (!u || !f) return;
+
+    this.savingRank.set(true);
+    this.http.patch(`${this.API}/users/${u.UserID}/rank/`, {
+      rank: f.rank,
+      effective_date: f.effective_date,
+    }).subscribe({
+      next: () => {
+        this.savingRank.set(false);
+        this.cancelRankChange();
+        this.load();
+      },
+      error: err => {
+        this.savingRank.set(false);
+        const body = err?.error;
+        alert(body?.error_ar || body?.error || 'Failed to update rank');
       },
     });
   }

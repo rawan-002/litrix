@@ -2,6 +2,7 @@ import json
 import logging
 import threading
 import uuid
+from datetime import date as dt_date, timedelta
 
 from django.contrib.auth.hashers import make_password, check_password
 from django.db import connection, transaction
@@ -13,6 +14,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
 from rest_framework_simplejwt.tokens import RefreshToken
 
+import academic_rank
 from json_utils import as_json
 
 logger = logging.getLogger(__name__)
@@ -1228,7 +1230,8 @@ def list_users(request):
                    u."Scholar_ID", u."Orcid_ID", u."Scopus_ID",
                    u."LastLoginAt", u."CreatedAt",
                    r."RoleID", r."Name" AS role_name,
-                   w."DepartmentID", d."DepartmentName"
+                   w."DepartmentID", d."DepartmentName",
+                   resr."AcademicRank"
             FROM "Users" u
             LEFT JOIN "Role" r ON r."RoleID" = u."RoleID"
             LEFT JOIN LATERAL (
@@ -1240,6 +1243,7 @@ def list_users(request):
                 LIMIT 1
             ) w ON TRUE
             LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
+            LEFT JOIN "Researcher" resr ON resr."UserID" = u."UserID"
             WHERE {" AND ".join(where)}
             ORDER BY u."CreatedAt" DESC
         ''', params)
@@ -1530,6 +1534,200 @@ def _unregister_user(request, user_id: int, snapshot: dict):
         'message': 'Account unregistered — the login was removed but the '
                    'researcher profile and all their papers were kept.',
         'unregistered': snapshot,
+    })
+
+
+@api_view(['GET'])
+def list_departments(request):
+    """Tenant-scoped department list for the admin Users page's transfer
+    dropdown. Unlike public_departments() (AllowAny, hardcoded TenantID=1,
+    for the public landing page), this is authenticated and scoped to the
+    caller's own tenant."""
+    if not request.user.has_litrix_perm('manage_users'):
+        return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
+
+    with connection.cursor() as cur:
+        cur.execute(
+            'SELECT "DepartmentID", "DepartmentName" FROM "Department" '
+            'WHERE "TenantID" = %s ORDER BY "DepartmentName"',
+            [request.user.tenant_id],
+        )
+        rows = [{'department_id': r[0], 'department_name': r[1]} for r in cur.fetchall()]
+    return Response({'departments': rows})
+
+
+def _parse_effective_date(request):
+    raw = request.data.get('effective_date')
+    if not raw:
+        return dt_date.today(), None
+    try:
+        return dt_date.fromisoformat(str(raw)), None
+    except ValueError:
+        return None, Response(
+            {'error': 'Invalid effective_date (expected YYYY-MM-DD)',
+             'error_ar': 'تاريخ غير صالح (الصيغة المطلوبة YYYY-MM-DD)'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+@api_view(['POST'])
+def transfer_user_department(request, user_id):
+    """Move a researcher to a new department as of effective_date: closes
+    their current Works_In row (EndDate/IsCurrentPosition) and opens a new
+    one. Never deletes Works_In history -- department_for_paper()'s year
+    rule (migrations/20261205b_department_attribution_year_rule.sql) relies
+    on every past row staying in place."""
+    if not request.user.has_litrix_perm('manage_users'):
+        return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
+
+    tenant_id = request.user.tenant_id
+    try:
+        department_id = int(request.data.get('department_id'))
+    except (TypeError, ValueError):
+        return Response(
+            {'error': 'department_id is required',
+             'error_ar': 'يجب تحديد القسم'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    effective_date, err = _parse_effective_date(request)
+    if err:
+        return err
+
+    with connection.cursor() as cur:
+        cur.execute(
+            'SELECT "UserID" FROM "Users" WHERE "UserID" = %s AND "TenantID" = %s',
+            [user_id, tenant_id],
+        )
+        if not cur.fetchone():
+            return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        cur.execute(
+            'SELECT "DepartmentID" FROM "Department" WHERE "DepartmentID" = %s AND "TenantID" = %s',
+            [department_id, tenant_id],
+        )
+        if not cur.fetchone():
+            return Response(
+                {'error': 'Invalid department', 'error_ar': 'قسم غير صالح'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        cur.execute(
+            'SELECT "DepartmentID", "StartDate", "Role_Position" FROM "Works_In" '
+            'WHERE "UserID" = %s AND "IsCurrentPosition" = TRUE',
+            [user_id],
+        )
+        current = cur.fetchone()
+
+        if current and current[0] == department_id:
+            return Response(
+                {'error': 'User is already in this department',
+                 'error_ar': 'المستخدم بالفعل في هذا القسم'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if current and effective_date <= current[1]:
+            return Response(
+                {'error': 'effective_date must be after the current position\'s start date',
+                 'error_ar': 'يجب أن يكون تاريخ النفاذ بعد تاريخ بدء المنصب الحالي'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            # Works_In.UserID -> Researcher.UserID: make sure a Researcher
+            # row exists before inserting (a Users row of UserType
+            # 'Researcher' doesn't always have one yet).
+            cur.execute(
+                'INSERT INTO "Researcher" ("UserID") VALUES (%s) ON CONFLICT ("UserID") DO NOTHING',
+                [user_id],
+            )
+            if current:
+                cur.execute(
+                    'UPDATE "Works_In" SET "EndDate" = %s, "IsCurrentPosition" = FALSE '
+                    'WHERE "UserID" = %s AND "DepartmentID" = %s AND "StartDate" = %s',
+                    [effective_date - timedelta(days=1), user_id, current[0], current[1]],
+                )
+            cur.execute(
+                'INSERT INTO "Works_In" '
+                '("UserID", "DepartmentID", "Role_Position", "StartDate", "IsCurrentPosition") '
+                'VALUES (%s, %s, %s, %s, TRUE)',
+                [user_id, department_id, current[2] if current else None, effective_date],
+            )
+
+    audit(
+        request.user.user_id, tenant_id, 'user.transfer', 'User', user_id,
+        {
+            'from_department_id': current[0] if current else None,
+            'to_department_id': department_id,
+            'effective_date': effective_date.isoformat(),
+        },
+        request=request,
+    )
+    return Response({
+        'message': 'Department transferred',
+        'user_id': user_id,
+        'department_id': department_id,
+        'effective_date': effective_date.isoformat(),
+    })
+
+
+@api_view(['PATCH'])
+def update_researcher_rank(request, user_id):
+    """Set a researcher's academic rank, storing the canonical Arabic label
+    regardless of which Arabic/English alias was given (academic_rank.py),
+    and logging the change into ResearcherRankHistory."""
+    if not request.user.has_litrix_perm('manage_users'):
+        return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
+
+    tenant_id = request.user.tenant_id
+    new_rank = academic_rank.canonical_arabic_rank(request.data.get('rank'))
+    if not new_rank:
+        return Response(
+            {
+                'error': f'Invalid rank. Allowed values: {", ".join(academic_rank.ALLOWED_RANK_ARABIC_LABELS)}',
+                'error_ar': f'رتبة غير صالحة. القيم المسموح بها: {", ".join(academic_rank.ALLOWED_RANK_ARABIC_LABELS)}',
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    effective_date, err = _parse_effective_date(request)
+    if err:
+        return err
+
+    with connection.cursor() as cur:
+        cur.execute(
+            'SELECT "UserID" FROM "Users" WHERE "UserID" = %s AND "TenantID" = %s',
+            [user_id, tenant_id],
+        )
+        if not cur.fetchone():
+            return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        cur.execute('SELECT "AcademicRank" FROM "Researcher" WHERE "UserID" = %s', [user_id])
+        row = cur.fetchone()
+        old_rank = row[0] if row else None
+
+        with transaction.atomic():
+            cur.execute(
+                'INSERT INTO "Researcher" ("UserID", "AcademicRank") VALUES (%s, %s) '
+                'ON CONFLICT ("UserID") DO UPDATE SET "AcademicRank" = EXCLUDED."AcademicRank"',
+                [user_id, new_rank],
+            )
+            cur.execute(
+                'INSERT INTO "ResearcherRankHistory" '
+                '("TenantID", "UserID", "OldRank", "NewRank", "EffectiveDate", "ChangedByUserID") '
+                'VALUES (%s, %s, %s, %s, %s, %s)',
+                [tenant_id, user_id, old_rank, new_rank, effective_date, request.user.user_id],
+            )
+
+    audit(
+        request.user.user_id, tenant_id, 'user.rank', 'User', user_id,
+        {'old_rank': old_rank, 'new_rank': new_rank, 'effective_date': effective_date.isoformat()},
+        request=request,
+    )
+    return Response({
+        'message': 'Rank updated',
+        'user_id': user_id,
+        'rank': new_rank,
+        'effective_date': effective_date.isoformat(),
     })
 
 

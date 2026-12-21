@@ -23,6 +23,9 @@ urlpatterns = [
 
     path('users/',                                    views.list_users,                 name='users-list'),
     path('users/<int:user_id>/',                      views.update_user,                name='users-update'),
+    path('users/<int:user_id>/transfer/',             views.transfer_user_department,   name='users-transfer'),
+    path('users/<int:user_id>/rank/',                 views.update_researcher_rank,     name='users-rank'),
+    path('departments/',                              views.list_departments,           name='departments-list'),
     path('roles/',                                    views.list_roles,                 name='roles-list'),
     path('roles/create/',                             views.create_role,                name='roles-create'),
     path('roles/<int:role_id>/',                      views.delete_role,                name='roles-delete'),

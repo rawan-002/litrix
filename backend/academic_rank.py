@@ -86,3 +86,33 @@ def eligible_rank_sql(column_sql):
 
 def excluded_rank_sql(column_sql):
     return rank_matches_sql(column_sql, EXCLUDED_RANK_KEYS)
+
+
+# Canonical Arabic label for every recognized rank -- eligible AND excluded
+# -- keyed the same way as ELIGIBLE_RANK_LABELS/EXCLUDED_RANK_KEYS above.
+# Used by the admin rank-change endpoint (accounts/views.py) and the
+# one-time data-fix migration (20261221b_normalize_academic_rank_labels.sql,
+# same key set, so keep them in sync) so Researcher.AcademicRank is always
+# stored in one canonical spelling regardless of which Arabic or English
+# alias was given.
+CANONICAL_ARABIC_LABELS = {
+    'أستاذ': 'أستاذ',
+    'أستاذمشارك': 'أستاذ مشارك',
+    'أستاذمساعد': 'أستاذ مساعد',
+    'محاضر': 'محاضر',
+    'معيد': 'معيد',
+    'professor': 'أستاذ',
+    'associateprofessor': 'أستاذ مشارك',
+    'assistantprofessor': 'أستاذ مساعد',
+    'lecturer': 'محاضر',
+    'teachingassistant': 'معيد',
+    'demonstrator': 'معيد',
+}
+
+ALLOWED_RANK_ARABIC_LABELS = ('أستاذ', 'أستاذ مشارك', 'أستاذ مساعد', 'محاضر', 'معيد')
+
+
+def canonical_arabic_rank(rank):
+    """Canonical Arabic label for any recognized rank (Arabic spelling or
+    English alias), or None if unrecognized."""
+    return CANONICAL_ARABIC_LABELS.get(normalize_rank_key(rank))
