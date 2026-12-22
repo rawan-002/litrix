@@ -29,8 +29,12 @@ interface User {
   RoleID: number | null;
   role_name: string | null;
   // From the LATERAL Works_In join - lets admins see a user's department at a
-  // glance, which matters when promoting a Researcher to HoD of it.
-  departmentname: string | null;
+  // glance, which matters when promoting a Researcher to HoD of it. It falls
+  // back to a past department, so check IsCurrentPosition before calling it
+  // the current one.
+  DepartmentID: number | null;
+  DepartmentName: string | null;
+  IsCurrentPosition: boolean | null;
   AcademicRank: string | null;
 }
 
@@ -254,11 +258,19 @@ export class UsersComponent {
     });
   }
 
-  // Transfer department: open modal on a clone, default effective_date to
-  // today, submit via POST.
+  currentDepartmentId(u: User): number | null {
+    return u.IsCurrentPosition ? u.DepartmentID : null;
+  }
+
+  // Transfer department: open modal preselected on the current department
+  // (Transfer stays disabled until another one is picked), default
+  // effective_date to today, submit via POST.
   askTransfer(user: User) {
     this.transferringUser.set(user);
-    this.transferForm.set({ department_id: null, effective_date: todayIso() });
+    this.transferForm.set({
+      department_id: this.currentDepartmentId(user),
+      effective_date: todayIso(),
+    });
   }
 
   cancelTransfer() {
@@ -269,7 +281,7 @@ export class UsersComponent {
   confirmTransfer() {
     const u = this.transferringUser();
     const f = this.transferForm();
-    if (!u || !f || !f.department_id) return;
+    if (!u || !f || !f.department_id || f.department_id === this.currentDepartmentId(u)) return;
 
     this.savingTransfer.set(true);
     this.http.post(`${this.API}/users/${u.UserID}/transfer/`, {

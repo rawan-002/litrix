@@ -68,6 +68,8 @@ OTHER_TENANT_USER = 9903112            # belongs to OTHER_TENANT
 RANK_CHANGE_LEFTOVER_ARABIC = 9903114   # Researcher row, AcademicRank 'أستاذ مساعد'
 REGISTRATION_MATCH = 9903115           # Researcher row, AcademicRank 'أستاذ مساعد'
 
+TWO_CURRENT_ROWS = 9903116              # current rows: DEPT_A 2020-01-01 and DEPT_B 2022-01-01
+
 PAPER_1 = 9903201
 INVITATION = 9903301
 
@@ -133,7 +135,9 @@ def seed(cur):
             'INSERT INTO "Users" '
             '("UserID","FirstName","LastName","Email","TenantID","UserType","IsActive","Litrix_ID") '
             "OVERRIDING SYSTEM VALUE VALUES (%s,'Test','User',%s,%s,'Researcher',TRUE,%s)",
-            [uid, f'test{uid}@example.com', tenant, f'Lit-{uid}'],
+            [uid, f'test{uid}@example.com', tenant,
+             # Six digits, like real IDs: the DB trigger derives the next one from the max.
+             f'Lit-{uid - 9000000}'],
         )
 
     for uid in [
@@ -141,7 +145,7 @@ def seed(cur):
         TRANSFER_REJECT_OTHER_TENANT_DEPT, TRANSFER_REJECT_EQUAL_STARTDATE,
         RANK_CHANGE_SUCCESS, RANK_CHANGE_ENGLISH_ALIAS,
         RANK_CHANGE_INVALID, DELETE_NO_PAPERS, DELETE_WITH_PAPERS, PERMISSION_TEST_TARGET,
-        RANK_CHANGE_LEFTOVER_ARABIC, REGISTRATION_MATCH,
+        RANK_CHANGE_LEFTOVER_ARABIC, REGISTRATION_MATCH, TWO_CURRENT_ROWS,
     ]:
         _user(uid, TENANT)
     _user(TRANSFER_NO_CURRENT_ROW, TENANT)
@@ -156,7 +160,7 @@ def seed(cur):
         TRANSFER_REJECT_OTHER_TENANT_DEPT, TRANSFER_REJECT_EQUAL_STARTDATE,
         RANK_CHANGE_SUCCESS, RANK_CHANGE_ENGLISH_ALIAS,
         RANK_CHANGE_INVALID, DELETE_NO_PAPERS, DELETE_WITH_PAPERS, PERMISSION_TEST_TARGET,
-        RANK_CHANGE_LEFTOVER_ARABIC, REGISTRATION_MATCH,
+        RANK_CHANGE_LEFTOVER_ARABIC, REGISTRATION_MATCH, TWO_CURRENT_ROWS,
     ]:
         cur.execute('INSERT INTO "Researcher" ("UserID") VALUES (%s)', [uid])
 
@@ -164,12 +168,15 @@ def seed(cur):
                 ['أستاذ مساعد', [RANK_CHANGE_LEFTOVER_ARABIC, REGISTRATION_MATCH]])
 
     for uid in [TRANSFER_SUCCESS, TRANSFER_REJECT_SAME_DEPT, TRANSFER_REJECT_BACKDATE,
-                TRANSFER_REJECT_OTHER_TENANT_DEPT, TRANSFER_REJECT_EQUAL_STARTDATE]:
+                TRANSFER_REJECT_OTHER_TENANT_DEPT, TRANSFER_REJECT_EQUAL_STARTDATE, TWO_CURRENT_ROWS]:
         cur.execute(
             'INSERT INTO "Works_In" ("UserID","DepartmentID","Role_Position","StartDate","IsCurrentPosition") '
             "VALUES (%s,%s,'Faculty','2020-01-01',TRUE)",
             [uid, DEPT_A],
         )
+
+    cur.execute('INSERT INTO "Works_In" ("UserID","DepartmentID","StartDate","IsCurrentPosition") '
+                "VALUES (%s,%s,'2022-01-01',TRUE)", [TWO_CURRENT_ROWS, DEPT_B])
 
     # A paper + Authors row so DELETE_WITH_PAPERS has a linked paper.
     cur.execute(
@@ -269,6 +276,30 @@ def t_transfer_requires_permission():
     )
     resp = views.transfer_user_department(req, PERMISSION_TEST_TARGET)
     return resp.status_code == 403
+
+
+# -- Users list (department shown + transfer modal preselection) --------------
+
+def _listed(user_id):
+    resp = views.list_users(_req('get', '/api/auth/users/', _admin()))
+    return next(u for u in resp.data['users'] if u['UserID'] == user_id)
+
+
+def t_list_users_returns_the_current_department():
+    u = _listed(TRANSFER_REJECT_SAME_DEPT)
+    none = _listed(RANK_CHANGE_INVALID)
+    return ((u['DepartmentID'], u['DepartmentName'], u['IsCurrentPosition']) == (DEPT_A, 'Dept A', True)
+            and (none['DepartmentID'], none['DepartmentName']) == (None, None))
+
+
+def t_transfer_closes_the_department_the_list_shows():
+    """Two current rows: the list shows the latest one (DEPT_B), and that is
+    the row transfer works on -- so DEPT_B itself is 'already there'."""
+    if _listed(TWO_CURRENT_ROWS)['DepartmentID'] != DEPT_B:
+        return False
+    resp = views.transfer_user_department(
+        _req('post', '/', _admin(), {'department_id': DEPT_B}), TWO_CURRENT_ROWS)
+    return resp.status_code == 400 and 'already' in resp.data['error']
 
 
 # -- Rank change -------------------------------------------------------------
@@ -406,6 +437,51 @@ def t_registration_different_rank_is_still_a_mismatch_in_english():
             and found[0]['our_value'] == 'Assistant Professor')
 
 
+# -- Approval ---------------------------------------------------------------
+
+def _approve(email, rank, stored_rank='no-user'):
+    """Approve a pending request; returns (response, stored rank after).
+    stored_rank: AcademicRank of a pre-existing profile with that email."""
+    with connection.cursor() as cur:
+        if stored_rank != 'no-user':
+            cur.execute('INSERT INTO "Users" ("FirstName","LastName","Email","TenantID","UserType") '
+                        "VALUES ('Old','Profile',%s,%s,'Researcher') RETURNING \"UserID\"", [email, TENANT])
+            cur.execute('INSERT INTO "Researcher" ("UserID","AcademicRank") VALUES (%s,%s)',
+                        [cur.fetchone()[0], stored_rank])
+        cur.execute('INSERT INTO "RegistrationRequest" ("TenantID","Email","FullName_En","AcademicRank",'
+                    '"PasswordHash","Status") VALUES (%s,%s,%s,%s,%s,%s) RETURNING "RequestID"',
+                    [TENANT, email, 'New Person', rank, 'x', 'pending'])
+        request_id = cur.fetchone()[0]
+    with mock.patch('accounts.email_service.send_registration_approved'), \
+            mock.patch.object(views, '_kickoff_initial_sync', return_value=None):
+        resp = views.approve_registration(
+            _req('post', '/', _admin(perms=('approve_registrations',))), request_id)
+    with connection.cursor() as cur:
+        cur.execute('SELECT r."AcademicRank" FROM "Researcher" r JOIN "Users" u ON u."UserID" = r."UserID" '
+                    'WHERE u."Email" = %s', [email])
+        return resp, cur.fetchone()[0]
+
+
+def t_approval_saves_the_requested_rank_in_english():
+    for i, (sent, expected) in enumerate([('AssistantProfessor', 'Assistant Professor'), ('أستاذ', 'Professor')]):
+        resp, stored = _approve(f'appr{i}@example.com', sent)
+        if (resp.status_code, stored, resp.data['rank_warning']) != (200, expected, None):
+            return False
+    return True
+
+
+def t_approval_fills_an_empty_rank_but_never_overwrites_one():
+    return (_approve('null@example.com', 'Lecturer', stored_rank=None)[1] == 'Lecturer'
+            and _approve('empty@example.com', 'Lecturer', stored_rank='')[1] == 'Lecturer'
+            and _approve('kept@example.com', 'Professor', stored_rank='Lecturer')[1] == 'Lecturer'
+            and _approve('norank@example.com', None, stored_rank='Lecturer')[1] == 'Lecturer')
+
+
+def t_approval_with_unrecognized_rank_warns_and_leaves_it_empty():
+    resp, stored = _approve('weird@example.com', 'Dean of Everything')
+    return resp.status_code == 200 and stored is None and 'Dean of Everything' in resp.data['rank_warning']
+
+
 # -- Delete guard --------------------------------------------------------
 
 def t_delete_with_papers_unregisters_keeps_authors_and_users_row():
@@ -465,7 +541,12 @@ def main():
         _run('transfer_reject_user_of_another_tenant', t_transfer_reject_user_of_another_tenant)
         _run('transfer_requires_permission', t_transfer_requires_permission)
 
-        for fn in (t_rank_change_arabic_input_stored_as_english_with_history,
+        for fn in (t_list_users_returns_the_current_department,
+                   t_transfer_closes_the_department_the_list_shows,
+                   t_approval_saves_the_requested_rank_in_english,
+                   t_approval_fills_an_empty_rank_but_never_overwrites_one,
+                   t_approval_with_unrecognized_rank_warns_and_leaves_it_empty,
+                   t_rank_change_arabic_input_stored_as_english_with_history,
                    t_rank_change_english_alias_stored_as_canonical_english,
                    t_rank_change_history_uses_english_for_a_leftover_arabic_rank,
                    t_registration_alias_and_arabic_stored_as_english,

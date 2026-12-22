@@ -43,8 +43,7 @@
           <select (change)="setDepartment($any($event.target).value)"
                   class="px-4 py-2 rounded-full bg-white border border-ink-200
                          text-sm font-medium text-ink-700 outline-none
-                         hover:border-ink-300 cursor-pointer min-w-[200px]"
-                  dir="rtl">
+                         hover:border-ink-300 cursor-pointer min-w-[200px]">
             <option value="all" [selected]="selectedDeptId() == null">
               All Departments
             </option>
@@ -59,7 +58,7 @@
           <!-- HoD: their dept as a static label -->
           <span class="px-4 py-2 rounded-full bg-ink-50 border border-ink-200
                        text-sm font-medium text-ink-700 min-w-[200px]
-                       text-center" dir="rtl">
+                       text-center">
             {{ d.departments[0].department_name }}
           </span>
         }
@@ -395,7 +394,7 @@
             </button>
           </div>
           @if (visibleDepartments()[0]; as dept) {
-            <div dir="rtl" class="text-base font-semibold text-ink-900 mb-3">
+            <div class="text-base font-semibold text-ink-900 mb-3">
               {{ dept.department_name }}
             </div>
             <div class="grid grid-cols-2 gap-3">
@@ -508,11 +507,11 @@
       <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
         @for (dept of visibleDepartments(); track dept.department_id) {
           <div class="border border-ink-200 rounded-lg p-5">
-            <div class="flex items-baseline justify-between mb-3" dir="rtl">
+            <div class="flex items-baseline justify-between mb-3">
               <h3 class="text-base font-semibold text-ink-900">
                 {{ dept.department_name }}
               </h3>
-              <div class="text-xs text-ink-400" dir="ltr">
+              <div class="text-xs text-ink-400">
                 {{ dept.total_researchers }} Total ·
                 {{ dept.active_researchers }} Active
               </div>
@@ -605,8 +604,7 @@
             @for (dept of visibleYearlyDepartments(); track dept.department_id) {
               <li>
                 <button (click)="toggleDept(dept.department_id)"
-                        class="w-full flex items-center justify-between py-4 text-start hover:bg-ink-50 transition-colors px-2 -mx-2 rounded"
-                        dir="rtl">
+                        class="w-full flex items-center justify-between py-4 text-start hover:bg-ink-50 transition-colors px-2 -mx-2 rounded">
                   <div class="flex-1 min-w-0">
                     <div class="text-sm font-medium text-ink-700">{{ dept.department_name }}</div>
                     <div class="text-xs text-ink-400 mt-1 flex gap-3">

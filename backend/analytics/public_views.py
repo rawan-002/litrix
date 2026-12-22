@@ -20,7 +20,22 @@ from rest_framework import decorators, response
 from rest_framework.permissions import AllowAny
 
 import academic_rank
+from .network_views import _display_name_expr
 from .researcher_views import _normalize_interests
+
+# English name for the public Excel export: same fallback as
+# analytics/exports.py, except that the last resort is the public Litrix_ID
+# instead of the email -- this export needs no login and must never carry an
+# email address.
+_PUBLIC_NAME_SQL = (
+    f"COALESCE({_display_name_expr('u')}, u.\"Litrix_ID\", 'Researcher #' || u.\"UserID\")"
+)
+
+
+def _join_authors(id_name_pairs):
+    """[[UserID, name], ...] -> 'Name A, Name B'. The query dedupes by UserID,
+    so two people with the same name are both listed."""
+    return ', '.join(sorted(name for _uid, name in id_name_pairs))
 
 
 def _resolve_tenant_or_404(tenant_slug):
@@ -1475,7 +1490,7 @@ def export_excel(request, tenant_slug=None):
     if 'researchers' in sheets:
         ws = wb.create_sheet('Researchers')
         _header_row(ws, [
-            'Researcher (AR)', 'Department', 'Rank',
+            'Researcher', 'Department', 'Rank',
             'Papers (window)', 'Citations (window)',
             'Papers (all-time)', 'Citations (all-time)',
             'h-index (all-time)', 'Status', 'Scholar ID', 'ORCID',
@@ -1483,7 +1498,7 @@ def export_excel(request, tenant_slug=None):
         with connection.cursor() as cur:
             cur.execute(f'''
                 SELECT
-                    u."FullName_Ar",
+                    {_PUBLIC_NAME_SQL},
                     d."DepartmentName",
                     r."AcademicRank",
                     COALESCE((SELECT COUNT(*) FROM "Authors" a
@@ -1528,9 +1543,11 @@ def export_excel(request, tenant_slug=None):
                 LEFT JOIN ({H_INDEX_PER_USER_SQL}) hi ON hi."UserID" = u."UserID"
                 WHERE u."UserType" = 'Researcher'
                   AND u."TenantID" = %s
-                ORDER BY 4 DESC NULLS LAST, u."FullName_Ar"
+                ORDER BY 4 DESC NULLS LAST, 1, u."UserID"
             ''', [years, tenant_id, years, tenant_id, tenant_id, tenant_id, tenant_id, tenant_id])
             for ri, row in enumerate(cur.fetchall(), 2):
+                row = list(row)
+                row[2] = academic_rank.canonical_rank_or_raw(row[2])
                 for ci, v in enumerate(row, 1):
                     ws.cell(row=ri, column=ci, value=v if v is not None else '')
         widths = [32, 22, 16, 14, 14, 14, 16, 12, 10, 14, 22]
@@ -1551,7 +1568,7 @@ def export_excel(request, tenant_slug=None):
                     SELECT
                         string_agg(DISTINCT d."DepartmentName", ', '),
                         rp."Title",
-                        string_agg(DISTINCT u."FullName_Ar", '، '),
+                        array_agg(DISTINCT ARRAY[u."UserID"::text, {_PUBLIC_NAME_SQL}]),
                         COALESCE(rp."RawData_Log"->>'Authors',
                                  rp."RawData_Log"->>'authors', ''),
                         j."JournalName",
@@ -1584,6 +1601,8 @@ def export_excel(request, tenant_slug=None):
                     ORDER BY 9 DESC
                 ''', [year, tenant_id])
                 for ri, row in enumerate(cur.fetchall(), 2):
+                    row = list(row)
+                    row[2] = _join_authors(row[2])
                     for ci, v in enumerate(row, 1):
                         ws.cell(row=ri, column=ci, value=v if v is not None else '')
             widths = [22, 60, 28, 50, 30, 10, 8, 12, 10, 30]
@@ -1604,7 +1623,7 @@ def export_excel(request, tenant_slug=None):
                     SELECT
                         string_agg(DISTINCT d."DepartmentName", ', '),
                         rp."Title",
-                        string_agg(DISTINCT u."FullName_Ar", '، '),
+                        array_agg(DISTINCT ARRAY[u."UserID"::text, {_PUBLIC_NAME_SQL}]),
                         COALESCE(rp."RawData_Log"->>'Authors',
                                  rp."RawData_Log"->>'authors', ''),
                         j."JournalName",
@@ -1629,6 +1648,8 @@ def export_excel(request, tenant_slug=None):
                     ORDER BY 7 DESC
                 ''', [year, tenant_id])
                 for ri, row in enumerate(cur.fetchall(), 2):
+                    row = list(row)
+                    row[2] = _join_authors(row[2])
                     for ci, v in enumerate(row, 1):
                         ws.cell(row=ri, column=ci, value=v if v is not None else '')
             widths = [22, 60, 28, 50, 40, 12, 10, 30]

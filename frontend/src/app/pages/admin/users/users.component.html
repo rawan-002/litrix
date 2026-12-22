@@ -57,9 +57,9 @@
                         [class.text-ink-600]="u.UserType !== 'Admin' && u.UserType !== 'HoD' && u.UserType !== 'Dean'">
                     {{ u.UserType }}
                   </span>
-                  @if (u.departmentname) {
-                    <span class="text-[10px] text-ink-500" dir="rtl">
-                      {{ u.departmentname }}
+                  @if (u.DepartmentName) {
+                    <span class="text-[10px] text-ink-500">
+                      {{ u.DepartmentName }}
                     </span>
                   }
                 </div>
@@ -329,6 +329,9 @@
             <div>
               <h3 class="text-lg font-semibold text-ink-900">Transfer department</h3>
               <p class="text-xs text-ink-400 mt-1" dir="auto">{{ displayName(tu) }}</p>
+              <p class="text-xs text-ink-500 mt-1">
+                Current department: {{ (tu.IsCurrentPosition && tu.DepartmentName) || 'None' }}
+              </p>
             </div>
             <button (click)="cancelTransfer()"
                     class="text-ink-400 hover:text-ink-700 text-xl leading-none">×</button>
@@ -361,7 +364,7 @@
               Cancel
             </button>
             <button (click)="confirmTransfer()"
-                    [disabled]="savingTransfer() || !f.department_id"
+                    [disabled]="savingTransfer() || !f.department_id || f.department_id === currentDepartmentId(tu)"
                     class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
                            hover:bg-ink-700 transition disabled:opacity-50">
               {{ savingTransfer() ? 'Transferring…' : 'Transfer' }}

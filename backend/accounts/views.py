@@ -1044,6 +1044,7 @@ def approve_registration(request, request_id):
     if not request.user.has_litrix_perm('approve_registrations'):
         return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
 
+    rank_warning = None
     with transaction.atomic():
         with connection.cursor() as cur:
             cur.execute('''
@@ -1144,11 +1145,21 @@ def approve_registration(request, request_id):
                 ])
                 new_user_id = cur.fetchone()[0]
 
+            # The requested rank fills an empty one; it never overwrites a
+            # rank already on record. Unrecognized text is not saved, only
+            # reported, so it can't block the approval.
+            canonical = academic_rank.canonical_rank(rank)
+            if rank and not canonical:
+                rank_warning = (f'Academic rank "{rank}" is not recognized and was not saved. '
+                                f'Set it from the Users page.')
             cur.execute('''
-                INSERT INTO "Researcher" ("UserID", "LastSyncedAt")
-                VALUES (%s, NULL)
-                ON CONFLICT ("UserID") DO NOTHING
-            ''', [new_user_id])
+                INSERT INTO "Researcher" ("UserID", "AcademicRank", "LastSyncedAt")
+                VALUES (%s, %s, NULL)
+                ON CONFLICT ("UserID") DO UPDATE
+                    SET "AcademicRank" = EXCLUDED."AcademicRank"
+                    WHERE EXCLUDED."AcademicRank" IS NOT NULL
+                      AND TRIM(COALESCE("Researcher"."AcademicRank", '')) = ''
+            ''', [new_user_id, canonical])
 
             if dept:
                 cur.execute('''
@@ -1202,6 +1213,7 @@ def approve_registration(request, request_id):
         'sync_kicked':   sync_job_id is not None,
         'sync_source':   'scholar' if sid else ('orcid' if oid else None),
         'sync_error':    sync_error,    # null on success, traceback message on failure
+        'rank_warning':  rank_warning,  # null unless the requested rank was not recognized
     })
 
 
@@ -1234,16 +1246,17 @@ def list_users(request):
                    u."Scholar_ID", u."Orcid_ID", u."Scopus_ID",
                    u."LastLoginAt", u."CreatedAt",
                    r."RoleID", r."Name" AS role_name,
-                   w."DepartmentID", d."DepartmentName",
+                   w."DepartmentID", d."DepartmentName", w."IsCurrentPosition",
                    resr."AcademicRank"
             FROM "Users" u
             LEFT JOIN "Role" r ON r."RoleID" = u."RoleID"
             LEFT JOIN LATERAL (
-                SELECT wi."DepartmentID"
+                SELECT wi."DepartmentID", wi."IsCurrentPosition"
                 FROM "Works_In" wi
                 WHERE wi."UserID" = u."UserID"
                 ORDER BY wi."IsCurrentPosition" DESC NULLS LAST,
-                         wi."StartDate"         DESC NULLS LAST
+                         wi."StartDate"         DESC NULLS LAST,
+                         wi."DepartmentID"
                 LIMIT 1
             ) w ON TRUE
             LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
@@ -1614,9 +1627,13 @@ def transfer_user_department(request, user_id):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # Same pick as list_users() when someone has two current rows (e.g. a
+        # head of another department), so the position closed here is the one
+        # the admin saw.
         cur.execute(
             'SELECT "DepartmentID", "StartDate", "Role_Position" FROM "Works_In" '
-            'WHERE "UserID" = %s AND "IsCurrentPosition" = TRUE',
+            'WHERE "UserID" = %s AND "IsCurrentPosition" = TRUE '
+            'ORDER BY "StartDate" DESC, "DepartmentID" LIMIT 1',
             [user_id],
         )
         current = cur.fetchone()

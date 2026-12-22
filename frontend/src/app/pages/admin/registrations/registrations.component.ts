@@ -62,10 +62,12 @@ export class RegistrationsComponent {
       user_id: number;
       sync_kicked: boolean;
       sync_source: 'scholar' | 'orcid' | null;
+      rank_warning: string | null;
     }>(`${this.API}/registrations/${id}/approve/`, {}).subscribe({
       next: res => {
         this.requests.update(r => r.filter(x => x.RequestID !== id));
         this.processing.set(null);
+        if (res.rank_warning) alert(res.rank_warning);
         // Tell the admin the backend already queued the publication scrape, so
         // they don't go fire it by hand from the Sync page.
         if (res.sync_kicked) {
