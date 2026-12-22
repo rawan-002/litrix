@@ -13,6 +13,7 @@ import {
   PublicApiService, ResearcherProfile, PaperSummary, PaperDetailResponse,
 } from '../services/public-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { rankLabel } from '../../shared/utils/rank-label';
 
 Chart.register(...registerables);
 
@@ -57,7 +58,7 @@ const CHART_MIN_YEAR = 2021;
                     {{ primaryName(p) }}
                   </h1>
                   <p class="text-sm text-gray-600 mt-2">
-                    <span *ngIf="p.academic_rank">{{ p.academic_rank }} · </span>
+                    <span *ngIf="p.academic_rank">{{ rankLabel(p.academic_rank) }} · </span>
                     {{ p.department_name || 'College of Computing & IT' }}
                     <span class="text-gray-300">·</span> Al-Baha University
                   </p>
@@ -365,6 +366,7 @@ export class PublicProfileComponent implements OnInit, AfterViewInit {
   private readonly destroyRef = inject(DestroyRef);
 
   readonly CHART_MIN_YEAR = CHART_MIN_YEAR;
+  readonly rankLabel = rankLabel;
 
   readonly profile = signal<ResearcherProfile | null>(null);
   readonly errorMsg = signal<string | null>(null);

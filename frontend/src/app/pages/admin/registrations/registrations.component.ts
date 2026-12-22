@@ -2,6 +2,7 @@ import { Component, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
+import { rankLabel } from '../../../shared/utils/rank-label';
 
 
 interface PendingRequest {
@@ -30,6 +31,8 @@ interface PendingRequest {
 export class RegistrationsComponent {
   private http = inject(HttpClient);
   private API = `${environment.apiBaseUrl}/auth`;
+
+  readonly rankLabel = rankLabel;
 
   readonly requests = signal<PendingRequest[]>([]);
   readonly loading = signal(true);

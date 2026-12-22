@@ -244,6 +244,31 @@ class KpiReportTests(unittest.TestCase):
         self.assertEqual([(int(r['PaperID']), r['EligibleAuthors']) for r in papers[DEPT_B]],
                          [(PAPER_JOURNAL, 'Test Bone')])
 
+    def test_evidence_shows_english_names_and_ranks_only(self):
+        # Every fallback step: Scholar name, Latin first+last, then email
+        # when the only name on file is Arabic (same as analytics/exports.py).
+        self.cur.execute('UPDATE "Users" SET "FullName_Ar" = %s, "ScholarDisplayName" = %s WHERE "UserID" = %s',
+                         ['محمد أحمد الغامدي', 'M. A. Alghamdi', PROF_A1])
+        self.cur.execute('UPDATE "Users" SET "FullName_Ar" = %s, "FirstName" = %s, "LastName" = %s '
+                         'WHERE "UserID" = %s', ['سعد علي', 'سعد', 'علي', ASSOC_A2])
+        self.cur.execute('UPDATE "Researcher" SET "AcademicRank" = %s WHERE "UserID" = %s', ['أستاذ', PROF_A1])
+        self.cur.execute('INSERT INTO "Authors" ("PaperID","UserID","AuthorOrder") VALUES (%s,%s,2)',
+                         [PAPER_JOURNAL, ASSOC_A2])
+        self.conn.commit()
+
+        email = f'test{ASSOC_A2}@example.com'
+        roster = {m['UserID']: (m['Name'], m['AcademicRank'])
+                  for m in script.fetch_dept_roster(self.conn, TENANT, DEPT_A)}
+        self.assertEqual(roster, {PROF_A1: ('M. A. Alghamdi', 'Professor'),
+                                  ASSOC_A2: (email, 'Associate Professor')})
+        rows = script.fetch_dept_papers_evidence(self.conn, TENANT, self.eligible_user_ids, DEPT_A, YEAR)
+        by_id = {r['PaperID']: r['EligibleAuthors'] for r in rows}
+        self.assertEqual(by_id[PAPER_JOURNAL], f'M. A. Alghamdi; {email}')
+        self.assertEqual(by_id[PAPER_PRE_REDIRECT], 'Test User')
+        # An unrecognized rank is reported as it is stored.
+        self.assertEqual(script.fetch_unknown_rank_faculty(self.conn, TENANT, DEPT_A),
+                         [{'UserID': UNKNOWN_A4, 'Name': 'Test User', 'AcademicRank': 'Some Weird Rank'}])
+
     def test_same_named_eligible_authors_are_both_listed(self):
         self.cur.execute('INSERT INTO "Authors" ("PaperID","UserID","AuthorOrder") VALUES (%s,%s,2)',
                           [PAPER_JOURNAL, ASSOC_A2])  # both are named "Test User"

@@ -15,6 +15,9 @@ from rest_framework.throttling import AnonRateThrottle
 from rest_framework_simplejwt.tokens import RefreshToken
 
 import academic_rank
+# Imported by name as well: _lookup_existing_for_registration() has a
+# parameter called academic_rank that shadows the module.
+from academic_rank import canonical_rank_or_raw, is_same_rank
 from json_utils import as_json
 
 logger = logging.getLogger(__name__)
@@ -236,7 +239,7 @@ def _lookup_existing_for_registration(
         'is_active_user':    is_active_user,
         'department_id':     row[6],
         'department_name':   row[7],
-        'academic_rank':     row[8],
+        'academic_rank':     canonical_rank_or_raw(row[8]),
         'papers_count':      row[9] or 0,
     }
 
@@ -289,14 +292,14 @@ def _lookup_existing_for_registration(
             ),
         })
 
-    # Academic rank — case-insensitive, trimmed compare.
+    # Academic rank — compared as ranks, not as text, so an Arabic and an
+    # English spelling of the same rank is not a mismatch.
     if _normalize(academic_rank) and _normalize(stored['academic_rank']):
-        if _normalize(academic_rank).lower() != \
-           _normalize(stored['academic_rank']).lower():
+        if not is_same_rank(academic_rank, stored['academic_rank']):
             mismatches.append({
                 'field':      'academic_rank',
                 'label':      'Academic Rank',
-                'your_value': academic_rank,
+                'your_value': canonical_rank_or_raw(academic_rank),
                 'our_value':  stored['academic_rank'],
             })
 
@@ -454,7 +457,8 @@ def register(request):
         'middle_name':  d.get('middle_name') or '',
         'last_name':    d.get('last_name') or '',
         'department_id': d.get('department_id'),
-        'academic_rank': d.get('academic_rank') or '',
+        # One stored spelling (English), whatever alias the form sent.
+        'academic_rank': canonical_rank_or_raw(d.get('academic_rank')) or '',
         'scholar_id':   d.get('scholar_id') or '',
         'orcid_id':     d.get('orcid_id') or '',
         'scopus_id':    d.get('scopus_id') or '',
@@ -1564,8 +1568,7 @@ def _parse_effective_date(request):
         return dt_date.fromisoformat(str(raw)), None
     except ValueError:
         return None, Response(
-            {'error': 'Invalid effective_date (expected YYYY-MM-DD)',
-             'error_ar': 'تاريخ غير صالح (الصيغة المطلوبة YYYY-MM-DD)'},
+            {'error': 'Invalid effective_date (expected YYYY-MM-DD)'},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
@@ -1585,8 +1588,7 @@ def transfer_user_department(request, user_id):
         department_id = int(request.data.get('department_id'))
     except (TypeError, ValueError):
         return Response(
-            {'error': 'department_id is required',
-             'error_ar': 'يجب تحديد القسم'},
+            {'error': 'department_id is required'},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
@@ -1608,7 +1610,7 @@ def transfer_user_department(request, user_id):
         )
         if not cur.fetchone():
             return Response(
-                {'error': 'Invalid department', 'error_ar': 'قسم غير صالح'},
+                {'error': 'Invalid department'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -1621,14 +1623,12 @@ def transfer_user_department(request, user_id):
 
         if current and current[0] == department_id:
             return Response(
-                {'error': 'User is already in this department',
-                 'error_ar': 'المستخدم بالفعل في هذا القسم'},
+                {'error': 'User is already in this department'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         if current and effective_date <= current[1]:
             return Response(
-                {'error': 'effective_date must be after the current position\'s start date',
-                 'error_ar': 'يجب أن يكون تاريخ النفاذ بعد تاريخ بدء المنصب الحالي'},
+                {'error': 'effective_date must be after the current position\'s start date'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -1672,20 +1672,17 @@ def transfer_user_department(request, user_id):
 
 @api_view(['PATCH'])
 def update_researcher_rank(request, user_id):
-    """Set a researcher's academic rank, storing the canonical Arabic label
+    """Set a researcher's academic rank, storing the canonical English label
     regardless of which Arabic/English alias was given (academic_rank.py),
     and logging the change into ResearcherRankHistory."""
     if not request.user.has_litrix_perm('manage_users'):
         return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
 
     tenant_id = request.user.tenant_id
-    new_rank = academic_rank.canonical_arabic_rank(request.data.get('rank'))
+    new_rank = academic_rank.canonical_rank(request.data.get('rank'))
     if not new_rank:
         return Response(
-            {
-                'error': f'Invalid rank. Allowed values: {", ".join(academic_rank.ALLOWED_RANK_ARABIC_LABELS)}',
-                'error_ar': f'رتبة غير صالحة. القيم المسموح بها: {", ".join(academic_rank.ALLOWED_RANK_ARABIC_LABELS)}',
-            },
+            {'error': f'Invalid rank. Allowed values: {", ".join(academic_rank.ALLOWED_RANK_LABELS)}'},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
@@ -1703,7 +1700,9 @@ def update_researcher_rank(request, user_id):
 
         cur.execute('SELECT "AcademicRank" FROM "Researcher" WHERE "UserID" = %s', [user_id])
         row = cur.fetchone()
-        old_rank = row[0] if row else None
+        # Canonical spelling here too, so a leftover Arabic value never makes
+        # an unchanged rank look like a promotion in the history.
+        old_rank = academic_rank.canonical_rank_or_raw(row[0]) if row else None
 
         with transaction.atomic():
             cur.execute(

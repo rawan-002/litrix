@@ -15,6 +15,7 @@ import {
   ResearcherSummary, TrendPoint, KpisResponse,
 } from '../services/public-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { rankLabel } from '../../shared/utils/rank-label';
 
 Chart.register(...registerables);
 
@@ -295,7 +296,7 @@ Chart.register(...registerables);
                   {{ r.department_name || '-' }}
                 </td>
                 <td class="px-6 py-4 text-sm text-gray-500">
-                  {{ r.academic_rank || '-' }}
+                  {{ rankLabel(r.academic_rank) }}
                 </td>
                 <td class="px-6 py-4 text-right font-semibold text-gray-900">
                   {{ r.total_papers | number }}
@@ -397,6 +398,8 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
   private readonly api = inject(PublicApiService);
   private readonly route = inject(ActivatedRoute);
   private readonly destroyRef = inject(DestroyRef);
+
+  readonly rankLabel = rankLabel;
 
   // --- state (signals) -----------------------------------------------
   readonly overview = signal<OverviewResponse | null>(null);

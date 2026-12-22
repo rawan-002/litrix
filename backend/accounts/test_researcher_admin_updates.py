@@ -25,6 +25,7 @@ import os
 import sys
 from datetime import date as dt_date, timedelta
 from types import SimpleNamespace
+from unittest import mock
 
 BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BACKEND)
@@ -64,7 +65,11 @@ DELETE_WITH_PAPERS = 9903110
 PERMISSION_TEST_TARGET = 9903111
 OTHER_TENANT_USER = 9903112            # belongs to OTHER_TENANT
 
+RANK_CHANGE_LEFTOVER_ARABIC = 9903114   # Researcher row, AcademicRank 'أستاذ مساعد'
+REGISTRATION_MATCH = 9903115           # Researcher row, AcademicRank 'أستاذ مساعد'
+
 PAPER_1 = 9903201
+INVITATION = 9903301
 
 RESULTS = {}
 
@@ -136,6 +141,7 @@ def seed(cur):
         TRANSFER_REJECT_OTHER_TENANT_DEPT, TRANSFER_REJECT_EQUAL_STARTDATE,
         RANK_CHANGE_SUCCESS, RANK_CHANGE_ENGLISH_ALIAS,
         RANK_CHANGE_INVALID, DELETE_NO_PAPERS, DELETE_WITH_PAPERS, PERMISSION_TEST_TARGET,
+        RANK_CHANGE_LEFTOVER_ARABIC, REGISTRATION_MATCH,
     ]:
         _user(uid, TENANT)
     _user(TRANSFER_NO_CURRENT_ROW, TENANT)
@@ -150,8 +156,12 @@ def seed(cur):
         TRANSFER_REJECT_OTHER_TENANT_DEPT, TRANSFER_REJECT_EQUAL_STARTDATE,
         RANK_CHANGE_SUCCESS, RANK_CHANGE_ENGLISH_ALIAS,
         RANK_CHANGE_INVALID, DELETE_NO_PAPERS, DELETE_WITH_PAPERS, PERMISSION_TEST_TARGET,
+        RANK_CHANGE_LEFTOVER_ARABIC, REGISTRATION_MATCH,
     ]:
         cur.execute('INSERT INTO "Researcher" ("UserID") VALUES (%s)', [uid])
+
+    cur.execute('UPDATE "Researcher" SET "AcademicRank" = %s WHERE "UserID" = ANY(%s)',
+                ['أستاذ مساعد', [RANK_CHANGE_LEFTOVER_ARABIC, REGISTRATION_MATCH]])
 
     for uid in [TRANSFER_SUCCESS, TRANSFER_REJECT_SAME_DEPT, TRANSFER_REJECT_BACKDATE,
                 TRANSFER_REJECT_OTHER_TENANT_DEPT, TRANSFER_REJECT_EQUAL_STARTDATE]:
@@ -263,7 +273,7 @@ def t_transfer_requires_permission():
 
 # -- Rank change -------------------------------------------------------------
 
-def t_rank_change_success_writes_history():
+def t_rank_change_arabic_input_stored_as_english_with_history():
     req = _req('patch', f'/api/auth/users/{RANK_CHANGE_SUCCESS}/rank/', _admin(), {'rank': 'أستاذ'})
     resp = views.update_researcher_rank(req, RANK_CHANGE_SUCCESS)
     if resp.status_code != 200:
@@ -276,13 +286,13 @@ def t_rank_change_success_writes_history():
             [RANK_CHANGE_SUCCESS],
         )
         hist = cur.fetchone()
-    return rank == 'أستاذ' and hist == (None, 'أستاذ', ADMIN_USER)
+    return rank == 'Professor' and hist == (None, 'Professor', ADMIN_USER)
 
 
-def t_rank_change_english_alias_stored_as_arabic():
+def t_rank_change_english_alias_stored_as_canonical_english():
     req = _req(
         'patch', f'/api/auth/users/{RANK_CHANGE_ENGLISH_ALIAS}/rank/', _admin(),
-        {'rank': 'Associate Professor'},
+        {'rank': 'AssociateProfessor'},
     )
     resp = views.update_researcher_rank(req, RANK_CHANGE_ENGLISH_ALIAS)
     if resp.status_code != 200:
@@ -290,13 +300,24 @@ def t_rank_change_english_alias_stored_as_arabic():
     with connection.cursor() as cur:
         cur.execute('SELECT "AcademicRank" FROM "Researcher" WHERE "UserID" = %s', [RANK_CHANGE_ENGLISH_ALIAS])
         rank = cur.fetchone()[0]
-    return rank == 'أستاذ مشارك'
+    return rank == 'Associate Professor'
+
+
+def t_rank_change_history_uses_english_for_a_leftover_arabic_rank():
+    req = _req('patch', f'/api/auth/users/{RANK_CHANGE_LEFTOVER_ARABIC}/rank/', _admin(),
+               {'rank': 'Associate Professor'})
+    if views.update_researcher_rank(req, RANK_CHANGE_LEFTOVER_ARABIC).status_code != 200:
+        return False
+    with connection.cursor() as cur:
+        cur.execute('SELECT "OldRank","NewRank" FROM "ResearcherRankHistory" WHERE "UserID" = %s',
+                    [RANK_CHANGE_LEFTOVER_ARABIC])
+        return cur.fetchall() == [('Assistant Professor', 'Associate Professor')]
 
 
 def t_rank_change_invalid_value_rejected():
     req = _req('patch', f'/api/auth/users/{RANK_CHANGE_INVALID}/rank/', _admin(), {'rank': 'Not A Real Rank'})
     resp = views.update_researcher_rank(req, RANK_CHANGE_INVALID)
-    if resp.status_code != 400:
+    if resp.status_code != 400 or set(resp.data) != {'error'} or not resp.data['error'].isascii():
         return False
     with connection.cursor() as cur:
         cur.execute('SELECT "AcademicRank" FROM "Researcher" WHERE "UserID" = %s', [RANK_CHANGE_INVALID])
@@ -316,6 +337,73 @@ def t_rank_change_tenant_isolation():
     req = _req('patch', f'/api/auth/users/{OTHER_TENANT_USER}/rank/', _admin(), {'rank': 'أستاذ'})
     resp = views.update_researcher_rank(req, OTHER_TENANT_USER)
     return resp.status_code == 404
+
+
+# -- Registration ------------------------------------------------------------
+
+def _register(email, rank, **extra):
+    """views.register() with the outgoing email stubbed out."""
+    body = {'email': email, 'password': 'Zq7-long-enough-pass', 'full_name_en': 'New Person',
+            'first_name': 'New', 'last_name': 'Person', 'academic_rank': rank, **extra}
+    # get_rate -> None disables the throttle: settings_local_test has no rate.
+    with mock.patch.object(views.AuthAnonThrottle, 'get_rate', return_value=None), \
+            mock.patch.object(views, 'send_verification_email', return_value=True), \
+            mock.patch.object(views, 'create_verification', return_value='000000'):
+        return views.register(_req('post', '/api/auth/register/', None, body))
+
+
+def t_registration_alias_and_arabic_stored_as_english():
+    cases = {'AssistantProfessor': 'Assistant Professor', 'AssociateProfessor': 'Associate Professor',
+             'Professor': 'Professor', 'Lecturer': 'Lecturer', 'أستاذ مشارك': 'Associate Professor'}
+    for i, (sent, expected) in enumerate(cases.items()):
+        resp = _register(f'reg9903{i}@example.com', sent)
+        if resp.status_code != 201:
+            return False
+        with connection.cursor() as cur:
+            cur.execute('SELECT "AcademicRank" FROM "RegistrationRequest" WHERE "RequestID" = %s',
+                        [resp.data['request_id']])
+            if cur.fetchone()[0] != expected:
+                return False
+    return True
+
+
+def t_invited_registration_alias_stored_as_english():
+    email = 'invited9903@example.com'
+    with connection.cursor() as cur:
+        cur.execute('INSERT INTO "Role" ("TenantID","Name") VALUES (%s,\'Researcher\') RETURNING "RoleID"', [TENANT])
+        role_id = cur.fetchone()[0]
+        cur.execute(
+            'INSERT INTO "Invitation" ("InvitationID","TenantID","Token","InvitedEmail","IntendedRoleID",'
+            '"IntendedUserType","ExpiresAt","InvitedByUserID") OVERRIDING SYSTEM VALUE '
+            "VALUES (%s,%s,'tok-9903301',%s,%s,'Researcher',NOW() + INTERVAL '1 day',%s)",
+            [INVITATION, TENANT, email, role_id, ADMIN_USER])
+    resp = _register(email, 'AssistantProfessor', invite='tok-9903301')
+    if resp.status_code != 201:
+        print('   ', resp.status_code, resp.data)
+        return False
+    with connection.cursor() as cur:
+        cur.execute('SELECT r."AcademicRank" FROM "Researcher" r JOIN "Users" u ON u."UserID" = r."UserID" '
+                    'WHERE u."Email" = %s', [email])
+        return cur.fetchone() == ('Assistant Professor',)
+
+
+def _rank_mismatches(form_rank):
+    result = views._lookup_existing_for_registration(
+        None, None, f'test{REGISTRATION_MATCH}@example.com', academic_rank=form_rank)
+    assert result['match_found']
+    return [m for m in result['mismatches'] if m['field'] == 'academic_rank']
+
+
+def t_registration_same_rank_in_another_spelling_is_not_a_mismatch():
+    # Stored value is Arabic: 'أستاذ مساعد'.
+    return not any(_rank_mismatches(r) for r in
+                   ('AssistantProfessor', 'Assistant Professor', 'أستاذ مساعد', ' assistant  professor '))
+
+
+def t_registration_different_rank_is_still_a_mismatch_in_english():
+    found = _rank_mismatches('Professor')
+    return (len(found) == 1 and found[0]['your_value'] == 'Professor'
+            and found[0]['our_value'] == 'Assistant Professor')
 
 
 # -- Delete guard --------------------------------------------------------
@@ -377,8 +465,14 @@ def main():
         _run('transfer_reject_user_of_another_tenant', t_transfer_reject_user_of_another_tenant)
         _run('transfer_requires_permission', t_transfer_requires_permission)
 
-        _run('rank_change_success_writes_history', t_rank_change_success_writes_history)
-        _run('rank_change_english_alias_stored_as_arabic', t_rank_change_english_alias_stored_as_arabic)
+        for fn in (t_rank_change_arabic_input_stored_as_english_with_history,
+                   t_rank_change_english_alias_stored_as_canonical_english,
+                   t_rank_change_history_uses_english_for_a_leftover_arabic_rank,
+                   t_registration_alias_and_arabic_stored_as_english,
+                   t_invited_registration_alias_stored_as_english,
+                   t_registration_same_rank_in_another_spelling_is_not_a_mismatch,
+                   t_registration_different_rank_is_still_a_mismatch_in_english):
+            _run(fn.__name__[2:], fn)
         _run('rank_change_invalid_value_rejected', t_rank_change_invalid_value_rejected)
         _run('rank_change_requires_permission', t_rank_change_requires_permission)
         _run('rank_change_tenant_isolation', t_rank_change_tenant_isolation)

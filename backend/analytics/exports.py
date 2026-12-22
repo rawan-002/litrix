@@ -12,7 +12,7 @@ from .stats import (
 )
 from .network_views import _display_name_expr
 
-# Same mapping the site uses (departments.component.ts RANK_EN) so the
+# Same mapping the site uses (frontend shared/utils/rank-label.ts) so the
 # exported Rank column reads in English instead of the raw Arabic
 # AcademicRank value stored in the DB. Keys are space-stripped + lower-cased.
 _RANK_EN = {

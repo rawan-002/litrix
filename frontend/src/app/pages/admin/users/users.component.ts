@@ -4,6 +4,7 @@ import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
 import { isLatinName, joinEnglishName } from '../../../shared/utils/researcher-name';
+import { RANK_OPTIONS, rankLabel } from '../../../shared/utils/rank-label';
 
 
 interface User {
@@ -37,10 +38,6 @@ interface Department {
   department_id: number;
   department_name: string;
 }
-
-// Canonical Arabic rank labels, mirroring backend/academic_rank.py's
-// ALLOWED_RANK_ARABIC_LABELS - kept in sync with that module.
-const RANK_OPTIONS = ['أستاذ', 'أستاذ مشارك', 'أستاذ مساعد', 'محاضر', 'معيد'];
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
@@ -86,6 +83,7 @@ export class UsersComponent {
   readonly search = signal('');
   readonly editingId = signal<number | null>(null);
   readonly rankOptions = RANK_OPTIONS;
+  readonly rankLabel = rankLabel;
 
   displayName(u: User): string {
     const fallbackEn = joinEnglishName(u.FirstName, u.LastName);
@@ -285,8 +283,7 @@ export class UsersComponent {
       },
       error: err => {
         this.savingTransfer.set(false);
-        const body = err?.error;
-        alert(body?.error_ar || body?.error || 'Failed to transfer department');
+        alert(err?.error?.error || 'Failed to transfer department');
       },
     });
   }
@@ -294,11 +291,10 @@ export class UsersComponent {
   // Rank change: open modal on a clone, default effective_date to today and
   // the rank select to the user's current rank (or the first option).
   askRankChange(user: User) {
+    const current = rankLabel(user.AcademicRank);
     this.rankEditingUser.set(user);
     this.rankForm.set({
-      rank: (user.AcademicRank && this.rankOptions.includes(user.AcademicRank))
-        ? user.AcademicRank
-        : this.rankOptions[0],
+      rank: this.rankOptions.includes(current) ? current : this.rankOptions[0],
       effective_date: todayIso(),
     });
   }
@@ -325,8 +321,7 @@ export class UsersComponent {
       },
       error: err => {
         this.savingRank.set(false);
-        const body = err?.error;
-        alert(body?.error_ar || body?.error || 'Failed to update rank');
+        alert(err?.error?.error || 'Failed to update rank');
       },
     });
   }

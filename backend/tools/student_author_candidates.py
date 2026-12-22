@@ -96,7 +96,7 @@ from book_part_exclusion import fetch_crossref_work  # noqa: E402
 from department_attribution import matcher  # noqa: E402
 from doi_pipeline.identity_match import parse_name_candidates  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
-from kpi_report import fetch_tenant_id  # noqa: E402
+from kpi_report import display_name, fetch_tenant_id  # noqa: E402
 
 setup_utf8_stdout()
 
@@ -142,7 +142,7 @@ def fetch_users(conn, tenant_id):
     author. Adds display name, identifiers and name variants."""
     users = _rows(conn, '''
         SELECT u."UserID", u."FirstName", u."MiddleName", u."LastName", u."FullName_Ar",
-               u."ScholarDisplayName", u."Orcid_ID", u."ORCID", r."ORCID_ID", r."OpenAlex_AuthorID"
+               u."ScholarDisplayName", u."Email", u."Orcid_ID", u."ORCID", r."ORCID_ID", r."OpenAlex_AuthorID"
         FROM "Users" u LEFT JOIN "Researcher" r ON r."UserID" = u."UserID"
         WHERE u."TenantID" = %s ORDER BY u."UserID"
     ''', [tenant_id])
@@ -150,7 +150,8 @@ def fetch_users(conn, tenant_id):
         parts = [(u[k] or '').strip() for k in ('FirstName', 'MiddleName', 'LastName')]
         short, full = f'{parts[0]} {parts[2]}'.strip(), ' '.join(p for p in parts if p)
         u['names'] = {n for n in (short, full, u['FullName_Ar'], u['ScholarDisplayName']) if n}
-        u['display'] = u['FullName_Ar'] or u['ScholarDisplayName'] or short
+        # English in the output; FullName_Ar above is for matching only.
+        u['display'] = display_name(u['UserID'], u['ScholarDisplayName'], u['FirstName'], u['LastName'], u['Email'])
         u['orcids'] = {matcher._normalize_orcid(u[k]) for k in ('ORCID_ID', 'Orcid_ID', 'ORCID')} - {''}
         u['name_keys'] = [k for k in (_name_key(n) for n in u['names']) if k]
     return users
@@ -492,7 +493,7 @@ def matched_users(entries, users, linked_names):
 
 def collect(papers, authors_by_paper, users, linked, patterns):
     """Returns (candidate rows, no-author-data rows)."""
-    display = {u['UserID']: u['display'] for u in users}
+    shown = {u['UserID']: u['display'] for u in users}
     people = []      # each: {'ids': set, 'names', 'affiliations', 'college', 'papers', 'faculty'}
     no_data = []
 
@@ -549,7 +550,7 @@ def collect(papers, authors_by_paper, users, linked, patterns):
             'PossibleFacultyMatch': '; '.join(hints),
             'PaperCount': len(person['papers']),
             'PaperIDs': '; '.join(str(x) for x in sorted(person['papers'])),
-            'FacultyCoAuthors': '; '.join(sorted(display[uid] for uid in person['faculty'])),
+            'FacultyCoAuthors': '; '.join(sorted(shown[uid] for uid in person['faculty'])),
             'ORCID': '; '.join(sorted(person['orcids'])),
             'OpenAlexAuthorID': '; '.join(sorted(person['oa_ids'])),
         })

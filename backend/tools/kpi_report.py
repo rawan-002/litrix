@@ -40,7 +40,8 @@ Output (reports/kpi_<year>/):
         KPI_PG12_Students, KPI_PG12_Note
     evidence_dept_<DepartmentID>_faculty.csv -- one row per eligible
         faculty member of that department: UserID, Name, AcademicRank,
-        PapersInYear, CitationsAllTimeJournal
+        PapersInYear, CitationsAllTimeJournal. Names and ranks are in
+        English (see display_name()), here and in the papers file
     evidence_dept_<DepartmentID>_papers.csv -- one row per distinct
         official paper attributed to that department (any year, any
         eligible author): PaperID, Title, DOI, PubYear, Venue, Citations,
@@ -74,6 +75,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from litrix_db import setup_utf8_stdout, require_explicit_local, db  # noqa: E402
 import academic_rank  # noqa: E402
+from analytics.display_name import resolve_display_name  # noqa: E402  (pure, no Django)
 
 setup_utf8_stdout()
 
@@ -158,6 +160,18 @@ def fetch_tenant_wide_eligible_user_ids(conn, tenant_id):
         return [r[0] for r in cur.fetchall()]
 
 
+def display_name(user_id, scholar_name, first_name, last_name, email):
+    """English display name with the same fallback as analytics/exports.py:
+    ScholarDisplayName, else a genuine Latin FirstName + LastName, else the
+    email -- never FullName_Ar."""
+    return resolve_display_name(scholar_name, first_name, last_name) or email or f'User #{user_id}'
+
+
+def _person(row):
+    return {'UserID': row[0], 'Name': display_name(*row[:5]),
+            'AcademicRank': academic_rank.canonical_rank_or_raw(row[5])}
+
+
 def fetch_dept_roster(conn, tenant_id, department_id):
     """Eligible-faculty headcount roster (current Works_In membership),
     dept-scoped if department_id is given -- (UserID, Name, AcademicRank).
@@ -168,7 +182,8 @@ def fetch_dept_roster(conn, tenant_id, department_id):
     params = [tenant_id, eligible_keys] + ([department_id] if department_id else [])
     with conn.cursor() as cur:
         cur.execute(f'''
-            SELECT u."UserID", COALESCE(u."FullName_Ar", u."FirstName" || ' ' || u."LastName"), r."AcademicRank"
+            SELECT u."UserID", u."ScholarDisplayName", u."FirstName", u."LastName", u."Email",
+                   r."AcademicRank"
             FROM "Users" u
             JOIN "Researcher" r ON r."UserID" = u."UserID"
             JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
@@ -177,7 +192,7 @@ def fetch_dept_roster(conn, tenant_id, department_id):
               AND {eligible_sql}{dept_clause}
             ORDER BY u."UserID"
         ''', params)
-        return [{'UserID': r[0], 'Name': r[1], 'AcademicRank': r[2]} for r in cur.fetchall()]
+        return [_person(r) for r in cur.fetchall()]
 
 
 def fetch_unknown_rank_faculty(conn, tenant_id, department_id):
@@ -190,7 +205,8 @@ def fetch_unknown_rank_faculty(conn, tenant_id, department_id):
     params = [tenant_id, eligible_keys, excluded_keys] + ([department_id] if department_id else [])
     with conn.cursor() as cur:
         cur.execute(f'''
-            SELECT u."UserID", COALESCE(u."FullName_Ar", u."FirstName" || ' ' || u."LastName"), r."AcademicRank"
+            SELECT u."UserID", u."ScholarDisplayName", u."FirstName", u."LastName", u."Email",
+                   r."AcademicRank"
             FROM "Users" u
             JOIN "Researcher" r ON r."UserID" = u."UserID"
             JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
@@ -199,7 +215,7 @@ def fetch_unknown_rank_faculty(conn, tenant_id, department_id):
               AND NOT {eligible_sql} AND NOT {excluded_sql}{dept_clause}
             ORDER BY u."UserID"
         ''', params)
-        return [{'UserID': r[0], 'Name': r[1], 'AcademicRank': r[2]} for r in cur.fetchall()]
+        return [_person(r) for r in cur.fetchall()]
 
 
 def compute_department_kpi_counts(conn, tenant_id, eligible_user_ids, department_id, year):
@@ -335,9 +351,8 @@ def fetch_dept_papers_evidence(conn, tenant_id, eligible_user_ids, department_id
                    COALESCE(rp."PubYear" = %s, FALSE) AS counts_for_p10,
                    {JOURNAL_VENUE_SQL} AS counts_for_p11,
                    array_agg(DISTINCT ARRAY[
-                       u."UserID"::text,
-                       COALESCE(u."FullName_Ar", u."FirstName" || ' ' || u."LastName")
-                   ]) AS eligible_authors
+                       u."UserID"::text, u."ScholarDisplayName", u."FirstName", u."LastName", u."Email"
+                   ]::text[]) AS eligible_authors
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             JOIN "Users" u ON u."UserID" = a."UserID"
@@ -356,7 +371,7 @@ def fetch_dept_papers_evidence(conn, tenant_id, eligible_user_ids, department_id
                 'Citations': r[5],
                 'CountsForP10': 'yes' if r[6] else 'no',
                 'CountsForP11': 'yes' if r[7] else 'no',
-                'EligibleAuthors': '; '.join(sorted(name for _uid, name in r[8])),
+                'EligibleAuthors': '; '.join(sorted(display_name(*author) for author in r[8])),
             }
             for r in cur.fetchall()
         ]

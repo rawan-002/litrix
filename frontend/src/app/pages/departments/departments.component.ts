@@ -9,6 +9,7 @@ import { RouterLink } from '@angular/router';
 import { LitrixApiService } from '../../services/litrix-api.service';
 import { AffiliationService } from '../../core/services/affiliation.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { rankLabel } from '../../shared/utils/rank-label';
 
 
 interface DeptCard {
@@ -203,27 +204,5 @@ export class DepartmentsComponent {
     }[key];
   }
 
-  // Ranks arrive both in Arabic (from the scrape) and English camelCase (from
-  // the registration dropdown). Normalise both to one clean English label;
-  // keys are space-stripped + lower-cased so both forms resolve, and unknown
-  // values pass through unchanged rather than showing a dash.
-  private static readonly RANK_EN: Record<string, string> = {
-    'أستاذ':         'Professor',
-    'أستاذمشارك':    'Associate Professor',
-    'أستاذمساعد':    'Assistant Professor',
-    'محاضر':         'Lecturer',
-    'معيد':          'Teaching Assistant',
-    'professor':           'Professor',
-    'associateprofessor':  'Associate Professor',
-    'assistantprofessor':  'Assistant Professor',
-    'lecturer':            'Lecturer',
-    'teachingassistant':   'Teaching Assistant',
-    'demonstrator':        'Teaching Assistant',
-  };
-
-  rankLabel(rank: string | null | undefined): string {
-    if (!rank) return '-';
-    const key = rank.trim().toLowerCase().replace(/\s+/g, '');
-    return DepartmentsComponent.RANK_EN[key] ?? rank.trim();
-  }
+  readonly rankLabel = rankLabel;
 }

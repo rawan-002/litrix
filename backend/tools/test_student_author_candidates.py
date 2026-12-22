@@ -245,6 +245,9 @@ class EndToEndTests(unittest.TestCase):
             self.cur.execute('INSERT INTO "Researcher" ("UserID","ORCID_ID","OpenAlex_AuthorID") VALUES (%s,%s,%s)',
                              [uid, orcid, oa_id])
 
+        # Arabic names are matched against, never shown.
+        self.cur.execute('UPDATE "Users" SET "FullName_Ar" = %s WHERE "UserID" = %s', ['محمد الغامدي', PROF])
+
         stored = [
             ship('M. A. Ghamdi', OURS, orcid='https://orcid.org/0000-0001-0000-0001'),   # PROF by ORCID
             ship('Mohamed G.', OURS, oa_id='https://openalex.org/A111'),                 # PROF by OpenAlex ID
@@ -356,6 +359,7 @@ class EndToEndTests(unittest.TestCase):
                                    P_NO_ID: ('no_identifier', '0', '0'),
                                    P_EMPTY: ('no_author_data', '0', '0')})
 
+        self.assertNotRegex(' '.join(v for r in rows for v in r.values()), '[\u0600-\u06ff]')
         # Nobody is labelled a student in the data itself.
         self.assertNotIn('student', ' '.join(header + [v for r in rows for v in r.values()]).lower())
         self.assertIn('candidates for human review', console)
