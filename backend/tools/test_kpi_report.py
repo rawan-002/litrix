@@ -178,7 +178,7 @@ class KpiReportTests(unittest.TestCase):
         self.assertEqual(evidence[ASSOC_A2]['PapersInYear'], 0)
 
     def test_dept_papers_evidence_lists_redirected_paper(self):
-        rows = script.fetch_dept_papers_evidence(self.conn, TENANT, self.eligible_user_ids, DEPT_A)
+        rows = script.fetch_dept_papers_evidence(self.conn, TENANT, self.eligible_user_ids, DEPT_A, YEAR)
         paper_ids = {r['PaperID'] for r in rows}
         self.assertEqual(paper_ids, {PAPER_JOURNAL, PAPER_CONFERENCE, PAPER_PRE_REDIRECT})
 
@@ -197,6 +197,60 @@ class KpiReportTests(unittest.TestCase):
             self.assertEqual(len(rows), 3)
             self.assertTrue(os.path.exists(os.path.join(tmp_dir, f'evidence_dept_{DEPT_A}_faculty.csv')))
             self.assertTrue(os.path.exists(os.path.join(tmp_dir, f'evidence_dept_{DEPT_A}_papers.csv')))
+
+    def test_paper_evidence_columns_reconcile_with_summary(self):
+        # Make the fixture earn it: a paper shared by both departments, a
+        # second eligible DEPT_A author on it, a non-eligible co-author,
+        # and distinguishable names.
+        for uid, last in [(PROF_A1, 'Aone'), (ASSOC_A2, 'Atwo'), (LECTURER_A3, 'Athree'), (PROF_B1, 'Bone')]:
+            self.cur.execute('UPDATE "Users" SET "LastName" = %s WHERE "UserID" = %s', [last, uid])
+        for order, uid in enumerate([ASSOC_A2, PROF_B1, LECTURER_A3], 2):
+            self.cur.execute('INSERT INTO "Authors" ("PaperID","UserID","AuthorOrder") VALUES (%s,%s,%s)',
+                              [PAPER_JOURNAL, uid, order])
+        self.conn.commit()
+
+        departments = [{'DepartmentID': DEPT_A, 'DepartmentName': 'Dept A Test'},
+                        {'DepartmentID': DEPT_B, 'DepartmentName': 'Dept B Test'}]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            script.write_outputs(*script.run_report(self.conn, TENANT, YEAR, departments), tmp_dir)
+
+            def read(name):
+                with open(os.path.join(tmp_dir, name), newline='', encoding='utf-8') as f:
+                    return list(csv.DictReader(f))
+            summary = {r['DepartmentID']: r for r in read('summary.csv')}
+            papers = {d: read(f'evidence_dept_{d}_papers.csv') for d in (DEPT_A, DEPT_B)}
+
+        for dept, rows in papers.items():
+            with self.subTest(dept=dept):
+                want = summary[str(dept)]
+                p10 = [r for r in rows if r['CountsForP10'] == 'yes']
+                p11 = [r for r in rows if r['CountsForP11'] == 'yes']
+                both = [r for r in p10 if r['CountsForP11'] == 'yes']
+                self.assertTrue(all(r[c] in ('yes', 'no') for r in rows for c in ('CountsForP10', 'CountsForP11')))
+                self.assertEqual(len(p10), int(want['Papers']))
+                self.assertEqual(sum(int(r['Citations']) for r in p11), int(want['Citations']))
+                self.assertEqual(len(both), int(want['PublicationsThisYear']))
+                self.assertEqual(sum(int(r['Citations']) for r in both), int(want['CitationsThisYear']))
+                names = {n for r in p10 for n in r['EligibleAuthors'].split('; ')}
+                self.assertEqual(len(names), int(want['PublishedFaculty']))
+
+        # Pin the absolute values too, so two equal wrongs can't pass.
+        a = {int(r['PaperID']): r for r in papers[DEPT_A]}
+        flags = {pid: (r['CountsForP10'], r['CountsForP11']) for pid, r in a.items()}
+        self.assertEqual(flags, {PAPER_JOURNAL: ('yes', 'yes'), PAPER_CONFERENCE: ('yes', 'no'),
+                                 PAPER_PRE_REDIRECT: ('no', 'yes')})
+        # Lecturer (not eligible) and the DEPT_B professor are not named in DEPT_A's file.
+        self.assertEqual(a[PAPER_JOURNAL]['EligibleAuthors'], 'Test Aone; Test Atwo')
+        self.assertEqual([(int(r['PaperID']), r['EligibleAuthors']) for r in papers[DEPT_B]],
+                         [(PAPER_JOURNAL, 'Test Bone')])
+
+    def test_same_named_eligible_authors_are_both_listed(self):
+        self.cur.execute('INSERT INTO "Authors" ("PaperID","UserID","AuthorOrder") VALUES (%s,%s,2)',
+                          [PAPER_JOURNAL, ASSOC_A2])  # both are named "Test User"
+        self.conn.commit()
+        rows = script.fetch_dept_papers_evidence(self.conn, TENANT, self.eligible_user_ids, DEPT_A, YEAR)
+        row = next(r for r in rows if r['PaperID'] == PAPER_JOURNAL)
+        self.assertEqual(row['EligibleAuthors'], 'Test User; Test User')
 
 
 class AcademicRankSharedWithScriptTests(unittest.TestCase):

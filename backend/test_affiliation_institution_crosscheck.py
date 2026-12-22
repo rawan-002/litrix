@@ -130,7 +130,7 @@ class TitleYearMatchTests(unittest.TestCase):
 class NoDoiEmptyTitleTokensTests(unittest.TestCase):
     """count_no_doi_empty_title_tokens(): papers with no DOI whose
     normalized title has ZERO tokens (e.g. Arabic-only titles --
-    _norm_title_tokens keeps only [a-z0-9]) -- outside title matching's
+    title_tokens keeps only Latin/digit tokens) -- outside title matching's
     reach regardless of MIN_TITLE_TOKENS."""
 
     def test_counts_no_doi_arabic_only_title(self):

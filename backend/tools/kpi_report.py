@@ -43,9 +43,17 @@ Output (reports/kpi_<year>/):
         PapersInYear, CitationsAllTimeJournal
     evidence_dept_<DepartmentID>_papers.csv -- one row per distinct
         official paper attributed to that department (any year, any
-        eligible author, so a human can see which rows qualify for --year/
-        journal-venue filtering themselves): PaperID, Title, DOI, PubYear,
-        Venue, Citations
+        eligible author): PaperID, Title, DOI, PubYear, Venue, Citations,
+        CountsForP10 (yes = PubYear is --year; also the P-09 papers),
+        CountsForP11 (yes = journal venue, any year), EligibleAuthors
+        (names of the eligible faculty who make the paper count for THIS
+        department, "; "-separated). Reconciles with summary.csv:
+            rows with CountsForP10=yes                      = Papers
+            SUM(Citations) where CountsForP11=yes           = Citations
+            the same two, CountsForP10=yes AND CountsForP11=yes
+                              = PublicationsThisYear / CitationsThisYear
+        A paper shared by two departments is listed in both files, so the
+        per-department files do not add up to the College Total row.
 
 Usage (run from backend/):
     python tools/kpi_report.py --tenant-slug <slug> [--year 2026] [--local]
@@ -103,7 +111,10 @@ SUMMARY_FIELDS = [
     'KPI_PG12_Students', 'KPI_PG12_Note',
 ]
 FACULTY_EVIDENCE_FIELDS = ['UserID', 'Name', 'AcademicRank', 'PapersInYear', 'CitationsAllTimeJournal']
-PAPER_EVIDENCE_FIELDS = ['PaperID', 'Title', 'DOI', 'PubYear', 'Venue', 'Citations']
+PAPER_EVIDENCE_FIELDS = [
+    'PaperID', 'Title', 'DOI', 'PubYear', 'Venue', 'Citations',
+    'CountsForP10', 'CountsForP11', 'EligibleAuthors',
+]
 
 
 # ---------------------------------------------------------------------------
@@ -302,33 +313,51 @@ def fetch_faculty_evidence(conn, user_ids, year):
     return result
 
 
-def fetch_dept_papers_evidence(conn, tenant_id, eligible_user_ids, department_id):
+def fetch_dept_papers_evidence(conn, tenant_id, eligible_user_ids, department_id, year):
     """Every distinct official paper (any year), authored by >=1 eligible
     faculty member, attributed to `department_id` via department_for_paper()
-    -- the full population underlying both P-10 (restricted to --year by
-    the caller) and P-11 (restricted to journal venue), so a human reader
-    can see which rows qualify for which KPI by eye."""
+    -- the full population underlying both P-10 and P-11. CountsForP10 /
+    CountsForP11 say which KPI each row feeds, using the same year filter
+    and the same JOURNAL_VENUE_SQL as compute_department_kpi_counts(), so
+    the columns reconcile with summary.csv (see module docstring).
+    EligibleAuthors lists only the authors whose own row passes the
+    department filter -- a co-author from another department is not named
+    here. Authors are de-duplicated by UserID, never by name."""
     if not eligible_user_ids:
         return []
     dept_filter_papers = ' AND department_for_paper(w."DepartmentID", rp."PubYear") = %s' if department_id else ''
     dept_params = [department_id] if department_id else []
     with conn.cursor() as cur:
         cur.execute(f'''
-            SELECT DISTINCT rp."PaperID", rp."Title", rp."DOI", rp."PubYear",
+            SELECT rp."PaperID", rp."Title", rp."DOI", rp."PubYear",
                    COALESCE(rp."VenueType", j."VenueType") AS venue,
-                   {CITES_EXPR} AS cites
+                   {CITES_EXPR} AS cites,
+                   COALESCE(rp."PubYear" = %s, FALSE) AS counts_for_p10,
+                   {JOURNAL_VENUE_SQL} AS counts_for_p11,
+                   array_agg(DISTINCT ARRAY[
+                       u."UserID"::text,
+                       COALESCE(u."FullName_Ar", u."FirstName" || ' ' || u."LastName")
+                   ]) AS eligible_authors
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
+            JOIN "Users" u ON u."UserID" = a."UserID"
             JOIN "Works_In" w ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
             WHERE a."UserID" = ANY(%s)
               AND rp."TenantID" = %s{dept_filter_papers}
               AND {NOT_RETRACTED_SQL}
               AND {AFFILIATION_VERIFIED_SQL}
+            GROUP BY rp."PaperID", j."JournalID"
             ORDER BY rp."PubYear" DESC, rp."PaperID"
-        ''', [eligible_user_ids, tenant_id] + dept_params)
+        ''', [year, eligible_user_ids, tenant_id] + dept_params)
         return [
-            {'PaperID': r[0], 'Title': r[1], 'DOI': r[2], 'PubYear': r[3], 'Venue': r[4] or '', 'Citations': r[5]}
+            {
+                'PaperID': r[0], 'Title': r[1], 'DOI': r[2], 'PubYear': r[3], 'Venue': r[4] or '',
+                'Citations': r[5],
+                'CountsForP10': 'yes' if r[6] else 'no',
+                'CountsForP11': 'yes' if r[7] else 'no',
+                'EligibleAuthors': '; '.join(sorted(name for _uid, name in r[8])),
+            }
             for r in cur.fetchall()
         ]
 
@@ -405,7 +434,7 @@ def run_report(conn, tenant_id, year, departments):
             per_user_evidence = fetch_faculty_evidence(conn, [m['UserID'] for m in roster], year)
             faculty_evidence_by_dept[department_id] = build_faculty_evidence_rows(roster, per_user_evidence)
             paper_evidence_by_dept[department_id] = fetch_dept_papers_evidence(
-                conn, tenant_id, eligible_user_ids_all, department_id)
+                conn, tenant_id, eligible_user_ids_all, department_id, year)
 
     return summary_rows, faculty_evidence_by_dept, paper_evidence_by_dept
 

@@ -57,8 +57,10 @@ if not os.environ.get('DATABASE_URL'):
     sys.exit(1)
 
 # Reuse the project's existing Al-Baha text matcher and title normalizer
-# instead of re-implementing them.
-from affiliation_verifier import detect_albaha_in_text, _norm_title_tokens  # noqa: E402
+# instead of re-implementing them. title_tokens() is imported from its own
+# module, never re-exported through affiliation_verifier.
+from affiliation_verifier import detect_albaha_in_text  # noqa: E402
+from doi_pipeline.normalize import title_tokens  # noqa: E402
 
 ALBAHA_OPENALEX_INSTITUTION_ID = 'I52207611'
 ALBAHA_ROR = '0403jak37'
@@ -194,7 +196,7 @@ def build_indexes(papers: list[dict]) -> tuple[dict[str, list[dict]], dict[froze
         if doi:
             doi_index.setdefault(doi, []).append(p)
         else:
-            toks = frozenset(_norm_title_tokens(p.get('Title')))
+            toks = title_tokens(p.get('Title'))
             if len(toks) >= MIN_TITLE_TOKENS:
                 title_index.setdefault(toks, []).append(p)
     return doi_index, title_index
@@ -212,7 +214,7 @@ def match_work_to_papers(
     if doi and doi in doi_index:
         return 'doi', doi_index[doi]
 
-    toks = frozenset(_norm_title_tokens(work.get('title')))
+    toks = title_tokens(work.get('title'))
     if len(toks) >= MIN_TITLE_TOKENS and toks in title_index:
         wy = work.get('publication_year')
         rows = [
@@ -393,7 +395,7 @@ def get_openalex_albaha_works(refresh: bool = False, for_date: Optional[str] = N
 def count_no_doi_empty_title_tokens(papers: list[dict]) -> int:
     """Papers with no DOI whose normalized title token set is EMPTY (not
     merely below MIN_TITLE_TOKENS) -- e.g. an Arabic-only title, since
-    _norm_title_tokens() keeps only [a-z0-9] tokens. Title matching can
+    title_tokens() keeps only Latin/digit tokens. Title matching can
     never reach these at all, regardless of the token-count threshold; this
     is reported separately so the summary shows how many papers are outside
     title matching's reach entirely."""
@@ -401,7 +403,7 @@ def count_no_doi_empty_title_tokens(papers: list[dict]) -> int:
     for p in papers:
         if normalize_doi(p.get('DOI')):
             continue
-        if not _norm_title_tokens(p.get('Title')):
+        if not title_tokens(p.get('Title')):
             count += 1
     return count
 
