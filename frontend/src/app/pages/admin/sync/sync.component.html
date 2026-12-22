@@ -119,7 +119,7 @@
       <div class="space-y-2">
         <!-- Latest 3 only, so the panel stays compact no matter how many came back -->
         @for (j of jobs().slice(0, 3); track j.JobID) {
-          <div class="flex items-center justify-between text-sm py-2 border-b border-ink-100 last:border-0">
+          <div class="flex items-center justify-between gap-3 text-sm py-2 border-b border-ink-100 last:border-0">
             <div class="flex items-center gap-3 min-w-0">
               <span class="text-[11px] px-2 py-0.5 rounded-full font-medium" [class]="statusBadge(j.Status)">
                 {{ j.Status }}
@@ -142,7 +142,7 @@
     <input type="text"
            [ngModel]="search()" (ngModelChange)="search.set($event)"
            placeholder="Search researcher..."
-           class="px-4 py-2 rounded-lg border border-ink-200 text-sm w-64
+           class="h-10 px-4 rounded-lg border border-ink-200 text-sm w-full sm:w-64
                   focus:border-accent outline-none" />
     <span class="text-xs text-ink-400">{{ filtered().length }} researchers</span>
   </div>
@@ -150,81 +150,54 @@
   @if (loading()) {
     <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
   } @else {
-    <div class="bg-white rounded-2xl shadow-card overflow-hidden">
-      <table class="w-full text-sm">
+    <!-- Below xl: one card per researcher. -->
+    <ul class="xl:hidden grid md:grid-cols-2 gap-3">
+      @for (r of filtered(); track r.UserID) {
+        <li class="bg-white rounded-2xl shadow-card p-4 min-w-0 flex flex-col gap-3">
+          <div class="min-w-0"><ng-container *ngTemplateOutlet="syncName; context: { $implicit: r }" /></div>
+          <div class="text-[10px] text-ink-500 font-mono" [class.hidden]="!r.Scholar_ID && !r.Orcid_ID"><ng-container *ngTemplateOutlet="syncIds; context: { $implicit: r }" /></div>
+          <dl class="grid grid-cols-2 gap-3 text-xs">
+            <div class="min-w-0">
+              <dt class="text-ink-400">Papers</dt>
+              <dd class="text-ink-700 font-medium mt-0.5 break-words">{{ r.papers }}</dd>
+            </div>
+            <div class="min-w-0">
+              <dt class="text-ink-400">Last sync</dt>
+              <dd class="text-ink-600 mt-0.5 break-words"><ng-container *ngTemplateOutlet="syncLast; context: { $implicit: r }" /></dd>
+            </div>
+          </dl>
+          <div class="mt-auto" [class.hidden]="!r.Scholar_ID && !r.Orcid_ID"><ng-container *ngTemplateOutlet="syncActions; context: { $implicit: r, card: true }" /></div>
+        </li>
+      }
+    </ul>
+
+    <!-- From xl up: the table. -->
+    <div class="hidden xl:block bg-white rounded-2xl shadow-card overflow-hidden">
+      <table class="w-full table-fixed text-sm">
         <thead class="bg-ink-50 border-b border-ink-100">
           <tr class="text-left text-[10px] uppercase tracking-wider text-ink-500">
             <th class="px-4 py-3 font-medium">Researcher</th>
-            <th class="px-4 py-3 font-medium">IDs</th>
-            <th class="px-4 py-3 font-medium">Papers</th>
-            <th class="px-4 py-3 font-medium">Last Sync</th>
-            <th class="px-4 py-3 font-medium text-right">Trigger</th>
+            <th class="px-4 py-3 font-medium w-52">IDs</th>
+            <th class="px-4 py-3 font-medium w-24">Papers</th>
+            <th class="px-4 py-3 font-medium w-40">Last Sync</th>
+            <th class="px-4 py-3 font-medium text-right w-64">Trigger</th>
           </tr>
         </thead>
         <tbody>
           @for (r of filtered(); track r.UserID) {
             <tr class="border-b border-ink-100 hover:bg-ink-50/50">
               <td class="px-4 py-3">
-                <div class="text-sm font-medium text-ink-900" dir="rtl">
-                  {{ r.FullName_En || r.FullName_Ar || r.Email }}
-                </div>
-                <div class="text-xs text-ink-400">{{ r.Email }}</div>
+                <ng-container *ngTemplateOutlet="syncName; context: { $implicit: r }" />
               </td>
               <td class="px-4 py-3 text-[10px] text-ink-500 font-mono">
-                @if (r.Scholar_ID) { <div>S: {{ r.Scholar_ID }}</div> }
-                @if (r.Orcid_ID)   { <div>O: {{ r.Orcid_ID }}</div> }
+                <ng-container *ngTemplateOutlet="syncIds; context: { $implicit: r }" />
               </td>
               <td class="px-4 py-3 text-sm text-ink-700 font-medium">{{ r.papers }}</td>
               <td class="px-4 py-3 text-xs text-ink-500">
-                <div>{{ formatDate(r.LastSyncedAt) }}</div>
-                @if (r.is_in_cooldown) {
-                  <div class="text-[10px] text-amber-600 mt-0.5">
-                    cooldown · {{ daysUntil(r.cooldown_until) }}d left
-                  </div>
-                }
+                <ng-container *ngTemplateOutlet="syncLast; context: { $implicit: r }" />
               </td>
               <td class="px-4 py-3 text-right">
-                <div class="flex gap-1.5 justify-end">
-                  @if (r.is_in_cooldown) {
-                    <!-- In cooldown: regular Sync disabled; Force only -->
-                    @if (r.Scholar_ID) {
-                      <button (click)="forceSync(r.UserID, 'scholar', r.papers)"
-                              [disabled]="triggering() !== null"
-                              title="Force re-sync - bypasses the cooldown"
-                              class="text-xs px-3 py-1 rounded-lg border border-amber-300
-                                     text-amber-700 hover:bg-amber-50 disabled:opacity-50">
-                        Force Scholar
-                      </button>
-                    }
-                    @if (r.Orcid_ID) {
-                      <button (click)="forceSync(r.UserID, 'orcid', r.papers)"
-                              [disabled]="triggering() !== null"
-                              title="Force re-sync - bypasses the cooldown"
-                              class="text-xs px-3 py-1 rounded-lg border border-amber-300
-                                     text-amber-700 hover:bg-amber-50 disabled:opacity-50">
-                        Force ORCID
-                      </button>
-                    }
-                  } @else {
-                    <!-- Eligible: standard Sync buttons -->
-                    @if (r.Scholar_ID) {
-                      <button (click)="trigger(r.UserID, 'scholar')"
-                              [disabled]="triggering() !== null"
-                              class="text-xs px-3 py-1 rounded-lg bg-ink-900 text-white
-                                     hover:bg-ink-700 disabled:opacity-50">
-                        Scholar
-                      </button>
-                    }
-                    @if (r.Orcid_ID) {
-                      <button (click)="trigger(r.UserID, 'orcid')"
-                              [disabled]="triggering() !== null"
-                              class="text-xs px-3 py-1 rounded-lg border border-ink-200
-                                     hover:bg-ink-50 disabled:opacity-50">
-                        ORCID
-                      </button>
-                    }
-                  }
-                </div>
+                <ng-container *ngTemplateOutlet="syncActions; context: { $implicit: r, card: false }" />
               </td>
             </tr>
           }
@@ -232,4 +205,74 @@
       </table>
     </div>
   }
+
+  <!-- Pieces shared by the card and table views. -->
+  <ng-template #syncName let-r>
+    <div class="text-sm font-medium text-ink-900 break-words" dir="auto">
+      {{ r.FullName_En || r.FullName_Ar || r.Email }}
+    </div>
+    <div class="text-xs text-ink-400 truncate" [title]="r.Email || ''">{{ r.Email }}</div>
+  </ng-template>
+
+  <ng-template #syncIds let-r>
+    @if (r.Scholar_ID) { <div class="break-all">S: {{ r.Scholar_ID }}</div> }
+    @if (r.Orcid_ID)   { <div class="break-all">O: {{ r.Orcid_ID }}</div> }
+  </ng-template>
+
+  <ng-template #syncLast let-r>
+    <div>{{ formatDate(r.LastSyncedAt) }}</div>
+    @if (r.is_in_cooldown) {
+      <div class="text-[10px] text-amber-600 mt-0.5">
+        cooldown · {{ daysUntil(r.cooldown_until) }}d left
+      </div>
+    }
+  </ng-template>
+
+  <ng-template #syncActions let-r let-card="card">
+    <div class="flex gap-1.5 justify-end">
+      @if (r.is_in_cooldown) {
+        <!-- In cooldown: regular Sync disabled; Force only -->
+        @if (r.Scholar_ID) {
+          <button (click)="forceSync(r.UserID, 'scholar', r.papers)"
+                  [disabled]="triggering() !== null"
+                  title="Force re-sync - bypasses the cooldown"
+                  [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
+                  class="rounded-lg border border-amber-300
+                         text-amber-700 hover:bg-amber-50 disabled:opacity-50">
+            Force Scholar
+          </button>
+        }
+        @if (r.Orcid_ID) {
+          <button (click)="forceSync(r.UserID, 'orcid', r.papers)"
+                  [disabled]="triggering() !== null"
+                  title="Force re-sync - bypasses the cooldown"
+                  [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
+                  class="rounded-lg border border-amber-300
+                         text-amber-700 hover:bg-amber-50 disabled:opacity-50">
+            Force ORCID
+          </button>
+        }
+      } @else {
+        <!-- Eligible: standard Sync buttons -->
+        @if (r.Scholar_ID) {
+          <button (click)="trigger(r.UserID, 'scholar')"
+                  [disabled]="triggering() !== null"
+                  [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
+                  class="rounded-lg bg-ink-900 text-white
+                         hover:bg-ink-700 disabled:opacity-50">
+            Scholar
+          </button>
+        }
+        @if (r.Orcid_ID) {
+          <button (click)="trigger(r.UserID, 'orcid')"
+                  [disabled]="triggering() !== null"
+                  [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
+                  class="rounded-lg border border-ink-200
+                         hover:bg-ink-50 disabled:opacity-50">
+            ORCID
+          </button>
+        }
+      }
+    </div>
+  </ng-template>
 </div>

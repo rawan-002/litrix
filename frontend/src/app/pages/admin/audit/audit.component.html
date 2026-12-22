@@ -24,15 +24,31 @@
       No audit log entries
     </div>
   } @else {
-    <div class="bg-white rounded-2xl shadow-card overflow-hidden">
-      <table class="w-full text-sm">
+    <!-- Below xl: one card per entry. -->
+    <ul class="xl:hidden grid md:grid-cols-2 gap-3">
+      @for (log of logs(); track log.LogID) {
+        <li class="bg-white rounded-2xl shadow-card p-4 min-w-0 flex flex-col gap-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0"><ng-container *ngTemplateOutlet="logAction; context: { $implicit: log }" /></div>
+            <div class="shrink-0 text-[11px] text-ink-500 font-mono">{{ formatDate(log.CreatedAt) }}</div>
+          </div>
+          <div class="min-w-0"><ng-container *ngTemplateOutlet="logUser; context: { $implicit: log }" /></div>
+          <div class="min-w-0 text-xs text-ink-500"><ng-container *ngTemplateOutlet="logTarget; context: { $implicit: log }" /></div>
+          <div class="mt-auto text-[10px] text-ink-400 font-mono break-all">IP: {{ log.IpAddress || '-' }}</div>
+        </li>
+      }
+    </ul>
+
+    <!-- From xl up: the table. -->
+    <div class="hidden xl:block bg-white rounded-2xl shadow-card overflow-hidden">
+      <table class="w-full table-fixed text-sm">
         <thead class="bg-ink-50 border-b border-ink-100">
           <tr class="text-left text-[10px] uppercase tracking-wider text-ink-500">
-            <th class="px-4 py-3 font-medium">Time</th>
+            <th class="px-4 py-3 font-medium w-44">Time</th>
             <th class="px-4 py-3 font-medium">User</th>
-            <th class="px-4 py-3 font-medium">Action</th>
+            <th class="px-4 py-3 font-medium w-56">Action</th>
             <th class="px-4 py-3 font-medium">Target</th>
-            <th class="px-4 py-3 font-medium">IP</th>
+            <th class="px-4 py-3 font-medium w-36">IP</th>
           </tr>
         </thead>
         <tbody>
@@ -42,27 +58,15 @@
                 {{ formatDate(log.CreatedAt) }}
               </td>
               <td class="px-4 py-3">
-                <div class="text-xs text-ink-900" dir="auto">{{ log.FullName_En || log.FullName_Ar || '-' }}</div>
-                <div class="text-[10px] text-ink-400">{{ log.Email || 'system' }}</div>
+                <ng-container *ngTemplateOutlet="logUser; context: { $implicit: log }" />
               </td>
               <td class="px-4 py-3">
-                <span class="text-[11px] px-2 py-0.5 rounded font-mono" [class]="badgeClass(log.Action)">
-                  {{ log.Action }}
-                </span>
+                <ng-container *ngTemplateOutlet="logAction; context: { $implicit: log }" />
               </td>
               <td class="px-4 py-3 text-xs text-ink-500">
-                @if (log.TargetType) {
-                  <span class="font-mono">{{ log.TargetType }}#{{ log.TargetID }}</span>
-                } @else {
-                  -
-                }
-                @if (formatMeta(log.Metadata)) {
-                  <div class="text-[10px] text-ink-400 mt-1 font-mono truncate max-w-xs">
-                    {{ formatMeta(log.Metadata) }}
-                  </div>
-                }
+                <ng-container *ngTemplateOutlet="logTarget; context: { $implicit: log }" />
               </td>
-              <td class="px-4 py-3 text-[10px] text-ink-400 font-mono">
+              <td class="px-4 py-3 text-[10px] text-ink-400 font-mono break-all">
                 {{ log.IpAddress || '-' }}
               </td>
             </tr>
@@ -71,4 +75,29 @@
       </table>
     </div>
   }
+
+  <!-- Pieces shared by the card and table views. -->
+  <ng-template #logUser let-log>
+    <div class="text-xs text-ink-900 break-words" dir="auto">{{ log.FullName_En || log.FullName_Ar || '-' }}</div>
+    <div class="text-[10px] text-ink-400 truncate" [title]="log.Email || ''">{{ log.Email || 'system' }}</div>
+  </ng-template>
+
+  <ng-template #logAction let-log>
+    <span class="inline-block max-w-full break-words text-[11px] px-2 py-0.5 rounded font-mono" [class]="badgeClass(log.Action)">
+      {{ log.Action }}
+    </span>
+  </ng-template>
+
+  <ng-template #logTarget let-log>
+    @if (log.TargetType) {
+      <span class="font-mono break-words">{{ log.TargetType }}#{{ log.TargetID }}</span>
+    } @else {
+      -
+    }
+    @if (formatMeta(log.Metadata)) {
+      <div class="text-[10px] text-ink-400 mt-1 font-mono truncate" [title]="formatMeta(log.Metadata)">
+        {{ formatMeta(log.Metadata) }}
+      </div>
+    }
+  </ng-template>
 </div>

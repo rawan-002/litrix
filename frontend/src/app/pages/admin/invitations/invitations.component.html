@@ -88,7 +88,7 @@
           </p>
           <div class="mt-3 flex items-center gap-2">
             <input readonly [value]="jc.url"
-                   class="flex-1 px-3 py-2 rounded-lg border border-accent/30
+                   class="flex-1 min-w-0 px-3 py-2 rounded-lg border border-accent/30
                           bg-white text-xs font-mono text-ink-700" />
             <button (click)="copyLink(jc.token)"
                     class="px-3 py-2 rounded-lg bg-accent text-white text-xs font-medium
@@ -104,8 +104,8 @@
   }
 
   <!-- Existing invitations list -->
-  <div class="bg-white rounded-2xl shadow-card overflow-hidden">
-    <div class="px-6 py-4 border-b border-ink-100">
+  <div class="xl:bg-white xl:rounded-2xl xl:shadow-card xl:overflow-hidden">
+    <div class="mb-3 xl:mb-0 xl:px-6 xl:py-4 xl:border-b xl:border-ink-100">
       <h2 class="text-sm font-semibold text-ink-900">Recent Invitations</h2>
     </div>
 
@@ -116,56 +116,73 @@
         No invitations issued yet.
       </div>
     } @else {
-      <table class="w-full text-sm">
+      <!-- Below xl: one card per invitation. -->
+      <ul class="xl:hidden grid md:grid-cols-2 gap-3">
+        @for (inv of invitations(); track inv.InvitationID) {
+          <li class="bg-white rounded-2xl shadow-card p-4 min-w-0 flex flex-col gap-3">
+            <div class="flex items-start justify-between gap-3">
+              <div class="min-w-0">
+                <div class="text-sm font-medium text-ink-900 break-words">{{ inv.InvitedEmail }}</div>
+                <div class="mt-1"><ng-container *ngTemplateOutlet="invRole; context: { $implicit: inv }" /></div>
+              </div>
+              <div class="shrink-0">
+                <ng-container *ngTemplateOutlet="invStatus; context: { $implicit: inv }" />
+              </div>
+            </div>
+            <dl class="grid grid-cols-2 gap-3 text-xs">
+              <div class="min-w-0">
+                <dt class="text-ink-400">Department</dt>
+                <dd class="text-ink-600 mt-0.5 break-words">{{ inv.DepartmentName || '-' }}</dd>
+              </div>
+              <div class="min-w-0">
+                <dt class="text-ink-400">Expires</dt>
+                <dd class="text-ink-600 mt-0.5 break-words">{{ formatDate(inv.ExpiresAt) }}</dd>
+              </div>
+              @if (inv.used_by_email) {
+                <div class="col-span-2 min-w-0">
+                  <dt class="text-ink-400">Used by</dt>
+                  <dd class="text-ink-600 mt-0.5 break-words">{{ inv.used_by_email }}</dd>
+                </div>
+              }
+            </dl>
+            <div class="mt-auto"><ng-container *ngTemplateOutlet="invActions; context: { $implicit: inv, card: true }" /></div>
+          </li>
+        }
+      </ul>
+
+      <!-- From xl up: the table. -->
+      <table class="hidden xl:table w-full table-fixed text-sm">
         <thead class="bg-ink-50 border-b border-ink-100">
           <tr class="text-left text-[10px] uppercase tracking-wider text-ink-500">
             <th class="px-4 py-3 font-medium">Email</th>
-            <th class="px-4 py-3 font-medium">Role</th>
-            <th class="px-4 py-3 font-medium">Department</th>
-            <th class="px-4 py-3 font-medium">Status</th>
-            <th class="px-4 py-3 font-medium">Expires</th>
-            <th class="px-4 py-3 font-medium text-right">Actions</th>
+            <th class="px-4 py-3 font-medium w-28">Role</th>
+            <th class="px-4 py-3 font-medium w-40">Department</th>
+            <th class="px-4 py-3 font-medium w-36">Status</th>
+            <th class="px-4 py-3 font-medium w-28">Expires</th>
+            <th class="px-4 py-3 font-medium text-right w-48">Actions</th>
           </tr>
         </thead>
         <tbody>
           @for (inv of invitations(); track inv.InvitationID) {
             <tr class="border-b border-ink-100 hover:bg-ink-50/50">
-              <td class="px-4 py-3 text-ink-900">{{ inv.InvitedEmail }}</td>
+              <td class="px-4 py-3 text-ink-900 break-words">{{ inv.InvitedEmail }}</td>
               <td class="px-4 py-3">
-                <span class="text-[11px] px-2 py-0.5 rounded bg-accent-light text-accent font-medium">
-                  {{ inv.IntendedUserType }}
-                </span>
+                <ng-container *ngTemplateOutlet="invRole; context: { $implicit: inv }" />
               </td>
               <td class="px-4 py-3 text-xs text-ink-600">
                 {{ inv.DepartmentName || '-' }}
               </td>
               <td class="px-4 py-3">
-                <span class="text-[11px] px-2 py-0.5 rounded-full font-medium"
-                      [class]="statusBadge(inv.status)">
-                  {{ inv.status }}
-                </span>
+                <ng-container *ngTemplateOutlet="invStatus; context: { $implicit: inv }" />
                 @if (inv.used_by_email) {
-                  <div class="text-[10px] text-ink-400 mt-1">by {{ inv.used_by_email }}</div>
+                  <div class="text-[10px] text-ink-400 mt-1 break-words">by {{ inv.used_by_email }}</div>
                 }
               </td>
               <td class="px-4 py-3 text-xs text-ink-500">
                 {{ formatDate(inv.ExpiresAt) }}
               </td>
               <td class="px-4 py-3 text-right">
-                <div class="flex justify-end gap-1.5">
-                  @if (inv.status === 'pending') {
-                    <button (click)="copyLink(inv.Token)"
-                            class="text-xs px-3 py-1 rounded-lg border border-ink-200
-                                   hover:bg-ink-50 transition">
-                      Copy link
-                    </button>
-                  }
-                  <button (click)="revoke(inv)"
-                          class="text-xs px-3 py-1 rounded-lg border border-red-200
-                                 text-red-600 hover:bg-red-50 transition">
-                    {{ actionLabel(inv) }}
-                  </button>
-                </div>
+                <ng-container *ngTemplateOutlet="invActions; context: { $implicit: inv, card: false }" />
               </td>
             </tr>
           }
@@ -173,4 +190,37 @@
       </table>
     }
   </div>
+
+  <!-- Pieces shared by the card and table views. -->
+  <ng-template #invRole let-inv>
+    <span class="text-[11px] px-2 py-0.5 rounded bg-accent-light text-accent font-medium">
+      {{ inv.IntendedUserType }}
+    </span>
+  </ng-template>
+
+  <ng-template #invStatus let-inv>
+    <span class="text-[11px] px-2 py-0.5 rounded-full font-medium"
+          [class]="statusBadge(inv.status)">
+      {{ inv.status }}
+    </span>
+  </ng-template>
+
+  <ng-template #invActions let-inv let-card="card">
+    <div class="flex justify-end gap-1.5">
+      @if (inv.status === 'pending') {
+        <button (click)="copyLink(inv.Token)"
+                [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
+                class="rounded-lg border border-ink-200
+                       hover:bg-ink-50 transition">
+          Copy link
+        </button>
+      }
+      <button (click)="revoke(inv)"
+              [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
+              class="rounded-lg border border-red-200
+                     text-red-600 hover:bg-red-50 transition">
+        {{ actionLabel(inv) }}
+      </button>
+    </div>
+  </ng-template>
 </div>

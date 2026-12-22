@@ -129,7 +129,7 @@
 @if (showRejectDialog()) {
   <div class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4"
        (click)="closeRejectDialog()">
-    <div class="bg-white rounded-2xl shadow-xl max-w-md w-full p-5" (click)="$event.stopPropagation()">
+    <div class="bg-white rounded-2xl shadow-xl max-w-md w-full p-5 max-h-[90vh] overflow-y-auto" (click)="$event.stopPropagation()">
       <h2 class="text-sm font-semibold text-ink-900 mb-1">Reject this submission</h2>
       <label class="block text-xs text-ink-500 mt-3 mb-1.5">Reason (required)</label>
       <textarea rows="3" [value]="rejectReason()" (input)="rejectReason.set($any($event.target).value)"

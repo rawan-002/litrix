@@ -42,38 +42,49 @@
   } @else if (submissions().length === 0) {
     <div class="text-center py-16 text-sm text-ink-400">Nothing here.</div>
   } @else {
-    <div class="bg-white rounded-2xl border border-ink-100 overflow-hidden">
-      <table class="w-full text-sm">
+    <!-- Below xl: one card per submission. -->
+    <ul class="xl:hidden grid md:grid-cols-2 gap-3">
+      @for (s of submissions(); track s.submissionId) {
+        <li class="bg-white rounded-2xl border border-ink-100 p-4 min-w-0 flex flex-col gap-3">
+          <div class="flex items-start justify-between gap-3">
+            <div dir="auto" class="min-w-0 text-sm font-medium text-ink-900 break-words">{{ s.researcherName }}</div>
+            <div class="shrink-0"><ng-container *ngTemplateOutlet="statusPill; context: { $implicit: s }" /></div>
+          </div>
+          <div class="text-xs text-ink-600 break-all">{{ s.doi }}</div>
+          <div class="flex items-center gap-3 text-xs text-ink-500">
+            <ng-container *ngTemplateOutlet="typePill; context: { $implicit: s }" />
+            {{ s.createdAt | date:'mediumDate' }}
+          </div>
+          <a [routerLink]="['/admin/paper-submissions', s.submissionId]"
+             class="mt-auto h-10 rounded-lg border border-ink-200 flex items-center justify-center
+                    text-sm font-medium text-accent hover:bg-ink-50 transition-colors">Review</a>
+        </li>
+      }
+    </ul>
+
+    <!-- From xl up: the table. -->
+    <div class="hidden xl:block bg-white rounded-2xl border border-ink-100 overflow-hidden">
+      <table class="w-full table-fixed text-sm">
         <thead>
           <tr class="border-b border-ink-100 text-left text-xs text-ink-500 uppercase tracking-wide">
-            <th class="px-4 py-3 font-medium">Submitted by</th>
+            <th class="px-4 py-3 font-medium w-56">Submitted by</th>
             <th class="px-4 py-3 font-medium">DOI</th>
             <th class="px-4 py-3 font-medium w-20">Type</th>
-            <th class="px-4 py-3 font-medium w-32">Status</th>
-            <th class="px-4 py-3 font-medium w-28">Created</th>
-            <th class="px-4 py-3 font-medium w-20"></th>
+            <th class="px-4 py-3 font-medium w-36">Status</th>
+            <th class="px-4 py-3 font-medium w-32">Created</th>
+            <th class="px-4 py-3 font-medium w-24"></th>
           </tr>
         </thead>
         <tbody class="divide-y divide-ink-100">
           @for (s of submissions(); track s.submissionId) {
             <tr class="hover:bg-ink-50 transition-colors">
-              <td dir="auto" class="px-4 py-3 font-medium text-ink-900">{{ s.researcherName }}</td>
-              <td dir="auto" class="px-4 py-3 text-ink-600">{{ s.doi }}</td>
+              <td dir="auto" class="px-4 py-3 font-medium text-ink-900 break-words">{{ s.researcherName }}</td>
+              <td dir="auto" class="px-4 py-3 text-ink-600 break-words">{{ s.doi }}</td>
               <td class="px-4 py-3">
-                <span class="text-[11px] px-2 py-0.5 rounded-full bg-ink-100 text-ink-600 font-medium">
-                  {{ s.submissionType === 'CLAIM' ? 'Claim' : 'New' }}
-                </span>
+                <ng-container *ngTemplateOutlet="typePill; context: { $implicit: s }" />
               </td>
               <td class="px-4 py-3">
-                <span class="text-[11px] px-2.5 py-1 rounded-full font-medium"
-                      [class.bg-amber-50]="s.status === 'PENDING_REVIEW' || s.status === 'REVIEWER_UNASSIGNED'"
-                      [class.text-amber-700]="s.status === 'PENDING_REVIEW' || s.status === 'REVIEWER_UNASSIGNED'"
-                      [class.bg-green-50]="s.status === 'APPROVED'"
-                      [class.text-green-700]="s.status === 'APPROVED'"
-                      [class.bg-red-50]="s.status === 'REJECTED'"
-                      [class.text-red-700]="s.status === 'REJECTED'">
-                  {{ statusLabel(s.status) }}
-                </span>
+                <ng-container *ngTemplateOutlet="statusPill; context: { $implicit: s }" />
               </td>
               <td class="px-4 py-3 text-ink-500 text-xs">{{ s.createdAt | date:'mediumDate' }}</td>
               <td class="px-4 py-3">
@@ -96,4 +107,23 @@
       </div>
     }
   }
+
+  <!-- Pieces shared by the card and table views. -->
+  <ng-template #typePill let-s>
+    <span class="text-[11px] px-2 py-0.5 rounded-full bg-ink-100 text-ink-600 font-medium">
+      {{ s.submissionType === 'CLAIM' ? 'Claim' : 'New' }}
+    </span>
+  </ng-template>
+
+  <ng-template #statusPill let-s>
+    <span class="text-[11px] px-2.5 py-1 rounded-full font-medium"
+          [class.bg-amber-50]="s.status === 'PENDING_REVIEW' || s.status === 'REVIEWER_UNASSIGNED'"
+          [class.text-amber-700]="s.status === 'PENDING_REVIEW' || s.status === 'REVIEWER_UNASSIGNED'"
+          [class.bg-green-50]="s.status === 'APPROVED'"
+          [class.text-green-700]="s.status === 'APPROVED'"
+          [class.bg-red-50]="s.status === 'REJECTED'"
+          [class.text-red-700]="s.status === 'REJECTED'">
+      {{ statusLabel(s.status) }}
+    </span>
+  </ng-template>
 </div>

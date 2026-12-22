@@ -9,7 +9,7 @@
 
   <!-- Totals strip -->
   @if (!loading()) {
-    <div class="grid grid-cols-4 gap-4 mb-8">
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
       <div class="bg-white rounded-2xl border border-ink-200 p-4">
         <div class="text-2xl font-semibold text-ink-900">{{ totals().depts }}</div>
         <div class="text-xs text-ink-400 mt-1 uppercase tracking-wider">Departments</div>
@@ -45,14 +45,14 @@
         </button>
       }
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex items-center gap-2 w-full sm:w-auto">
       <!-- Al-Baha filter is now the single global toggle in the top bar. -->
       <input type="text"
              placeholder="Search department..."
              [value]="search()"
              (input)="search.set($any($event.target).value)"
              class="px-3 py-1.5 rounded-lg border border-ink-200 text-sm
-                    focus:border-accent outline-none w-56" />
+                    focus:border-accent outline-none w-full sm:w-56" />
     </div>
   </div>
 
@@ -84,7 +84,7 @@
                 <h3 class="text-base font-semibold text-ink-900">
                   {{ d.department_name }}
                 </h3>
-                <div class="grid grid-cols-5 gap-6 mt-3 max-w-2xl">
+                <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 sm:gap-6 mt-3 max-w-2xl">
                   <div>
                     <div class="text-lg font-semibold text-ink-900">{{ d.total_researchers }}</div>
                     <div class="text-[10px] uppercase tracking-wider text-ink-400 mt-0.5">
@@ -148,7 +148,7 @@
 
           <!-- Inline researchers panel -->
           @if (expandedId() === d.department_id) {
-            <div class="border-t border-ink-100 bg-ink-50/40 px-5 py-4">
+            <div class="border-t border-ink-100 bg-ink-50 px-5 py-4">
               @if (resLoading()) {
                 <div class="text-center text-ink-400 py-4 text-sm">Loading researchers...</div>
               } @else if (researchers().length === 0) {
@@ -156,47 +156,53 @@
                   No researchers in this department.
                 </div>
               } @else {
-                <table class="w-full text-sm">
-                  <thead class="text-xs text-ink-400 uppercase tracking-wider">
-                    <tr>
-                      <th class="text-left py-2 pr-3">Researcher</th>
-                      <th class="text-left py-2 px-3">Rank</th>
-                      <th class="text-right py-2 px-3">Papers</th>
-                      <th class="text-right py-2 px-3">Citations</th>
-                      <th class="text-right py-2 px-3">h-index</th>
-                      <th class="text-right py-2 px-3">Q1</th>
-                      <th class="text-left py-2 pl-3"></th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-ink-100">
-                    @for (r of researchers(); track r.user_id) {
-                      <tr class="hover:bg-white">
-                        <td class="py-2 pr-3 text-left" dir="auto">
-                          {{ primaryName(r) }}
-                        </td>
-                        <td class="py-2 px-3 text-ink-600">{{ rankLabel(r.academic_rank) }}</td>
-                        <td class="py-2 px-3 text-right text-ink-700 font-medium">
-                          {{ r.total_papers }}
-                        </td>
-                        <td class="py-2 px-3 text-right text-ink-700">
-                          {{ r.total_citations | number }}
-                        </td>
-                        <td class="py-2 px-3 text-right text-ink-700 font-medium">
-                          {{ r.h_index }}
-                        </td>
-                        <td class="py-2 px-3 text-right text-accent font-medium">
-                          {{ r.q1_papers }}
-                        </td>
-                        <td class="py-2 pl-3">
-                          @if (r.litrix_id) {
-                            <a [routerLink]="['/profile', r.litrix_id]"
-                               class="text-xs text-accent hover:underline">View →</a>
-                          }
-                        </td>
+                <!-- Scrolls inside its own box on narrow screens; the name
+                     column stays in place. -->
+                <div class="overflow-x-auto" tabindex="0" role="region"
+                     [attr.aria-label]="'Researchers in ' + d.department_name">
+                  <table class="w-full min-w-[36rem] text-sm">
+                    <thead class="text-xs text-ink-400 uppercase tracking-wider">
+                      <tr>
+                        <th class="text-left py-2 pr-3 sticky left-0 bg-ink-50">Researcher</th>
+                        <th class="text-left py-2 px-3">Rank</th>
+                        <th class="text-right py-2 px-3">Papers</th>
+                        <th class="text-right py-2 px-3">Citations</th>
+                        <th class="text-right py-2 px-3 whitespace-nowrap">h-index</th>
+                        <th class="text-right py-2 px-3">Q1</th>
+                        <th class="text-left py-2 pl-3"></th>
                       </tr>
-                    }
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody class="divide-y divide-ink-100">
+                      @for (r of researchers(); track r.user_id) {
+                        <tr class="group hover:bg-white">
+                          <td class="py-2 pr-3 text-left break-words max-w-[8.5rem] sm:max-w-[16rem]
+                                   sticky left-0 bg-ink-50 group-hover:bg-white" dir="auto">
+                            {{ primaryName(r) }}
+                          </td>
+                          <td class="py-2 px-3 text-ink-600">{{ rankLabel(r.academic_rank) }}</td>
+                          <td class="py-2 px-3 text-right text-ink-700 font-medium">
+                            {{ r.total_papers }}
+                          </td>
+                          <td class="py-2 px-3 text-right text-ink-700">
+                            {{ r.total_citations | number }}
+                          </td>
+                          <td class="py-2 px-3 text-right text-ink-700 font-medium">
+                            {{ r.h_index }}
+                          </td>
+                          <td class="py-2 px-3 text-right text-accent font-medium">
+                            {{ r.q1_papers }}
+                          </td>
+                          <td class="py-2 pl-3">
+                            @if (r.litrix_id) {
+                              <a [routerLink]="['/profile', r.litrix_id]"
+                                 class="text-xs text-accent hover:underline whitespace-nowrap">View →</a>
+                            }
+                          </td>
+                        </tr>
+                      }
+                    </tbody>
+                  </table>
+                </div>
               }
             </div>
           }
