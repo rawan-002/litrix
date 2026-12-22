@@ -24,6 +24,9 @@ describe('UsersComponent - department and transfer', () => {
       departments: [{ department_id: 10, department_name: 'CS' }, { department_id: 11, department_name: 'IT' }],
     });
     fixture.detectChanges();
+    // The table row and the card must both show it.
+    const card = fixture.nativeElement.querySelector('ul > li').textContent as string;
+    if (dept.DepartmentName) expect(card).toContain(dept.DepartmentName);
     const rowText = fixture.nativeElement.querySelector('tbody tr').textContent as string;
     const user = fixture.componentInstance.users()[0];
     fixture.componentInstance.askTransfer(user);
@@ -50,5 +53,87 @@ describe('UsersComponent - department and transfer', () => {
     const { cmp, text } = render({ DepartmentID: 11, DepartmentName: 'IT', IsCurrentPosition: false });
     expect(text()).toContain('Current department: None');
     expect(cmp.transferForm()?.department_id).toBeNull();
+  });
+});
+
+describe('UsersComponent - actions menu', () => {
+  const user = (id: number, extra = {}) => ({
+    ...base, UserID: id, FirstName: `User${id}`, DepartmentID: null, DepartmentName: null, IsCurrentPosition: null, ...extra,
+  });
+
+  function setup() {
+    TestBed.configureTestingModule({
+      imports: [UsersComponent],
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const http = TestBed.inject(HttpTestingController);
+    const fixture = TestBed.createComponent(UsersComponent);
+    http.expectOne(r => r.url.endsWith('/users/')).flush({ users: [user(1), user(2, { IsActive: false })] });
+    http.expectOne(r => r.url.endsWith('/roles/')).flush({ roles: [] });
+    http.expectOne(r => r.url.endsWith('/departments/')).flush({ departments: [] });
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    document.body.appendChild(root);
+    const triggers = () => Array.from(root.querySelectorAll<HTMLButtonElement>('tbody [aria-haspopup="menu"]'));
+    const menus = () => Array.from(root.querySelectorAll<HTMLElement>('[role="menu"]'));
+    const labels = () => Array.from(menus()[0].querySelectorAll('[role="menuitem"]')).map(e => e.textContent!.trim());
+    const open = (i: number) => { triggers()[i].click(); fixture.detectChanges(); };
+    return { fixture, cmp: fixture.componentInstance, root, triggers, menus, labels, open };
+  }
+
+  it('lists the actions in order, with Activate for an inactive user', () => {
+    const { labels, open, triggers } = setup();
+    expect(triggers()[0].getAttribute('aria-label')).toBe('More actions for User1 User');
+    expect(triggers()[0].getAttribute('aria-expanded')).toBe('false');
+    open(0);
+    expect(triggers()[0].getAttribute('aria-expanded')).toBe('true');
+    expect(labels()).toEqual(['Transfer department', 'Change rank', 'Deactivate', 'Delete']);
+    open(1);
+    expect(labels()).toEqual(['Transfer department', 'Change rank', 'Activate', 'Delete']);
+  });
+
+  it('keeps one menu open and closes on outside press, Escape, scroll and toggle', () => {
+    const { fixture, menus, open, triggers } = setup();
+    const closers: (() => void)[] = [
+      () => document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })),
+      () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })),
+      () => {
+        document.body.dispatchEvent(new Event('scroll'));   // late event, nothing moved
+        fixture.detectChanges();
+        expect(menus().length).toBe(1);
+        const moved = vi.spyOn(triggers()[1], 'getBoundingClientRect').mockReturnValue({ top: 50 } as DOMRect);
+        document.body.dispatchEvent(new Event('scroll'));
+        moved.mockRestore();
+      },
+      () => triggers()[1].click(),
+    ];
+    for (const close of closers) {
+      open(0);
+      open(1);
+      expect(menus().length).toBe(1);
+      close();
+      fixture.detectChanges();
+      expect(menus().length).toBe(0);
+    }
+  });
+
+  it('closes after choosing an item and runs that action', () => {
+    const { fixture, cmp, menus, open } = setup();
+    open(1);
+    (menus()[0].querySelectorAll('[role="menuitem"]')[1] as HTMLElement).click();
+    fixture.detectChanges();
+    expect(menus().length).toBe(0);
+    expect(cmp.rankEditingUser()?.UserID).toBe(2);
+  });
+
+  it('disables Edit and the menu while the row is saving or deleting', () => {
+    const { fixture, cmp, root, triggers } = setup();
+    for (const busy of [cmp.busyId, cmp.deletingId]) {
+      busy.set(1);
+      fixture.detectChanges();
+      expect(triggers().map(t => t.disabled)).toEqual([true, false]);
+      expect(root.querySelector<HTMLButtonElement>('tbody [title^="Edit"]')!.disabled).toBe(true);
+      busy.set(null);
+    }
   });
 });

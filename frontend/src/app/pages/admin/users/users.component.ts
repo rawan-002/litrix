@@ -1,4 +1,7 @@
-import { Component, inject, signal, computed, effect, untracked } from '@angular/core';
+import {
+  Component, DestroyRef, ElementRef, HostListener, afterNextRender, Injector,
+  inject, signal, computed, effect, untracked, viewChild,
+} from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
@@ -61,6 +64,22 @@ interface EditForm {
   is_active:      boolean;
   role_id:        number | null;
 }
+
+type MenuAction = 'transfer' | 'rank' | 'active' | 'delete';
+
+// Offsets from the viewport edges; either top or bottom is set, depending on
+// which side of the ⋯ button has more room.
+interface MenuPosition {
+  top: number | null;
+  bottom: number | null;
+  right: number;
+  maxHeight: number;
+}
+
+const MENU_WIDTH = 224;   // w-56
+const MENU_HEIGHT = 190;  // all items at 40px - enough to open downwards
+const MENU_GAP = 4;       // between the button and the menu
+const VIEWPORT_MARGIN = 8;
 
 interface Role {
   RoleID: number;
@@ -163,7 +182,127 @@ export class UsersComponent {
   // already does for delete.
   readonly busyId = signal<number | null>(null);
 
+  // Row actions are locked while that row is being saved or deleted.
+  isRowBusy(u: User): boolean {
+    return this.deletingId() === u.UserID || this.busyId() === u.UserID;
+  }
+
+  // The ⋯ menu. One menu for the whole page, so only one can be open. Holds
+  // the id, not the row, so a reload while open never shows stale data.
+  private readonly injector = inject(Injector);
+  private readonly menuEl = viewChild<ElementRef<HTMLElement>>('menu');
+  private readonly menuUserId = signal<number | null>(null);
+  private menuTrigger: HTMLElement | null = null;
+  private menuTriggerTop = 0;
+  readonly menuPosition = signal<MenuPosition | null>(null);
+  readonly menuUser = computed(() => {
+    const id = this.menuUserId();
+    return id === null ? null : this.users().find(u => u.UserID === id) ?? null;
+  });
+
+  toggleMenu(u: User, ev: Event) {
+    if (this.menuUserId() === u.UserID) {
+      this.closeMenu();
+      return;
+    }
+    const trigger = ev.currentTarget as HTMLElement;
+    this.menuTrigger = trigger;
+    const rect = trigger.getBoundingClientRect();
+    this.menuTriggerTop = rect.top;
+    this.menuPosition.set(this.placeMenu(rect));
+    this.menuUserId.set(u.UserID);
+    // Capture phase: scroll doesn't bubble, and the scroller may be any
+    // ancestor. Only listened to while the menu is open.
+    document.addEventListener('scroll', this.onScroll, { capture: true, passive: true });
+    afterNextRender(() => this.menuItems()[0]?.focus({ preventScroll: true }), { injector: this.injector });
+  }
+
+  closeMenu(restoreFocus = false) {
+    if (this.menuUserId() === null) return;
+    document.removeEventListener('scroll', this.onScroll, { capture: true });
+    this.menuUserId.set(null);
+    this.menuPosition.set(null);
+    if (restoreFocus) this.menuTrigger?.focus({ preventScroll: true });
+    this.menuTrigger = null;
+  }
+
+  chooseMenuItem(u: User, action: MenuAction) {
+    this.closeMenu(true);
+    switch (action) {
+      case 'transfer': return this.askTransfer(u);
+      case 'rank':     return this.askRankChange(u);
+      case 'active':   return this.toggleActive(u);
+      case 'delete':   return this.askDelete(u);
+    }
+  }
+
+  private placeMenu(button: DOMRect): MenuPosition {
+    const width = document.documentElement.clientWidth;
+    const height = window.innerHeight;
+    const below = height - button.bottom - MENU_GAP - VIEWPORT_MARGIN;
+    const above = button.top - MENU_GAP - VIEWPORT_MARGIN;
+    const openDown = below >= MENU_HEIGHT || below >= above;
+    return {
+      top: openDown ? button.bottom + MENU_GAP : null,
+      bottom: openDown ? null : height - button.top + MENU_GAP,
+      // Right-aligned with the button, but never past either screen edge.
+      right: Math.max(VIEWPORT_MARGIN, Math.min(width - button.right, width - MENU_WIDTH - VIEWPORT_MARGIN)),
+      maxHeight: openDown ? below : above,
+    };
+  }
+
+  private menuItems(): HTMLElement[] {
+    return Array.from(this.menuEl()?.nativeElement.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+  }
+
+  onMenuKeydown(ev: KeyboardEvent) {
+    if (ev.key === 'Tab') {
+      // Focus goes back to the button first, so Tab continues from there.
+      this.closeMenu(true);
+      return;
+    }
+    const items = this.menuItems();
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next: Record<string, number> = {
+      ArrowDown: (at + 1) % items.length,
+      ArrowUp: (at - 1 + items.length) % items.length,
+      Home: 0,
+      End: items.length - 1,
+    };
+    if (!(ev.key in next)) return;
+    ev.preventDefault();
+    items[next[ev.key]].focus();
+  }
+
+  // Only when the button has moved: the event for a scroll that ended just
+  // before the tap can arrive after the menu is already open.
+  private readonly onScroll = (ev: Event) => {
+    if (this.isInMenu(ev.target)) return;
+    const top = this.menuTrigger?.getBoundingClientRect().top ?? 0;
+    if (Math.abs(top - this.menuTriggerTop) > 1) this.closeMenu();
+  };
+
+  private isInMenu(target: EventTarget | null): boolean {
+    return target instanceof Node && !!this.menuEl()?.nativeElement.contains(target);
+  }
+
+  // pointerdown, not click: iOS doesn't fire a document click for taps on
+  // plain elements. The open menu's own button is left to toggleMenu().
+  @HostListener('document:pointerdown', ['$event.target'])
+  onPointerDown(target: EventTarget | null) {
+    if (this.isInMenu(target)) return;
+    if (target instanceof Node && this.menuTrigger?.contains(target)) return;
+    this.closeMenu();
+  }
+
+  @HostListener('document:keydown.escape')
+  onEscape() { this.closeMenu(true); }
+
+  @HostListener('window:resize')
+  onResize() { this.closeMenu(); }
+
   constructor() {
+    inject(DestroyRef).onDestroy(() => this.closeMenu());
     this.load();
     this.http.get<{ roles: Role[] }>(`${this.API}/roles/`)
       .subscribe({

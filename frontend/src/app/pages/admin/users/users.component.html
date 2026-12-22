@@ -4,7 +4,7 @@
       <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Users</h1>
       <p class="text-sm text-ink-500 mt-1">Manage user accounts, roles, and access</p>
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex flex-col sm:flex-row sm:items-center gap-2 w-full sm:w-auto">
       @if (!loading()) {
         <span class="text-xs text-ink-400 tabular-nums whitespace-nowrap">
           {{ filtered().length }} / {{ users().length }}
@@ -14,7 +14,7 @@
              [ngModel]="search()"
              (ngModelChange)="search.set($event)"
              placeholder="Search by name or email..."
-             class="px-4 py-2 rounded-lg border border-ink-200 text-sm w-64
+             class="h-10 px-4 rounded-lg border border-ink-200 text-sm w-full sm:w-64
                     focus:border-accent outline-none" />
     </div>
   </div>
@@ -26,132 +26,72 @@
       No users found
     </div>
   } @else {
-    <div class="bg-white rounded-2xl shadow-card overflow-hidden">
-      <table class="w-full text-sm">
+    <!-- Below xl: one card per user. -->
+    <ul class="xl:hidden grid md:grid-cols-2 gap-3">
+      @for (u of visibleUsers(); track u.UserID) {
+        <li class="bg-white rounded-2xl shadow-card p-4 min-w-0 flex flex-col gap-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <ng-container *ngTemplateOutlet="identity; context: { $implicit: u }" />
+            </div>
+            <div class="shrink-0 flex flex-col items-end gap-1">
+              <ng-container *ngTemplateOutlet="accountStatus; context: { $implicit: u }" />
+            </div>
+          </div>
+          <dl class="grid grid-cols-2 gap-3 text-xs">
+            <div class="min-w-0">
+              <dt class="text-ink-400">Rank</dt>
+              <dd class="text-ink-600 mt-0.5 break-words">{{ rankLabel(u.AcademicRank) }}</dd>
+            </div>
+            <div class="min-w-0">
+              <dt class="text-ink-400">Last login</dt>
+              <dd class="text-ink-600 mt-0.5">{{ formatDate(u.LastLoginAt) }}</dd>
+            </div>
+          </dl>
+          <div class="mt-auto">
+            <div class="text-xs text-ink-400 mb-1">Role</div>
+            <ng-container *ngTemplateOutlet="roleSelect; context: { $implicit: u, card: true }" />
+          </div>
+          <ng-container *ngTemplateOutlet="actions; context: { $implicit: u, card: true }" />
+        </li>
+      }
+    </ul>
+
+    <!-- From xl up: the table. Fixed layout, so long values never widen it. -->
+    <div class="hidden xl:block bg-white rounded-2xl shadow-card overflow-hidden">
+      <table class="w-full table-fixed text-sm">
         <thead class="bg-ink-50 border-b border-ink-100">
           <tr class="text-left text-[10px] uppercase tracking-wider text-ink-500">
             <th class="px-4 py-3 font-medium">User</th>
-            <th class="px-4 py-3 font-medium">Role</th>
-            <th class="px-4 py-3 font-medium">Rank</th>
-            <th class="px-4 py-3 font-medium">Status</th>
-            <th class="px-4 py-3 font-medium">Last Login</th>
-            <th class="px-4 py-3 font-medium text-right">Actions</th>
+            <th class="px-4 py-3 font-medium w-48">Role</th>
+            <th class="px-4 py-3 font-medium w-36">Rank</th>
+            <th class="px-4 py-3 font-medium w-28">Status</th>
+            <th class="px-4 py-3 font-medium w-28">Last Login</th>
+            <th class="px-4 py-3 font-medium w-36 text-right">Actions</th>
           </tr>
         </thead>
         <tbody>
           @for (u of visibleUsers(); track u.UserID) {
             <tr class="border-b border-ink-100 hover:bg-ink-50/50">
               <td class="px-4 py-3">
-                <div class="font-medium text-ink-900" dir="auto">
-                  {{ displayName(u) }}
-                </div>
-                <div class="text-xs text-ink-400">{{ u.Email }}</div>
-                <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
-                  <!-- UserType pill - quick visual cue for the role tier -->
-                  <span class="text-[10px] px-1.5 py-0.5 rounded font-medium"
-                        [class.bg-ink-900]="u.UserType === 'Admin'"
-                        [class.text-white]="u.UserType === 'Admin'"
-                        [class.bg-accent-light]="u.UserType === 'HoD' || u.UserType === 'Dean'"
-                        [class.text-accent]="u.UserType === 'HoD' || u.UserType === 'Dean'"
-                        [class.bg-ink-100]="u.UserType !== 'Admin' && u.UserType !== 'HoD' && u.UserType !== 'Dean'"
-                        [class.text-ink-600]="u.UserType !== 'Admin' && u.UserType !== 'HoD' && u.UserType !== 'Dean'">
-                    {{ u.UserType }}
-                  </span>
-                  @if (u.DepartmentName) {
-                    <span class="text-[10px] text-ink-500">
-                      {{ u.DepartmentName }}
-                    </span>
-                  }
-                </div>
-                <div class="text-[10px] text-ink-300 mt-0.5 flex gap-2 flex-wrap">
-                  @if (u.Scholar_ID) { <span>S: {{ u.Scholar_ID }}</span> }
-                  @if (u.Orcid_ID)   { <span>O: {{ u.Orcid_ID }}</span> }
-                </div>
+                <ng-container *ngTemplateOutlet="identity; context: { $implicit: u }" />
               </td>
               <td class="px-4 py-3">
-                <!-- [ngValue]/ngModel, not [value]/$event.target.value: plain
-                     DOM [value] binds against <option> elements that don't
-                     exist yet on first render (roles() loads via a separate,
-                     later HTTP call), so it never matches and silently shows
-                     "- No role -" for every row regardless of the real
-                     RoleID - confirmed live, every row's actual RoleID was
-                     correct in the DB the whole time. ngValue re-matches
-                     once the options arrive; the Edit modal already used it
-                     for the same select and never had this bug. -->
-                <select [ngModel]="u.RoleID"
-                        (ngModelChange)="changeRole(u, $event)"
-                        [disabled]="busyId() === u.UserID"
-                        class="text-xs px-2 py-1 rounded border border-ink-200 bg-white disabled:opacity-50">
-                  <option [ngValue]="null">- No role -</option>
-                  @for (r of roles(); track r.RoleID) {
-                    <option [ngValue]="r.RoleID">{{ r.Name }}</option>
-                  }
-                </select>
-                @if (busyId() === u.UserID) {
-                  <span class="text-[10px] text-ink-400 ml-1">saving…</span>
-                }
+                <ng-container *ngTemplateOutlet="roleSelect; context: { $implicit: u, card: false }" />
               </td>
               <td class="px-4 py-3 text-xs text-ink-600">
                 {{ rankLabel(u.AcademicRank) }}
               </td>
               <td class="px-4 py-3">
-                @if (u.IsActive) {
-                  <span class="text-[11px] px-2 py-0.5 rounded-full bg-green-50 text-green-700">
-                    Active
-                  </span>
-                } @else {
-                  <span class="text-[11px] px-2 py-0.5 rounded-full bg-ink-100 text-ink-500">
-                    Inactive
-                  </span>
-                }
-                @if (!u.EmailVerified) {
-                  <span class="text-[10px] text-amber-600 ml-1">unverified</span>
-                }
+                <div class="flex flex-col items-start gap-1">
+                  <ng-container *ngTemplateOutlet="accountStatus; context: { $implicit: u }" />
+                </div>
               </td>
               <td class="px-4 py-3 text-xs text-ink-500">
                 {{ formatDate(u.LastLoginAt) }}
               </td>
-              <td class="px-4 py-3 text-right">
-                <div class="flex items-center justify-end gap-1.5">
-                  <button (click)="askEdit(u)"
-                          [disabled]="deletingId() === u.UserID || busyId() === u.UserID"
-                          title="Edit this user's profile"
-                          class="text-xs px-3 py-1 rounded-lg border border-ink-200
-                                 hover:bg-ink-50 transition disabled:opacity-50">
-                    Edit
-                  </button>
-                  <button (click)="toggleActive(u)"
-                          [disabled]="deletingId() === u.UserID || busyId() === u.UserID"
-                          class="text-xs px-3 py-1 rounded-lg border border-ink-200
-                                 hover:bg-ink-50 transition disabled:opacity-50">
-                    {{ busyId() === u.UserID ? 'Saving…' : (u.IsActive ? 'Deactivate' : 'Activate') }}
-                  </button>
-                  <button (click)="askTransfer(u)"
-                          [disabled]="deletingId() === u.UserID || busyId() === u.UserID"
-                          title="Transfer to another department"
-                          class="text-xs px-3 py-1 rounded-lg border border-ink-200
-                                 hover:bg-ink-50 transition disabled:opacity-50">
-                    Transfer department
-                  </button>
-                  <button (click)="askRankChange(u)"
-                          [disabled]="deletingId() === u.UserID || busyId() === u.UserID"
-                          title="Change academic rank"
-                          class="text-xs px-3 py-1 rounded-lg border border-ink-200
-                                 hover:bg-ink-50 transition disabled:opacity-50">
-                    Change rank
-                  </button>
-                  <button (click)="askDelete(u)"
-                          [disabled]="deletingId() === u.UserID || busyId() === u.UserID"
-                          title="Delete this researcher and all their links"
-                          class="text-xs px-3 py-1 rounded-lg border border-red-200
-                                 text-red-600 hover:bg-red-50 transition disabled:opacity-50">
-                    @if (deletingId() === u.UserID) {
-                      Deleting…
-                    } @else {
-                      Delete
-                    }
-                  </button>
-                </div>
+              <td class="px-4 py-3">
+                <ng-container *ngTemplateOutlet="actions; context: { $implicit: u, card: false }" />
               </td>
             </tr>
           }
@@ -162,8 +102,140 @@
       <div class="text-center pt-4">
         <button (click)="showMoreUsers()"
                 class="text-sm text-accent hover:text-accent-hover font-medium
-                       px-5 py-2 rounded-full hover:bg-accent-light transition-colors">
+                       min-h-10 px-5 py-2 rounded-full hover:bg-accent-light transition-colors">
           Load more ({{ filtered().length - visibleUsers().length }} more)
+        </button>
+      </div>
+    }
+  }
+
+  <!-- Pieces shared by the card and table views. -->
+  <ng-template #identity let-u>
+    <div class="font-medium text-ink-900 break-words" dir="auto">
+      {{ displayName(u) }}
+    </div>
+    <div class="text-xs text-ink-400 truncate" [title]="u.Email || ''">{{ u.Email }}</div>
+    <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
+      <!-- UserType pill - quick visual cue for the role tier -->
+      <span class="text-[10px] px-1.5 py-0.5 rounded font-medium"
+            [class.bg-ink-900]="u.UserType === 'Admin'"
+            [class.text-white]="u.UserType === 'Admin'"
+            [class.bg-accent-light]="u.UserType === 'HoD' || u.UserType === 'Dean'"
+            [class.text-accent]="u.UserType === 'HoD' || u.UserType === 'Dean'"
+            [class.bg-ink-100]="u.UserType !== 'Admin' && u.UserType !== 'HoD' && u.UserType !== 'Dean'"
+            [class.text-ink-600]="u.UserType !== 'Admin' && u.UserType !== 'HoD' && u.UserType !== 'Dean'">
+        {{ u.UserType }}
+      </span>
+      @if (u.DepartmentName) {
+        <span class="text-[10px] text-ink-500 min-w-0 break-words">
+          {{ u.DepartmentName }}
+        </span>
+      }
+    </div>
+    <div class="text-[10px] text-ink-300 mt-0.5 flex gap-x-2 flex-wrap">
+      @if (u.Scholar_ID) { <span class="min-w-0 break-all">S: {{ u.Scholar_ID }}</span> }
+      @if (u.Orcid_ID)   { <span class="min-w-0 break-all">O: {{ u.Orcid_ID }}</span> }
+    </div>
+  </ng-template>
+
+  <ng-template #accountStatus let-u>
+    @if (u.IsActive) {
+      <span class="text-[11px] px-2 py-0.5 rounded-full bg-green-50 text-green-700">
+        Active
+      </span>
+    } @else {
+      <span class="text-[11px] px-2 py-0.5 rounded-full bg-ink-100 text-ink-500">
+        Inactive
+      </span>
+    }
+    @if (!u.EmailVerified) {
+      <span class="text-[10px] text-amber-600">unverified</span>
+    }
+  </ng-template>
+
+  <ng-template #roleSelect let-u let-card="card">
+    <!-- [ngValue]/ngModel, not [value]/$event.target.value: plain
+         DOM [value] binds against <option> elements that don't
+         exist yet on first render (roles() loads via a separate,
+         later HTTP call), so it never matches and silently shows
+         "- No role -" for every row regardless of the real
+         RoleID - confirmed live, every row's actual RoleID was
+         correct in the DB the whole time. ngValue re-matches
+         once the options arrive; the Edit modal already used it
+         for the same select and never had this bug. -->
+    <select [ngModel]="u.RoleID"
+            (ngModelChange)="changeRole(u, $event)"
+            [disabled]="busyId() === u.UserID"
+            [attr.aria-label]="'Role for ' + displayName(u)"
+            [ngClass]="card ? 'h-10 px-3 text-sm rounded-lg' : 'px-2 py-1 text-xs rounded'"
+            class="w-full border border-ink-200 bg-white disabled:opacity-50">
+      <option [ngValue]="null">- No role -</option>
+      @for (r of roles(); track r.RoleID) {
+        <option [ngValue]="r.RoleID">{{ r.Name }}</option>
+      }
+    </select>
+    @if (busyId() === u.UserID) {
+      <span class="text-[10px] text-ink-400">saving…</span>
+    }
+  </ng-template>
+
+  <ng-template #actions let-u let-card="card">
+    <div class="flex items-center justify-end gap-1.5">
+      <button (click)="askEdit(u)"
+              [disabled]="isRowBusy(u)"
+              title="Edit this user's profile"
+              [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
+              class="rounded-lg border border-ink-200
+                     hover:bg-ink-50 transition disabled:opacity-50">
+        Edit
+      </button>
+      <button type="button"
+              (click)="toggleMenu(u, $event)"
+              [disabled]="isRowBusy(u)"
+              aria-haspopup="menu"
+              [attr.aria-expanded]="menuUser()?.UserID === u.UserID"
+              [attr.aria-label]="'More actions for ' + displayName(u)"
+              [ngClass]="card ? 'h-10 w-12' : 'h-8 w-8'"
+              class="rounded-lg border border-ink-200 text-ink-600 leading-none
+                     hover:bg-ink-50 transition disabled:opacity-50">
+        ⋯
+      </button>
+    </div>
+  </ng-template>
+
+  <!-- The one ⋯ menu. Fixed to the viewport and outside the table, so no
+       overflow-hidden ancestor can clip it. -->
+  @if (menuUser(); as u) {
+    @if (menuPosition(); as pos) {
+      <div #menu role="menu"
+           [attr.aria-label]="'Actions for ' + displayName(u)"
+           (keydown)="onMenuKeydown($event)"
+           [style.top.px]="pos.top"
+           [style.bottom.px]="pos.bottom"
+           [style.right.px]="pos.right"
+           [style.max-height.px]="pos.maxHeight"
+           class="fixed z-40 w-56 py-1 overflow-y-auto bg-white rounded-lg
+                  shadow-hover border border-ink-200 text-sm">
+        <button type="button" role="menuitem" tabindex="-1"
+                (click)="chooseMenuItem(u, 'transfer')"
+                class="block w-full min-h-10 px-4 text-left text-ink-700 hover:bg-ink-50">
+          Transfer department
+        </button>
+        <button type="button" role="menuitem" tabindex="-1"
+                (click)="chooseMenuItem(u, 'rank')"
+                class="block w-full min-h-10 px-4 text-left text-ink-700 hover:bg-ink-50">
+          Change rank
+        </button>
+        <button type="button" role="menuitem" tabindex="-1"
+                (click)="chooseMenuItem(u, 'active')"
+                class="block w-full min-h-10 px-4 text-left text-ink-700 hover:bg-ink-50">
+          {{ u.IsActive ? 'Deactivate' : 'Activate' }}
+        </button>
+        <div role="separator" class="border-t border-ink-100 my-1"></div>
+        <button type="button" role="menuitem" tabindex="-1"
+                (click)="chooseMenuItem(u, 'delete')"
+                class="block w-full min-h-10 px-4 text-left text-red-600 hover:bg-red-50">
+          Delete
         </button>
       </div>
     }
@@ -178,8 +250,8 @@
         <div class="bg-white rounded-2xl shadow-hover max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto"
              (click)="$event.stopPropagation()">
 
-          <div class="flex items-start justify-between mb-5">
-            <div>
+          <div class="flex items-start justify-between gap-3 mb-5">
+            <div class="min-w-0 break-words">
               <h3 class="text-lg font-semibold text-ink-900">Edit user</h3>
               <p class="text-xs text-ink-400 mt-1">
                 Litrix ID: <span class="font-mono">{{ eu.UserID }}</span>
@@ -216,7 +288,7 @@
             </div>
 
             <!-- English name parts -->
-            <div class="grid grid-cols-3 gap-3">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label class="block text-xs font-medium text-ink-600 mb-1">First name</label>
                 <input type="text"
@@ -244,7 +316,7 @@
             </div>
 
             <!-- Role + Status row -->
-            <div class="grid grid-cols-2 gap-3">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label class="block text-xs font-medium text-ink-600 mb-1">User Type</label>
                 <select [ngModel]="f.user_type"
@@ -323,10 +395,10 @@
       <div class="fixed inset-0 z-50 flex items-center justify-center px-4
                   bg-ink-900/40 backdrop-blur-sm"
            (click)="cancelTransfer()">
-        <div class="bg-white rounded-2xl shadow-hover max-w-md w-full p-6"
+        <div class="bg-white rounded-2xl shadow-hover max-w-md w-full p-6 max-h-[90vh] overflow-y-auto"
              (click)="$event.stopPropagation()">
-          <div class="flex items-start justify-between mb-5">
-            <div>
+          <div class="flex items-start justify-between gap-3 mb-5">
+            <div class="min-w-0 break-words">
               <h3 class="text-lg font-semibold text-ink-900">Transfer department</h3>
               <p class="text-xs text-ink-400 mt-1" dir="auto">{{ displayName(tu) }}</p>
               <p class="text-xs text-ink-500 mt-1">
@@ -381,10 +453,10 @@
       <div class="fixed inset-0 z-50 flex items-center justify-center px-4
                   bg-ink-900/40 backdrop-blur-sm"
            (click)="cancelRankChange()">
-        <div class="bg-white rounded-2xl shadow-hover max-w-md w-full p-6"
+        <div class="bg-white rounded-2xl shadow-hover max-w-md w-full p-6 max-h-[90vh] overflow-y-auto"
              (click)="$event.stopPropagation()">
-          <div class="flex items-start justify-between mb-5">
-            <div>
+          <div class="flex items-start justify-between gap-3 mb-5">
+            <div class="min-w-0 break-words">
               <h3 class="text-lg font-semibold text-ink-900">Change academic rank</h3>
               <p class="text-xs text-ink-400 mt-1" dir="auto">{{ displayName(ru) }}</p>
             </div>
@@ -434,7 +506,7 @@
     <div class="fixed inset-0 z-50 flex items-center justify-center px-4
                 bg-ink-900/40 backdrop-blur-sm"
          (click)="cancelDelete()">
-      <div class="bg-white rounded-2xl shadow-hover max-w-md w-full p-6"
+      <div class="bg-white rounded-2xl shadow-hover max-w-md w-full p-6 max-h-[90vh] overflow-y-auto"
            (click)="$event.stopPropagation()">
         <div class="flex items-start gap-3 mb-4">
           <div class="w-10 h-10 rounded-full bg-red-50 flex items-center justify-center flex-shrink-0">
@@ -446,7 +518,7 @@
                        16c-.77 1.333.192 3 1.732 3z" />
             </svg>
           </div>
-          <div class="flex-1">
+          <div class="flex-1 min-w-0 break-words">
             <h3 class="text-base font-semibold text-ink-900">Remove this user?</h3>
             <p class="text-sm text-ink-500 mt-1 leading-relaxed">
               <span class="font-semibold text-ink-900" dir="auto">
