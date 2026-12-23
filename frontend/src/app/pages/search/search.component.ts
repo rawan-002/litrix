@@ -4,13 +4,13 @@
 // is limited to system-authored papers.
 import {
   Component, OnInit, OnDestroy, AfterViewInit,
-  inject, signal, effect, untracked, ViewChild, ElementRef,
+  inject, signal, computed, effect, untracked, ViewChild, ElementRef,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { Router, ActivatedRoute } from '@angular/router';
 import {
-  Subject, debounceTime, distinctUntilChanged, switchMap, of, catchError,
+  Subject, debounceTime, distinctUntilChanged, map, switchMap, of, catchError,
 } from 'rxjs';
 import { LitrixApiService } from '../../services/litrix-api.service';
 import { AffiliationService } from '../../core/services/affiliation.service';
@@ -20,12 +20,13 @@ import {
 } from '../../models/litrix.models';
 import { PaperDetailModalComponent } from
   '../../components/paper-detail-modal/paper-detail-modal.component';
+import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 
 
 @Component({
   selector: 'app-search',
   standalone: true,
-  imports: [CommonModule, FormsModule, PaperDetailModalComponent],
+  imports: [WosBadgeComponent, CommonModule, FormsModule, PaperDetailModalComponent],
   templateUrl: './search.component.html',
 })
 export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
@@ -89,6 +90,33 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
     this.bookType.set(v);
   }
 
+  // Publication month range. A year without a chosen month means the whole year.
+  readonly months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  readonly years = Array.from({ length: new Date().getFullYear() + 1 - 1990 + 1 },
+                              (_, i) => new Date().getFullYear() + 1 - i);
+  readonly rangeEnds = [
+    { key: 'from', label: 'From', month: signal(1),  year: signal<number | null>(null) },
+    { key: 'to',   label: 'To',   month: signal(12), year: signal<number | null>(null) },
+  ];
+  readonly monthRange = computed(() => {
+    const [from, to] = this.rangeEnds.map(
+      e => e.year() ? `${e.year()}-${String(e.month()).padStart(2, '0')}` : '');
+    return { from, to };
+  });
+  readonly rangeReversed = computed(() => {
+    const { from, to } = this.monthRange();
+    return !!from && !!to && from > to;
+  });
+  readonly monthUnknown = signal(0);
+
+  clearMonths() {
+    const [from, to] = this.rangeEnds;
+    from.year.set(null);
+    from.month.set(1);
+    to.year.set(null);
+    to.month.set(12);
+  }
+
   readonly query    = signal<string>('');
   readonly loading  = signal<boolean>(false);
   readonly loadingMore = signal<boolean>(false);
@@ -115,6 +143,7 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
       this.activeTab();
       this.pubType();
       this.bookType();
+      this.monthRange();
       untracked(() => {
         const q = this.query().trim();
         if (q.length >= 2) this.input$.next(q);
@@ -128,12 +157,17 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
     this.input$
       .pipe(
         debounceTime(250),
-        distinctUntilChanged(),
-        switchMap(q => {
+        // Skip only when nothing changed: a new tab, filter or month range must
+        // search again for the same text.
+        map(q => ({ q, key: JSON.stringify([q, this.albahaOnly(), this.venueTypeParam(), this.monthRange()]) })),
+        distinctUntilChanged((a, b) => a.key === b.key),
+        switchMap(({ q }) => {
+          if (this.rangeReversed()) return of(null);
           if (q.length < 2) {
             this.profiles.set([]);
             this.papers.set([]);
             this.hasSearched.set(false);
+            this.monthUnknown.set(0);
             this.error.set(null);
             return of(null);
           }
@@ -142,7 +176,7 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
           this.error.set(null);
           // Every fresh query restarts paging from the first page.
           this.paperLimit.set(this.PAGE);
-          return this.api.search(q, this.PAGE, this.albahaOnly(), this.venueTypeParam()).pipe(
+          return this.api.search(q, this.PAGE, this.albahaOnly(), this.venueTypeParam(), this.monthRange()).pipe(
             catchError(err => {
               this.error.set(
                 err?.error?.error ||
@@ -162,6 +196,7 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
         this.profiles.set(res.profiles ?? []);
         this.papers.set(res.papers ?? []);
         this.papersHasMore.set(!!res.papers_has_more);
+        this.monthUnknown.set(res.month_unknown_count ?? 0);
         this.hasFullAccess.set(!!res.has_full_access);
       });
 
@@ -198,6 +233,7 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
     this.profiles.set([]);
     this.papers.set([]);
     this.papersHasMore.set(false);
+    this.monthUnknown.set(0);
     this.paperLimit.set(this.PAGE);
     this.hasSearched.set(false);
     this.router.navigate([], { relativeTo: this.route, queryParams: {}, replaceUrl: true });
@@ -212,7 +248,7 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
     const next = this.paperLimit() + this.PAGE;
     this.paperLimit.set(next);
     this.loadingMore.set(true);
-    this.api.search(q, next, this.albahaOnly(), this.venueTypeParam()).pipe(
+    this.api.search(q, next, this.albahaOnly(), this.venueTypeParam(), this.monthRange()).pipe(
       catchError(() => of(null)),
     ).subscribe(res => {
       this.loadingMore.set(false);

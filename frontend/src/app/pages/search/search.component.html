@@ -22,7 +22,7 @@
            [value]="query()"
            (input)="onInput($any($event.target).value)"
            placeholder="Search publications, books, or researchers..."
-           class="flex-1 outline-none text-lg text-ink-900
+           class="flex-1 min-w-0 outline-none text-lg text-ink-900
                   placeholder:text-ink-400 bg-transparent" />
     @if (query()) {
       <button (click)="clear()"
@@ -55,7 +55,7 @@
 
   <!-- Sub-filter for the active tab -->
   @if (activeTab() === 'publications') {
-    <div class="flex flex-wrap items-center gap-2 mb-10">
+    <div class="flex flex-wrap items-center gap-2 mb-4">
       @for (v of pubTypes; track v.key) {
         <button (click)="setPubType(v.key)"
                 class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors"
@@ -69,7 +69,7 @@
       }
     </div>
   } @else if (activeTab() === 'books') {
-    <div class="flex flex-wrap items-center gap-2 mb-10">
+    <div class="flex flex-wrap items-center gap-2 mb-4">
       @for (v of bookTypes; track v.key) {
         <button (click)="setBookType(v.key)"
                 class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors"
@@ -82,6 +82,43 @@
         </button>
       }
     </div>
+  }
+
+  <!-- Publication month range -->
+  @if (activeTab() !== 'researchers') {
+    <div class="flex flex-wrap items-center gap-x-6 gap-y-3 mb-8 text-sm text-ink-500">
+      @for (end of rangeEnds; track end.key) {
+        <div class="flex items-center gap-2">
+          <span class="w-10">{{ end.label }}</span>
+          <select [ngModel]="end.month()" (ngModelChange)="end.month.set($event)"
+                  [disabled]="!end.year()" [attr.aria-label]="end.label + ' month'"
+                  class="h-10 rounded-lg border border-ink-200 bg-white px-2 text-ink-700 disabled:opacity-50">
+            @for (m of months; track m) {
+              <option [ngValue]="$index + 1">{{ m }}</option>
+            }
+          </select>
+          <select [ngModel]="end.year()" (ngModelChange)="end.year.set($event)"
+                  [attr.aria-label]="end.label + ' year'"
+                  class="h-10 rounded-lg border border-ink-200 bg-white px-2 text-ink-700">
+            <option [ngValue]="null">Any year</option>
+            @for (y of years; track y) {
+              <option [ngValue]="y">{{ y }}</option>
+            }
+          </select>
+        </div>
+      }
+      @if (monthRange().from || monthRange().to) {
+        <button (click)="clearMonths()" class="h-10 text-ink-400 hover:text-ink-700 transition">Clear dates</button>
+      }
+    </div>
+    @if (rangeReversed()) {
+      <p class="-mt-4 mb-8 text-sm text-red-700">&ldquo;From&rdquo; must not be after &ldquo;To&rdquo;.</p>
+    } @else if (monthUnknown() > 0) {
+      <p class="-mt-4 mb-8 text-sm text-ink-500">
+        {{ monthUnknown() }} {{ monthUnknown() === 1 ? 'paper was' : 'papers were' }} left out because
+        {{ monthUnknown() === 1 ? 'its' : 'their' }} month is unknown.
+      </p>
+    }
   }
 
   <!-- Inline error surface - kept above results so it stays visible
@@ -170,10 +207,9 @@
       <div class="bg-white rounded-2xl border border-ink-100 overflow-hidden">
         <ul class="divide-y divide-ink-100">
           @for (p of papers(); track p.paper_id) {
-            <li>
+            <li class="hover:bg-accent-light transition">
               <button (click)="openPaper(p)"
-                      class="group w-full px-7 py-5 hover:bg-accent-light transition
-                             text-left flex items-start gap-5">
+                      class="group w-full px-7 py-5 text-left flex items-start gap-5">
                 <div class="flex-1 min-w-0">
                   <div class="text-base font-medium text-ink-900 leading-snug
                               line-clamp-2 group-hover:text-accent transition-colors">
@@ -182,7 +218,7 @@
                   <div class="flex flex-wrap items-center gap-2 text-sm
                               text-ink-500 mt-2">
                     @if (p.pub_year) {
-                      <span class="font-medium text-ink-700">{{ p.pub_year }}</span>
+                      <span class="font-medium text-ink-700">{{ p.pub_date_display || p.pub_year }}</span>
                       <span class="text-ink-300">·</span>
                     }
                     @if (p.journal_name) {
@@ -225,6 +261,9 @@
                   </div>
                 </div>
               </button>
+              @if (p.wos) {
+                <div class="px-7 pb-4 -mt-2"><app-wos-badge [wos]="p.wos" /></div>
+              }
             </li>
           }
         </ul>

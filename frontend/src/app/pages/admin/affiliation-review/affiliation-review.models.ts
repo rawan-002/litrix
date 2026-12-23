@@ -4,6 +4,8 @@
 // throughout, matching affiliation_review_service.list_null_affiliation_papers()'s
 // own dict keys.
 
+import { WosEvidence } from '../../../shared/wos-evidence/wos-evidence.component';
+
 export interface IdentityCheckMember {
   status: string;
   message: string;
@@ -26,6 +28,10 @@ export interface QueuePaper {
   verificationSource: string | null;
   authors: string[];
   identityCheck: IdentityCheck | null;
+  /** "8 Dec 2025", "Dec 2025" or "2025", depending on what is known. */
+  pubDateDisplay?: string | null;
+  /** Printed name and address of our members, when we have the WoS record. */
+  wosEvidence?: WosEvidence | null;
 }
 
 export interface QueueResponse {

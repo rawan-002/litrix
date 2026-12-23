@@ -27,6 +27,7 @@ from .stats import (
     _dept_cards_windowed, _researcher_rows_windowed,
 )
 from .exports import export_excel, export_my_papers  # re-exported for urls.py
+from .paper_enrichment import add_paper_enrichment, month_range_clauses, parse_month
 from .researcher_views import ResearcherViewSet  # re-exported for urls.py
 
 
@@ -180,6 +181,7 @@ def paper_detail(request, paper_id):
             {'user_id': r[0], 'full_name_ar': r[1], 'full_name_en': r[2], 'department_name': r[3]}
             for r in cur.fetchall()
         ]
+        add_paper_enrichment(cur, request.user.tenant_id, [paper])
 
     return response.Response(paper)
 
@@ -275,6 +277,14 @@ class TopPaperViewSet(viewsets.ReadOnlyModelViewSet):
                 (self.request.user.tenant_id,),
             )
         )
+
+    def list(self, request, *args, **kwargs):
+        from django.db import connection
+        resp = super().list(request, *args, **kwargs)
+        rows = resp.data['results'] if isinstance(resp.data, dict) else resp.data
+        with connection.cursor() as cur:
+            add_paper_enrichment(cur, request.user.tenant_id, rows)
+        return resp
 
 
 class PublicationTrendViewSet(viewsets.ReadOnlyModelViewSet):
@@ -413,7 +423,8 @@ def yearly_breakdown(request):
             ORDER BY vpd.citations DESC NULLS LAST, vpd.paper_id
         ''', [year_int, request.user.tenant_id] + dept_param)
         cols = [c[0] for c in cur.description]
-        papers = [dict(zip(cols, row)) for row in cur.fetchall()]
+        papers = add_paper_enrichment(
+            cur, request.user.tenant_id, [dict(zip(cols, row)) for row in cur.fetchall()])
 
     return response.Response({
         'year': year_int,
@@ -701,7 +712,8 @@ def overview(request):
         top_papers_sql += ' ORDER BY citations DESC NULLS LAST LIMIT 5'
         cur.execute(top_papers_sql, top_papers_params)
         top_paper_cols = [c[0] for c in cur.description]
-        top_papers = [dict(zip(top_paper_cols, row)) for row in cur.fetchall()]
+        top_papers = add_paper_enrichment(
+            cur, request.user.tenant_id, [dict(zip(top_paper_cols, row)) for row in cur.fetchall()])
 
         # Papers published in window + citations received in window. The
         # citation aggregation lives in its own CTE to avoid the cartesian blowup
@@ -1054,6 +1066,8 @@ def classified_papers(request):
             'citations':    int(citations or 0),
             'tier':         tier,
         })
+    with connection.cursor() as cur:
+        add_paper_enrichment(cur, request.user.tenant_id, papers)
 
     return response.Response({'count': len(papers), 'papers': papers})
 
@@ -1068,6 +1082,17 @@ def universal_search(request):
     q = (request.query_params.get('q') or '').strip()
     if len(q) < 2:
         return response.Response({'profiles': [], 'papers': []})
+
+    # Optional month range, ?from=YYYY-MM&to=YYYY-MM. Without it the query below
+    # is exactly the unfiltered one.
+    try:
+        month_from = parse_month((request.query_params.get('from') or '').strip())
+        month_to = parse_month((request.query_params.get('to') or '').strip())
+    except ValueError as e:
+        return response.Response({'error': str(e)}, status=400)
+    if None not in (month_from, month_to) and month_from > month_to:
+        return response.Response({'error': '"From" must not be after "To".'}, status=400)
+    month_filter = month_from is not None or month_to is not None
 
     # Same header toggle every other list uses (?affiliation=albaha). Search
     # results are a browsing/discovery list like Top Papers, not an official
@@ -1212,7 +1237,13 @@ def universal_search(request):
             {active_affil_clause(albaha_only, 'rp')}
             {venue_clause}
         '''
-
+        text_match = """(
+                   rp."Title"    ILIKE %s
+                OR rp."Title_En" ILIKE %s
+                OR rp."DOI"      ILIKE %s
+            )"""
+        in_months, left_out = month_range_clauses(month_from, month_to)
+        month_clause = f'AND {in_months}' if month_filter else ''
 
         cur.execute(f'''
             SELECT
@@ -1248,12 +1279,9 @@ def universal_search(request):
                 j."Publisher" AS publisher
             FROM "ResearchPaper" rp
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-            WHERE (
-                   rp."Title"    ILIKE %s
-                OR rp."Title_En" ILIKE %s
-                OR rp."DOI"      ILIKE %s
-            )
+            WHERE {text_match}
               {paper_filter}
+              {month_clause}
             -- Most-cited first so notable work surfaces across all years,
             -- instead of the newest two years monopolising a LIMIT-ed result.
             ORDER BY citations DESC NULLS LAST, rp."PubYear" DESC NULLS LAST
@@ -1280,10 +1308,21 @@ def universal_search(request):
             }
             for r in rows[:PAPER_LIMIT]
         ]
+        add_paper_enrichment(cur, request.user.tenant_id, papers)
+
+        month_info = {}
+        if month_filter:
+            cur.execute(f'''
+                SELECT COUNT(*) FROM "ResearchPaper" rp
+                LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
+                WHERE {text_match} {paper_filter} AND {left_out}
+            ''', [like, like, like, request.user.tenant_id])
+            month_info = {'month_unknown_count': cur.fetchone()[0]}
 
     return response.Response({
         'profiles':         profiles,
         'papers':           papers,
         'papers_has_more':  papers_has_more,
         'has_full_access':  has_full_access,
+        **month_info,
     })

@@ -128,6 +128,18 @@ def null_affiliation_papers(request):
     return Response({"papers": papers, "total": total, "limit": limit, "offset": offset})
 
 
+# GET /api/affiliation-review/papers/<id>/wos-evidence/
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def wos_evidence(request, paper_id: int):
+    try:
+        with connection.cursor() as cur:
+            evidence = svc.get_wos_evidence(cur, request.user, paper_id)
+    except svc.AffiliationReviewError as exc:
+        return _error_response(exc)
+    return Response({"evidence": evidence})
+
+
 # POST /api/affiliation-review/papers/<id>/decide/
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])

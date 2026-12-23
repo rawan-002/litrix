@@ -22,6 +22,7 @@ import { PaperDetailModalComponent } from
   '../paper-detail-modal/paper-detail-modal.component';
 import { CitationsChartComponent } from
   '../citations-chart/citations-chart.component';
+import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 
 interface DonutSlice {
   label: string;
@@ -35,7 +36,7 @@ interface DonutSlice {
 @Component({
   selector: 'app-overview-dashboard',
   standalone: true,
-  imports: [CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
+  imports: [WosBadgeComponent, CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
   templateUrl: './overview-dashboard.component.html',
 })
 export class OverviewDashboardComponent implements OnInit {

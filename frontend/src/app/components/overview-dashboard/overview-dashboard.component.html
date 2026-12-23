@@ -647,6 +647,8 @@
                               }
                               <div class="text-xs text-ink-400 mt-2 flex items-center flex-wrap gap-2">
                                 <span>{{ p.journal_name || '-' }}</span>
+                                @if (p.pub_date_display) { <span>{{ p.pub_date_display }}</span> }
+                                <app-wos-badge [wos]="p.wos" />
                                 @if (p.quartile) {
                                   <span class="px-2 py-0.5 bg-accent-light text-accent rounded text-[10px] font-medium">{{ p.quartile }}</span>
                                 }
@@ -687,6 +689,8 @@
                               }
                               <div class="text-xs text-ink-400 mt-2 flex items-center flex-wrap gap-2">
                                 <span>{{ p.journal_name || '-' }}</span>
+                                @if (p.pub_date_display) { <span>{{ p.pub_date_display }}</span> }
+                                <app-wos-badge [wos]="p.wos" />
                                 <span class="ml-auto text-ink-500">{{ fmt(p.citations) }} citations</span>
                               </div>
                             </li>
@@ -722,6 +726,8 @@
                               }
                               <div class="text-xs text-ink-400 mt-2 flex items-center flex-wrap gap-2">
                                 <span>{{ p.journal_name || '-' }}</span>
+                                @if (p.pub_date_display) { <span>{{ p.pub_date_display }}</span> }
+                                <app-wos-badge [wos]="p.wos" />
                                 <span class="ml-auto text-ink-500">{{ fmt(p.citations) }} citations</span>
                               </div>
                             </li>
@@ -757,6 +763,8 @@
                               }
                               <div class="text-xs text-ink-400 mt-2 flex items-center flex-wrap gap-2">
                                 <span>{{ p.journal_name || '-' }}</span>
+                                @if (p.pub_date_display) { <span>{{ p.pub_date_display }}</span> }
+                                <app-wos-badge [wos]="p.wos" />
                                 <span class="ml-auto text-ink-500">{{ fmt(p.citations) }} citations</span>
                               </div>
                             </li>
@@ -796,7 +804,8 @@
                         class="text-sm font-medium text-ink-700 line-clamp-2
                                text-left hover:text-accent transition-colors cursor-pointer">{{ p.title }}</button>
                 <div class="text-xs text-ink-400 mt-1 flex items-center flex-wrap gap-2">
-                  <span>{{ p.journal_name || '-' }} · {{ p.pub_year }}</span>
+                  <span>{{ p.journal_name || '-' }} · {{ p.pub_date_display || p.pub_year }}</span>
+                  <app-wos-badge [wos]="p.wos" />
                   @if (p.quartile) {
                     <span class="px-2 py-0.5 bg-accent-light text-accent rounded text-[10px] font-medium">{{ p.quartile }}</span>
                   }
@@ -991,7 +1000,7 @@
                   <div class="min-w-0">
                     <div class="text-sm text-ink-900 font-medium truncate">{{ p.title }}</div>
                     <div class="text-xs text-ink-500 mt-1 flex items-center gap-2 flex-wrap">
-                      <span>{{ p.pub_year }}</span>
+                      <span>{{ p.pub_date_display || p.pub_year }}</span>
                       @if (p.journal_name) {
                         <span class="text-ink-300">·</span>
                         <span class="truncate">{{ p.journal_name }}</span>
@@ -1000,6 +1009,7 @@
                         <span class="text-ink-300">·</span>
                         <span>{{ p.venue_type }}</span>
                       }
+                      <app-wos-badge [wos]="p.wos" />
                     </div>
                   </div>
                   <div class="flex flex-col items-end gap-1 flex-shrink-0">

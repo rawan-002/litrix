@@ -119,6 +119,7 @@ EXEC_BLOCKED_DEPENDENCY_GAP = "DEPENDENCY_GAP"
 EXEC_BLOCKED_CROSS_TENANT = "CROSS_TENANT"
 EXEC_BLOCKED_REPORT_DECISION_CONFLICT = "REPORT_DECISION_CONFLICT"
 EXEC_BLOCKED_CITATIONS_CONFLICT = "CITATIONS_CONFLICT"
+EXEC_BLOCKED_WOS_RECORD_CONFLICT = "WOS_RECORD_CONFLICT"
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,8 @@ DEPENDENCY_ACTION_MATRIX = [
      "Phase 4F gap #2, still real: no remap logic exists anywhere in this repository for this second FK column. check_unhandled_dependency_gaps() live-counts it for the loser and BLOCKs if nonzero, rather than letting it silently SET NULL on delete."),
     ("AuthorReviewQueue", "PaperID", "CASCADE", DEP_ACTION_BLOCK,
      "Phase 4F gap #1, still real: no remap logic exists anywhere in this repository. check_unhandled_dependency_gaps() live-counts it for the loser and BLOCKs if nonzero, rather than letting ON DELETE CASCADE silently destroy rows with zero recovery snapshot."),
+    ("PaperWosRecord", "PaperID", "NO ACTION", DEP_ACTION_REMAP,
+     "merge_group() special-cased: moved to the survivor. When both papers have a record, execute_approved_merge() blocks the merge first (WOS_RECORD_CONFLICT)."),
 ]
 
 # The two (table, fk_column) pairs actually re-checked live -- derived from
@@ -575,6 +578,17 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
                                     for c in citations_conflicts
                                 ]})
 
+    # --- Step 15d: both papers have a Web of Science record. Their record
+    # numbers differ, so WoS lists them as two publications: block. ---
+    from dedup_papers import (  # noqa: E402
+        JOURNAL_LOSER_ONLY_BACKFILL, authors_columns, existing_child_tables, merge_group, wos_record_conflicts,
+    )
+    child_tables = existing_child_tables(cur)
+    if "PaperWosRecord" in child_tables:
+        wos_conflicts = wos_record_conflicts(cur, survivor_id, loser_id)
+        if wos_conflicts:
+            return ExecutionResult(False, EXEC_BLOCKED_WOS_RECORD_CONFLICT, {"conflicts": wos_conflicts})
+
     # --- Step 16: re-check the two previously-flagged, still-unhandled
     # dependency gaps, live -- never assumed zero. ---
     dep_blockers = check_unhandled_dependency_gaps(cur, loser_id)
@@ -585,9 +599,6 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
     # Every preflight check has passed. No write SQL has been issued above
     # this line. Everything from here on writes.
     # ======================================================================
-    from dedup_papers import (  # noqa: E402
-        JOURNAL_LOSER_ONLY_BACKFILL, authors_columns, existing_child_tables, merge_group,
-    )
 
     # Deterministic field preservation: the one action Phase 4E designed
     # (LOSER_ONLY_BACKFILL) that merge_group() itself still does not apply.
@@ -602,7 +613,6 @@ def execute_approved_merge(cur, user, survivor_id, loser_id, expected_plan_finge
     # Child remaps + CitationsByYear merge + the AuditLog write + the loser
     # DELETE -- merge_group(), unmodified except for the AuditLog
     # tenant_id/executor_user_id fix (see module docstring).
-    child_tables = existing_child_tables(cur)
     a_cols = authors_columns(cur)
     papers_meta = {
         loser_id: {

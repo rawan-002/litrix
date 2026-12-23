@@ -542,6 +542,12 @@ class ChildTableDependencyPlanning(unittest.TestCase):
                                     False, "unhandled_second_fk", "note", winner_rows=0, loser_rows=2)
         self.assertEqual(action["planned_action"], "REVIEW")
 
+    def test_web_of_science_record_moves_unless_both_papers_have_one(self):
+        for winner_rows, expected in ((0, "REMAP_TO_SURVIVOR"), (1, "REVIEW")):
+            action = plan_child_action("PaperWosRecord", "PaperID", "NO ACTION", True,
+                                        "wos_record_move", "note", winner_rows=winner_rows, loser_rows=1)
+            self.assertEqual(action["planned_action"], expected)
+
     def test_all_specs_have_a_planned_action(self):
         dep_counts = {(t, fk): {"winner": 0, "loser": 5} for t, fk, *_ in CHILD_TABLE_SPECS}
         actions = build_child_table_actions(dep_counts)

@@ -462,7 +462,7 @@
                         {{ p.title }}
                       </div>
                       <div class="flex flex-wrap gap-x-3 gap-y-1 mt-1.5 text-xs text-ink-500">
-                        <span>{{ p.pub_year }}</span>
+                        <span>{{ p.pub_date_display || p.pub_year }}</span>
                         @if (p.journal_name) { <span>· {{ p.journal_name }}</span> }
                         @if (p.quartile) {
                           <span class="text-accent font-medium">· {{ p.quartile }}</span>
@@ -475,6 +475,7 @@
                              class="text-accent hover:underline"
                              (click)="$event.stopPropagation()">DOI ↗</a>
                         }
+                        <app-wos-badge [wos]="p.wos" />
                       </div>
                     </div>
                     <span class="text-[10px] uppercase tracking-wider font-semibold

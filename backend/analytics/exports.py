@@ -11,6 +11,7 @@ from .stats import (
     _cites_expr, verified_affil_clause, _hod_scope_department_id,
 )
 from .network_views import _display_name_expr
+from .paper_enrichment import EXPORT_HEADERS, export_cells, fetch_paper_enrichment
 
 # Same mapping the site uses (frontend shared/utils/rank-label.ts) so the
 # exported Rank column reads in English instead of the raw Arabic
@@ -56,6 +57,15 @@ _JELIG = (
     ' OR (COALESCE(rp."VenueType", j."VenueType") NOT ILIKE \'Conference%%\''
     ' AND COALESCE(rp."VenueType", j."VenueType") NOT IN (\'Book\', \'BookChapter\', \'Preprint\')))'
 )
+
+
+def _append_papers(ws, cur, tenant_id):
+    """Append the executed query's rows. Their last column is the PaperID: it is
+    replaced by the EXPORT_HEADERS cells."""
+    rows = cur.fetchall()
+    extra = fetch_paper_enrichment(cur, tenant_id, [r[-1] for r in rows])
+    for r in rows:
+        ws.append([*r[:-1], *export_cells(extra.get(r[-1]))])
 
 
 def _excel_response(filename: str):
@@ -538,9 +548,9 @@ def export_excel(request):
                 'Department', 'Title', 'Abstract',
                 'Al-Baha Researchers', 'All Authors (raw)',
                 'Journal', 'Quartile', 'IF', 'Indexing',
-                'Citations', 'DOI'
+                'Citations', 'DOI', *EXPORT_HEADERS
             ])
-            style_header(ws, 11)
+            style_header(ws, 14)
             with connection.cursor() as cur:
                 # v_paper_details has no paper_id, so to attach Abstract we
                 # match ResearchPaper by DOI when available and fall back to a
@@ -551,7 +561,7 @@ def export_excel(request):
                     '    rp."Abstract" AS abstract, '
                     f'    {_ALBAHA_AUTHORS_EN_SQL}, v.all_authors_en, '
                     '    v.journal_name, v.quartile, v.impact_factor, v.indexing, '
-                    '    v.citations, v.doi '
+                    '    v.citations, v.doi, v.paper_id '
                     'FROM v_paper_details v '
                     'LEFT JOIN "ResearchPaper" rp ON '
                     '    (v.doi IS NOT NULL AND LOWER(rp."DOI") = LOWER(v.doi)) '
@@ -565,9 +575,8 @@ def export_excel(request):
                 journals_sql += AFFIL
                 journals_sql += ' ORDER BY v.department_name, v.citations DESC NULLS LAST'
                 cur.execute(journals_sql, journals_params)
-                for row in cur.fetchall():
-                    ws.append(list(row))
-            set_widths(ws, [22, 60, 80, 50, 50, 30, 10, 8, 12, 10, 30])
+                _append_papers(ws, cur, request.user.tenant_id)
+            set_widths(ws, [22, 60, 80, 50, 50, 30, 10, 8, 12, 10, 30, 16, 16, 40])
             wrap_column(ws, 3)  # Abstract column
 
     if 'conferences' in sheets:
@@ -576,16 +585,16 @@ def export_excel(request):
             ws.append([
                 'Department', 'Title', 'Abstract',
                 'Al-Baha Researchers', 'All Authors (raw)',
-                'Conference', 'Indexing', 'Citations', 'DOI'
+                'Conference', 'Indexing', 'Citations', 'DOI', *EXPORT_HEADERS
             ])
-            style_header(ws, 9)
+            style_header(ws, 12)
             with connection.cursor() as cur:
                 conf_sql = (
                     'SELECT '
                     '    v.department_name, v.title, '
                     '    rp."Abstract" AS abstract, '
                     f'    {_ALBAHA_AUTHORS_EN_SQL}, v.all_authors_en, '
-                    '    v.journal_name, v.indexing, v.citations, v.doi '
+                    '    v.journal_name, v.indexing, v.citations, v.doi, v.paper_id '
                     'FROM v_paper_details v '
                     'LEFT JOIN "ResearchPaper" rp ON '
                     '    (v.doi IS NOT NULL AND LOWER(rp."DOI") = LOWER(v.doi)) '
@@ -599,9 +608,8 @@ def export_excel(request):
                 conf_sql += AFFIL
                 conf_sql += ' ORDER BY v.department_name, v.citations DESC NULLS LAST'
                 cur.execute(conf_sql, conf_params)
-                for row in cur.fetchall():
-                    ws.append(list(row))
-            set_widths(ws, [22, 60, 80, 50, 50, 30, 12, 10, 30])
+                _append_papers(ws, cur, request.user.tenant_id)
+            set_widths(ws, [22, 60, 80, 50, 50, 30, 12, 10, 30, 16, 16, 40])
             wrap_column(ws, 3)  # Abstract column
 
     if not wb.sheetnames:
@@ -668,7 +676,7 @@ def export_my_papers(request):
                     (rp."RawData_Log"->'cited_by'->>'value')::int,
                     (rp."RawData_Log"->>'cited_by_count')::int,
                     0)                                            AS citations,
-                rp."DOI"
+                rp."DOI", rp."PaperID"
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
@@ -676,12 +684,15 @@ def export_my_papers(request):
             ORDER BY rp."PubYear" DESC NULLS LAST, citations DESC NULLS LAST
         ''', params)
         rows = cur.fetchall()
+        extra = fetch_paper_enrichment(cur, request.user.tenant_id, [r[-1] for r in rows])
+        rows = [[*r[:-1], *export_cells(extra.get(r[-1]))] for r in rows]
 
-    headers = ['Title', 'Year', 'Journal', 'Venue Type', 'Quartile', 'Citations', 'DOI']
+    headers = ['Title', 'Year', 'Journal', 'Venue Type', 'Quartile', 'Citations', 'DOI', *EXPORT_HEADERS]
     stamp = request.user.litrix_id or request.user.user_id
 
     if fmt == 'json':
-        keys = ['title', 'year', 'journal', 'venue_type', 'quartile', 'citations', 'doi']
+        keys = ['title', 'year', 'journal', 'venue_type', 'quartile', 'citations', 'doi',
+                'publication_date', 'web_of_science', 'web_of_science_record']
         data = [dict(zip(keys, row)) for row in rows]
         resp = HttpResponse(
             json_lib.dumps(data, indent=2, default=str, ensure_ascii=False),
@@ -719,7 +730,7 @@ def export_my_papers(request):
     for row in rows:
         ws.append(list(row))
 
-    widths = [50, 8, 30, 14, 10, 10, 24]
+    widths = [50, 8, 30, 14, 10, 10, 24, 16, 16, 40]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = w
 

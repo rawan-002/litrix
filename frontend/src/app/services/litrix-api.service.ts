@@ -2,13 +2,14 @@
 // and HTTP wiring in one place so components just inject and call.
 import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
+import { WosEvidence } from '../shared/wos-evidence/wos-evidence.component';
 import { Observable } from 'rxjs';
 
 import {
   ResearcherStats, DepartmentStats, TopPaper,
   PublicationTrend, OverviewPayload, Paginated,
   YearlyBreakdownPayload, ResearcherProfilePayload,
-  SearchProfileResult, SearchPaperResult, ClassifiedPaper,
+  SearchResponse, ClassifiedPaper,
 } from '../models/litrix.models';
 import { environment } from '../../environments/environment';
 
@@ -82,26 +83,27 @@ export class LitrixApiService {
   // Universal search across profiles + papers. The backend gates paper
   // visibility by role (researchers only see papers they're on; admins see
   // all) and filters profiles to Researcher type for restricted users.
-  search(q: string, limit = 10, albahaOnly = false, venueType?: string): Observable<{
-    profiles: SearchProfileResult[];
-    papers:   SearchPaperResult[];
-    papers_has_more: boolean;
-    has_full_access: boolean;
-  }> {
+  // `months`: "YYYY-MM" bounds, either may be empty.
+  search(q: string, limit = 10, albahaOnly = false, venueType?: string,
+         months?: { from: string; to: string }): Observable<SearchResponse> {
     let params = new HttpParams().set('q', q).set('limit', String(limit));
     if (albahaOnly) params = params.set('affiliation', 'albaha');
     if (venueType) params = params.set('venue_type', venueType);
-    return this.http.get<{
-      profiles: SearchProfileResult[];
-      papers:   SearchPaperResult[];
-      papers_has_more: boolean;
-      has_full_access: boolean;
-    }>(`${this.baseUrl}/search/`, { params });
+    if (months?.from) params = params.set('from', months.from);
+    if (months?.to) params = params.set('to', months.to);
+    return this.http.get<SearchResponse>(`${this.baseUrl}/search/`, { params });
   }
 
   getPaperDetail(paperId: number): Observable<any> {
     return this.http.get<any>(
       `${this.baseUrl}/papers/${paperId}/detail/`
+    );
+  }
+
+  /** Reviewers only (`review_affiliation`). */
+  getWosEvidence(paperId: number): Observable<{ evidence: WosEvidence | null }> {
+    return this.http.get<{ evidence: WosEvidence | null }>(
+      `${this.baseUrl}/affiliation-review/papers/${paperId}/wos-evidence/`
     );
   }
 

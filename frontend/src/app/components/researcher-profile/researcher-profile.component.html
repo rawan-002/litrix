@@ -291,7 +291,7 @@
                   }
                   @if (p.pub_year) {
                     <span class="text-ink-400">·</span>
-                    <span class="text-ink-700 font-medium">{{ p.pub_year }}</span>
+                    <span class="text-ink-700 font-medium">{{ p.pub_date_display || p.pub_year }}</span>
                   }
                   @if (p.quartile) {
                     <span class="px-1.5 py-0.5 rounded bg-accent/10 text-accent font-semibold text-[10px]">
@@ -308,6 +308,7 @@
                     <span class="text-ink-400">·</span>
                     <span class="text-ink-500">{{ p.indexing }}</span>
                   }
+                  <app-wos-badge [wos]="p.wos" />
                   @if (p.doi) {
                     <span class="text-ink-400">·</span>
                     <a [href]="'https://doi.org/' + p.doi" target="_blank"

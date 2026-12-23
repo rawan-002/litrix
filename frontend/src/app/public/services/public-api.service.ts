@@ -1,6 +1,7 @@
 // Wraps the no-auth /api/public/* endpoints (analytics/public_views.py).
 // The single channel every public-dashboard component talks through -
 // kept separate from the authenticated LitrixApiService on purpose.
+import { WosInfo } from '../../shared/wos-badge/wos-badge.component';
 import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable, throwError } from 'rxjs';
@@ -48,6 +49,8 @@ export interface PaperSummary {
   title: string;
   doi: string | null;
   pub_year: number | null;
+  pub_date_display?: string | null;
+  wos?: WosInfo | null;
   source: string | null;
   citations: number;
   journal_name: string | null;
@@ -248,6 +251,8 @@ export interface PaperDetailResponse {
   abstract: string | null;
   doi: string | null;
   pub_year: number | null;
+  pub_date_display?: string | null;
+  wos?: WosInfo | null;
   volume: string | null;
   issue: string | null;
   pages: string | null;

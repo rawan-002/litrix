@@ -7,6 +7,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { LitrixApiService } from '../../services/litrix-api.service';
+import { WosBadgeComponent, WosInfo } from '../../shared/wos-badge/wos-badge.component';
 
 
 interface PaperRow {
@@ -15,6 +16,8 @@ interface PaperRow {
   title_en: string | null;
   doi: string | null;
   pub_year: number;
+  pub_date_display?: string | null;
+  wos?: WosInfo | null;
   source: string | null;
   journal_name: string | null;
   quartile: string | null;
@@ -42,7 +45,7 @@ interface MissingEntry {
 @Component({
   selector: 'app-my-report-detail',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterLink],
+  imports: [WosBadgeComponent, CommonModule, FormsModule, RouterLink],
   templateUrl: './my-report-detail.component.html',
 })
 export class MyReportDetailComponent {

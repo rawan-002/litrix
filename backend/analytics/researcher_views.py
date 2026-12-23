@@ -6,6 +6,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from django.db.models.expressions import RawSQL
 
 from .models import ResearcherStats
+from .paper_enrichment import add_paper_enrichment
 from .serializers import ResearcherStatsSerializer
 from .stats import CHART_YEAR_FLOOR
 
@@ -420,6 +421,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 'journal_name', 'issn_print', 'venue_type',
                 'quartile', 'impact_factor', 'affiliation_verified',
             ], r)) for r in cur.fetchall()]
+            add_paper_enrichment(cur, request.user.tenant_id, papers)
 
             # Co-authors: everyone who shares a paper with this researcher.
             # Platform members (a non-null UserID -> they're on the Litrix
@@ -601,4 +603,6 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
             {field_map.get(c, c): row[i] for i, c in enumerate(cols)}
             for row in rows
         ]
+        with connection.cursor() as cur:
+            add_paper_enrichment(cur, request.user.tenant_id, data)
         return response.Response(data)

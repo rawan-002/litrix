@@ -14,6 +14,7 @@ import {
 } from '../services/public-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { rankLabel } from '../../shared/utils/rank-label';
+import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 
 Chart.register(...registerables);
 
@@ -24,7 +25,7 @@ const CHART_MIN_YEAR = 2021;
 @Component({
   selector: 'app-public-profile',
   standalone: true,
-  imports: [CommonModule, RouterLink],
+  imports: [WosBadgeComponent, CommonModule, RouterLink],
   template: `
     <div class="min-h-screen bg-white">
       <!-- Back link -->
@@ -140,12 +141,13 @@ const CHART_MIN_YEAR = 2021;
                       <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-gray-500">
                         <span *ngIf="paper.journal_name" class="italic">{{ paper.journal_name }}</span>
                         <span *ngIf="paper.pub_year" class="text-gray-300">·</span>
-                        <span *ngIf="paper.pub_year" class="font-medium text-gray-700">{{ paper.pub_year }}</span>
+                        <span *ngIf="paper.pub_year" class="font-medium text-gray-700">{{ paper.pub_date_display || paper.pub_year }}</span>
                         <span *ngIf="paper.quartile"
                               class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold"
                               [ngClass]="quartileClass(paper.quartile)">
                           {{ paper.quartile }}
                         </span>
+                        <app-wos-badge [wos]="paper.wos" />
                       </div>
                     </div>
                     <div class="text-right flex-shrink-0">
@@ -252,15 +254,16 @@ const CHART_MIN_YEAR = 2021;
 
           <div class="p-8 md:p-10">
             <!-- Quartile + Year header -->
-            <div class="flex items-center gap-3 mb-3">
+            <div class="flex flex-wrap items-center gap-3 mb-3 pr-10">
               <span *ngIf="detail.quartile"
                     class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold"
                     [ngClass]="quartileClass(detail.quartile)">
                 {{ detail.quartile }}
               </span>
               <span *ngIf="detail.pub_year" class="text-sm text-gray-500 font-medium">
-                {{ detail.pub_year }}
+                {{ detail.pub_date_display || detail.pub_year }}
               </span>
+              <app-wos-badge [wos]="detail.wos" />
             </div>
 
             <!-- Title -->
@@ -497,7 +500,7 @@ export class PublicProfileComponent implements OnInit, AfterViewInit {
           paper_id: paper.paper_id,
           title: paper.title,
           title_en: null, abstract: null, doi: paper.doi,
-          pub_year: paper.pub_year, volume: null, issue: null, pages: null,
+          pub_year: paper.pub_year, pub_date_display: paper.pub_date_display, wos: paper.wos, volume: null, issue: null, pages: null,
           language: null, source: paper.source,
           citations_by_year: paper.citations_by_year ?? null,
           citations: paper.citations,

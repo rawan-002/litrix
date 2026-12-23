@@ -1,3 +1,5 @@
+import { WosInfo } from '../shared/wos-badge/wos-badge.component';
+
 // These mirror the DRF payloads field-for-field (each name maps to a
 // Postgres view column) so the compiler catches backend/frontend drift.
 
@@ -45,6 +47,9 @@ export interface TopPaper {
   paper_id: number;
   title: string;
   pub_year: number | null;
+  /** "8 Dec 2025", "Dec 2025" or "2025", depending on what is known. */
+  pub_date_display?: string | null;
+  wos?: WosInfo | null;
   doi: string | null;
   source: string | null;
   indexing: string | null;
@@ -105,6 +110,9 @@ export interface Paginated<T> {
 export interface PaperDetail {
   paper_id: number;
   title: string;
+  /** "8 Dec 2025", "Dec 2025" or "2025", depending on what is known. */
+  pub_date_display?: string | null;
+  wos?: WosInfo | null;
   doi: string | null;
   citations: number;
   journal_name: string | null;
@@ -176,6 +184,9 @@ export interface ProfilePaper {
   title: string;
   doi: string | null;
   pub_year: number | null;
+  /** "8 Dec 2025", "Dec 2025" or "2025", depending on what is known. */
+  pub_date_display?: string | null;
+  wos?: WosInfo | null;
   source: string | null;
   indexing: string | null;
   citations_by_year: Record<string, number> | null;
@@ -228,6 +239,9 @@ export interface SearchPaperResult {
   title: string;
   title_en: string | null;
   pub_year: number | null;
+  /** "8 Dec 2025", "Dec 2025" or "2025", depending on what is known. */
+  pub_date_display?: string | null;
+  wos?: WosInfo | null;
   doi: string | null;
   indexing: string | null;
   journal_name: string | null;
@@ -238,11 +252,23 @@ export interface SearchPaperResult {
   publisher: string | null;
 }
 
+export interface SearchResponse {
+  profiles: SearchProfileResult[];
+  papers: SearchPaperResult[];
+  papers_has_more: boolean;
+  has_full_access: boolean;
+  /** Only with a month filter: papers left out because only their year is known. */
+  month_unknown_count?: number;
+}
+
 // Backs the overview dashboard's Quartile & Indexing donut "view all" modal.
 export interface ClassifiedPaper {
   paper_id: number;
   title: string;
   pub_year: number | null;
+  /** "8 Dec 2025", "Dec 2025" or "2025", depending on what is known. */
+  pub_date_display?: string | null;
+  wos?: WosInfo | null;
   doi: string | null;
   indexing: string | null;
   quartile: string | null;

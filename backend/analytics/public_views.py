@@ -21,6 +21,7 @@ from rest_framework.permissions import AllowAny
 
 import academic_rank
 from .network_views import _display_name_expr
+from .paper_enrichment import EXPORT_HEADERS, export_cells, fetch_paper_enrichment
 from .researcher_views import _normalize_interests
 
 # English name for the public Excel export: same fallback as
@@ -540,6 +541,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
             ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
         ''', [user_id, tenant_id])
         papers = cur.fetchall()
+        extra = fetch_paper_enrichment(cur, tenant_id, [p[0] for p in papers])
 
         # Co-authors: everyone sharing a paper with this researcher. Platform
         # members (non-null UserID -> on the Al-Baha roster) carry a Litrix_ID
@@ -638,6 +640,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 'journal_name':     p[7],
                 'quartile':         p[8],
                 'impact_factor':    p[9],
+                **extra[p[0]],
             }
             for p in papers
         ],
@@ -715,6 +718,7 @@ def papers_list(request, tenant_slug=None):
             LIMIT %s OFFSET %s
         ''', params + [page_size, offset])
         rows = cur.fetchall()
+        extra = fetch_paper_enrichment(cur, tenant_id, [r[0] for r in rows])
 
     return response.Response({
         'count':    total,
@@ -730,6 +734,7 @@ def papers_list(request, tenant_slug=None):
                 'citations':    r[5] or 0,
                 'journal_name': r[6],
                 'quartile':     r[7],
+                **extra[r[0]],
             }
             for r in rows
         ]
@@ -786,6 +791,7 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
         row = cur.fetchone()
         if not row:
             return response.Response({'error': 'paper not found'}, status=404)
+        enrichment = fetch_paper_enrichment(cur, tenant_id, [paper_id])[paper_id]
 
         # Internal authors (registered researchers)
         cur.execute('''
@@ -943,6 +949,7 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
         'quartile':         row[15],
         'impact_factor':    row[16],
         'category':         row[17],
+        **enrichment,
         'internal_authors': internal_authors,
         'external_authors': external_authors,
     })
@@ -1561,7 +1568,7 @@ def export_excel(request, tenant_slug=None):
             _header_row(ws, [
                 'Department', 'Title',
                 'Al-Baha Researchers', 'All Authors (raw)',
-                'Journal', 'Quartile', 'IF', 'Indexing', 'Citations', 'DOI',
+                'Journal', 'Quartile', 'IF', 'Indexing', 'Citations', 'DOI', *EXPORT_HEADERS,
             ])
             with connection.cursor() as cur:
                 cur.execute(f'''
@@ -1578,7 +1585,8 @@ def export_excel(request, tenant_slug=None):
                         COALESCE(
                             (rp."RawData_Log"->'cited_by'->>'value')::int,
                             (rp."RawData_Log"->>'cited_by_count')::int, 0),
-                        rp."DOI"
+                        rp."DOI",
+                        rp."PaperID"
                     FROM "ResearchPaper" rp
                     JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                     JOIN "Users" u ON u."UserID" = a."UserID"
@@ -1600,13 +1608,15 @@ def export_excel(request, tenant_slug=None):
                              jr."ImpactFactor", rp."Indexing", rp."DOI"
                     ORDER BY 9 DESC
                 ''', [year, tenant_id])
-                for ri, row in enumerate(cur.fetchall(), 2):
-                    row = list(row)
+                rows = cur.fetchall()
+                extra = fetch_paper_enrichment(cur, tenant_id, [r[-1] for r in rows])
+                for ri, row in enumerate(rows, 2):
+                    row = [*row[:-1], *export_cells(extra.get(row[-1]))]
                     row[2] = _join_authors(row[2])
                     for ci, v in enumerate(row, 1):
                         ws.cell(row=ri, column=ci, value=v if v is not None else '')
-            widths = [22, 60, 28, 50, 30, 10, 8, 12, 10, 30]
-            for ch, w in zip('ABCDEFGHIJ', widths):
+            widths = [22, 60, 28, 50, 30, 10, 8, 12, 10, 30, 16, 16, 40]
+            for ch, w in zip('ABCDEFGHIJKLM', widths):
                 ws.column_dimensions[ch].width = w
 
     # --- Conferences YYYY sheets ---
@@ -1616,7 +1626,7 @@ def export_excel(request, tenant_slug=None):
             _header_row(ws, [
                 'Department', 'Title',
                 'Al-Baha Researchers', 'All Authors (raw)',
-                'Conference', 'Indexing', 'Citations', 'DOI',
+                'Conference', 'Indexing', 'Citations', 'DOI', *EXPORT_HEADERS,
             ])
             with connection.cursor() as cur:
                 cur.execute(f'''
@@ -1631,7 +1641,8 @@ def export_excel(request, tenant_slug=None):
                         COALESCE(
                             (rp."RawData_Log"->'cited_by'->>'value')::int,
                             (rp."RawData_Log"->>'cited_by_count')::int, 0),
-                        rp."DOI"
+                        rp."DOI",
+                        rp."PaperID"
                     FROM "ResearchPaper" rp
                     JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                     JOIN "Users" u ON u."UserID" = a."UserID"
@@ -1647,13 +1658,15 @@ def export_excel(request, tenant_slug=None):
                              rp."RawData_Log", j."JournalName", rp."Indexing", rp."DOI"
                     ORDER BY 7 DESC
                 ''', [year, tenant_id])
-                for ri, row in enumerate(cur.fetchall(), 2):
-                    row = list(row)
+                rows = cur.fetchall()
+                extra = fetch_paper_enrichment(cur, tenant_id, [r[-1] for r in rows])
+                for ri, row in enumerate(rows, 2):
+                    row = [*row[:-1], *export_cells(extra.get(row[-1]))]
                     row[2] = _join_authors(row[2])
                     for ci, v in enumerate(row, 1):
                         ws.cell(row=ri, column=ci, value=v if v is not None else '')
-            widths = [22, 60, 28, 50, 40, 12, 10, 30]
-            for ch, w in zip('ABCDEFGH', widths):
+            widths = [22, 60, 28, 50, 40, 12, 10, 30, 16, 16, 40]
+            for ch, w in zip('ABCDEFGHIJK', widths):
                 ws.column_dimensions[ch].width = w
 
     if not wb.sheetnames:

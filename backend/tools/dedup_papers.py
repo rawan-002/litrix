@@ -760,7 +760,7 @@ def existing_child_tables(cur):
     cur.execute("""
         SELECT table_name FROM information_schema.tables
         WHERE table_schema = 'public' AND table_name = ANY(%s)
-    """, [SIMPLE_CHILDREN + ["Citations"]])
+    """, [SIMPLE_CHILDREN + ["Citations", "PaperWosRecord"]])
     return {r[0] for r in cur.fetchall()}
 
 
@@ -859,6 +859,19 @@ def merge_citation_fields(cur, keep, loser):
     return new_total
 
 
+def wos_record_conflicts(cur, keep, loser):
+    """Tenants in which both papers have a Web of Science record. The two WosIDs
+    always differ ("WosID" is unique per tenant), so WoS itself says these are two
+    publications: such a pair must not be merged."""
+    cur.execute('''
+        SELECT k."TenantID", k."WosID", l."WosID"
+        FROM "PaperWosRecord" k JOIN "PaperWosRecord" l ON l."TenantID" = k."TenantID"
+        WHERE k."PaperID" = %s AND l."PaperID" = %s
+        ORDER BY k."TenantID"
+    ''', (keep, loser))
+    return [{"tenant_id": t, "survivor_wos_id": k, "loser_wos_id": l} for t, k, l in cur.fetchall()]
+
+
 def merge_group(cur, keep, losers, papers_meta, child_tables, a_cols, *, tenant_id, executor_user_id):
     """Merge every loser into the kept paper. Caller wraps in a transaction.
 
@@ -921,6 +934,15 @@ def merge_group(cur, keep, losers, papers_meta, child_tables, a_cols, *, tenant_
         for t in SIMPLE_CHILDREN:
             if t in child_tables:
                 remap_simple_child(cur, t, loser, keep)
+
+        # Not a SIMPLE_CHILD: on a conflict that path drops the loser's row.
+        if "PaperWosRecord" in child_tables:
+            conflicts = wos_record_conflicts(cur, keep, loser)
+            if conflicts:
+                raise RuntimeError(
+                    f"papers {keep} and {loser} have different Web of Science records "
+                    f"({conflicts}) -- rolling back.")
+            cur.execute('UPDATE "PaperWosRecord" SET "PaperID" = %s WHERE "PaperID" = %s', (keep, loser))
 
         new_total = merge_citation_fields(cur, keep, loser)
 

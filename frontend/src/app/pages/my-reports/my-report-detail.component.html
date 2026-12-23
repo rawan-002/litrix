@@ -97,7 +97,7 @@
                   {{ p.title }}
                 </h3>
                 <div class="flex flex-wrap gap-x-3 gap-y-1 mt-2 text-xs text-ink-500">
-                  <span>{{ p.pub_year }}</span>
+                  <span>{{ p.pub_date_display || p.pub_year }}</span>
                   @if (p.journal_name) {
                     <span class="text-ink-600">· {{ p.journal_name }}</span>
                   }
@@ -111,6 +111,7 @@
                     <a [href]="'https://doi.org/' + p.doi" target="_blank"
                        class="text-accent hover:underline">DOI ↗</a>
                   }
+                  <app-wos-badge [wos]="p.wos" />
                 </div>
               </div>
 

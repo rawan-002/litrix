@@ -26,6 +26,7 @@ from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from .paper_enrichment import EXPORT_HEADERS, add_paper_enrichment, export_cells, fetch_paper_enrichment
 from .serializers import ReportCampaignSerializer
 from accounts.views import audit
 from accounts.notifications import expire_campaign_notifications
@@ -760,9 +761,9 @@ def campaign_export(request, campaign_id):
     ws = wb.create_sheet('Confirmed Papers')
     ws.append([
         'Researcher (AR)', 'Department', 'Paper Title', 'Year',
-        'Journal', 'Quartile', 'Indexing', 'Citations', 'DOI',
+        'Journal', 'Quartile', 'Indexing', 'Citations', 'DOI', *EXPORT_HEADERS,
     ])
-    style_header(ws, 9)
+    style_header(ws, 12)
     with connection.cursor() as cur:
         cur.execute(
             '''SELECT
@@ -778,7 +779,8 @@ def campaign_export(request, campaign_id):
                      ("RawData_Log"->>'cited_by_count')::int,
                      0
                  ) AS citations,
-                 rp."DOI"
+                 rp."DOI",
+                 rp."PaperID"
                FROM "ReportPaperDecision" rd
                JOIN "ReportSubmission" rs ON rs."SubmissionID" = rd."SubmissionID"
                JOIN "Users" u             ON u."UserID"        = rs."UserID"
@@ -792,17 +794,19 @@ def campaign_export(request, campaign_id):
                ORDER BY u."FullName_Ar", rp."PubYear" DESC NULLS LAST''',
             [campaign_id],
         )
-        for r in cur.fetchall():
-            ws.append(list(r))
-    set_widths(ws, [25, 22, 60, 8, 28, 10, 10, 10, 30])
+        rows = cur.fetchall()
+        extra = fetch_paper_enrichment(cur, request.user.tenant_id, [r[-1] for r in rows])
+        for r in rows:
+            ws.append([*r[:-1], *export_cells(extra.get(r[-1]))])
+    set_widths(ws, [25, 22, 60, 8, 28, 10, 10, 10, 30, 16, 16, 40])
 
     # Sheet 4: Not Mine — admin cleanup queue.
     ws = wb.create_sheet('Not Mine')
     ws.append([
         'Researcher (AR)', 'Department', 'Paper Title',
-        'Year', 'Journal', 'DOI', 'Researcher Note',
+        'Year', 'Journal', 'DOI', 'Researcher Note', *EXPORT_HEADERS,
     ])
-    style_header(ws, 7)
+    style_header(ws, 10)
     with connection.cursor() as cur:
         cur.execute(
             '''SELECT
@@ -812,7 +816,8 @@ def campaign_export(request, campaign_id):
                  rp."PubYear",
                  COALESCE(j."JournalName", rp."RawData_Log"->>'publication'),
                  rp."DOI",
-                 rd."Note"
+                 rd."Note",
+                 rp."PaperID"
                FROM "ReportPaperDecision" rd
                JOIN "ReportSubmission" rs ON rs."SubmissionID" = rd."SubmissionID"
                JOIN "Users" u             ON u."UserID"        = rs."UserID"
@@ -826,9 +831,11 @@ def campaign_export(request, campaign_id):
                ORDER BY u."FullName_Ar", rp."PubYear" DESC NULLS LAST''',
             [campaign_id],
         )
-        for r in cur.fetchall():
-            ws.append(list(r))
-    set_widths(ws, [25, 22, 60, 8, 28, 30, 40])
+        rows = cur.fetchall()
+        extra = fetch_paper_enrichment(cur, request.user.tenant_id, [r[-1] for r in rows])
+        for r in rows:
+            ws.append([*r[:-1], *export_cells(extra.get(r[-1]))])
+    set_widths(ws, [25, 22, 60, 8, 28, 30, 40, 16, 16, 40])
 
     # Sheet 5: Missing Papers — researcher-reported additions.
     ws = wb.create_sheet('Missing Papers')
@@ -972,6 +979,8 @@ def campaign_submission_detail(request, campaign_id, submission_id):
                     'decided_at':  r[13],
                 } if r[10] else None,
             })
+
+        add_paper_enrichment(cur, request.user.tenant_id, papers)
 
         # Missing-paper entries.
         cur.execute(

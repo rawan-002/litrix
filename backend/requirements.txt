@@ -6,6 +6,8 @@ django-filter==24.2
 psycopg2-binary==2.9.9
 python-dotenv==1.0.1
 openpyxl==3.1.5
+# wos_export.py: Web of Science exports are in the old binary .xls format.
+xlrd==2.0.2
 httpx==0.27.0
 # SerpAPI client — needed by citations/refresh_hybrid.py (admin "Refresh
 # Citations" button) when a SerpAPI budget > 0 is requested. Imported

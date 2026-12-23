@@ -20,12 +20,13 @@ import { AddPaperByDoiDialogComponent } from
   '../add-paper-by-doi/add-paper-by-doi-dialog.component';
 import { MySubmissionsListComponent } from
   '../my-submissions-list/my-submissions-list.component';
+import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 
 @Component({
   selector: 'app-researcher-profile',
   standalone: true,
   imports: [
-    CommonModule, RouterLink, PaperDetailModalComponent, CitationsChartComponent,
+    WosBadgeComponent, CommonModule, RouterLink, PaperDetailModalComponent, CitationsChartComponent,
     IconComponent, AddPaperByDoiDialogComponent, MySubmissionsListComponent,
   ],
   templateUrl: './researcher-profile.component.html',

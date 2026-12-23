@@ -370,7 +370,7 @@
                     <div class="min-w-0">
                       <div class="text-sm text-ink-900 font-medium truncate">{{ p.title }}</div>
                       <div class="text-xs text-ink-500 mt-1 flex items-center gap-2 flex-wrap">
-                        <span>{{ p.pub_year }}</span>
+                        <span>{{ p.pub_date_display || p.pub_year }}</span>
                         @if (p.journal_name) {
                           <span class="text-ink-300">·</span>
                           <span class="truncate">{{ p.journal_name }}</span>
@@ -379,6 +379,7 @@
                           <span class="text-ink-300">·</span>
                           <span>{{ p.venue_type }}</span>
                         }
+                        <app-wos-badge [wos]="p.wos" />
                       </div>
                     </div>
                     <div class="flex flex-col items-end gap-1 flex-shrink-0">

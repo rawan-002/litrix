@@ -6,6 +6,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { LitrixApiService } from '../../../services/litrix-api.service';
 import { researcherPrimaryName } from '../../../shared/utils/researcher-name';
+import { WosBadgeComponent } from '../../../shared/wos-badge/wos-badge.component';
 
 
 interface Campaign {
@@ -48,7 +49,7 @@ interface SubmissionRow {
 @Component({
   selector: 'app-admin-campaigns',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [WosBadgeComponent, CommonModule, FormsModule],
   templateUrl: './campaigns.component.html',
 })
 export class CampaignsComponent {

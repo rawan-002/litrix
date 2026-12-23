@@ -21,6 +21,8 @@ from rest_framework.response import Response
 from accounts.views import audit
 from accounts.notifications import create_notification, expire_user_campaign_notifications
 
+from .paper_enrichment import add_paper_enrichment
+
 
 def _ownership_or_404(cur, submission_id, user_id):
     """
@@ -155,6 +157,8 @@ def submission_detail(request, submission_id):
                     'decided_at':  r[13],
                 } if r[10] else None,
             })
+
+        add_paper_enrichment(cur, request.user.tenant_id, papers)
 
         # Missing-paper entries (decision='missing', no paper_id).
         cur.execute('''

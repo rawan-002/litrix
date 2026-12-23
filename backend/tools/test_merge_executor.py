@@ -922,6 +922,17 @@ class FieldPreservationTests(unittest.TestCase):
         self.assertIn(CANARY_LOSER, cur.research_papers, "loser must survive a blocked run")
         self.assertEqual(cur.inserted_audit_metadata, [], "a genuine conflict must never write any audit row")
 
+    def test_two_web_of_science_records_block_before_merge(self):
+        cur, user, fp = _happy_path(existing_tables=("PaperWosRecord",))
+        conflicts = [{"tenant_id": 1, "survivor_wos_id": "WOS:A", "loser_wos_id": "WOS:B"}]
+        with patch("dedup_papers.wos_record_conflicts", return_value=conflicts):
+            result = execute_approved_merge(cur, user, CANARY_SURVIVOR, CANARY_LOSER, fp)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.blocked_reason, mx.EXEC_BLOCKED_WOS_RECORD_CONFLICT)
+        self.assertEqual(result.detail, {"conflicts": conflicts})
+        self.assertFalse(_has_write(cur.executed_sql))
+        self.assertIn(CANARY_LOSER, cur.research_papers, "loser must survive a blocked run")
+
     def test_citations_stale_approval_cannot_bypass_live_conflict_check(self):
         """Brief item: 'existing approvals cannot bypass the execution
         check'. The approval is created and approved while CitesPerYear

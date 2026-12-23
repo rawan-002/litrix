@@ -63,6 +63,24 @@ describe('QueueListComponent', () => {
     req.flush(page([], 0));
   });
 
+  it('shows the printed Web of Science address and the full date, and nothing on other papers', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    const evidence = {
+      wosId: 'WOS:000111', url: 'https://www.webofscience.com/wos/woscc/full-record/WOS:000111',
+      documentType: 'Article', exportDate: '2026-12-23',
+      members: [{ userId: 5, member: 'Ali Alharbi', printedName: 'Alharbi, A.', addresses: ['Al Baha Univ, Al Baha'] }],
+    };
+    httpMock.expectOne(`${BASE}/papers/?yearMin=2024&limit=25&offset=0`).flush(
+      page([{ ...fakePaper(1), pubDateDisplay: '8 Dec 2025', wosEvidence: evidence }, fakePaper(2)], 2));
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const [first, second] = fixture.nativeElement.querySelectorAll('ul > li');
+    for (const part of ['8 Dec 2025', 'WOS:000111', 'Alharbi, A.', 'Al Baha Univ, Al Baha']) {
+      expect(first.textContent).toContain(part);
+    }
+    expect(second.textContent).not.toContain('Web of Science');
+  });
+
   it('shows why the identity check sent a paper here, and nothing on other papers', async () => {
     const fixture = TestBed.createComponent(QueueListComponent);
     const flagged = {

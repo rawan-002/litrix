@@ -2,17 +2,21 @@
 // venue, DOI). Shared by the overview dashboard and the researcher profile.
 import { Component, Input, Output, EventEmitter, inject, signal, computed, OnChanges, SimpleChanges } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { AuthService } from '../../core/services/auth.service';
 import { LitrixApiService } from '../../services/litrix-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
+import { WosEvidence, WosEvidenceComponent } from '../../shared/wos-evidence/wos-evidence.component';
 
 @Component({
   selector: 'app-paper-detail-modal',
   standalone: true,
-  imports: [CommonModule],
+  imports: [WosEvidenceComponent, WosBadgeComponent, CommonModule],
   templateUrl: './paper-detail-modal.component.html',
 })
 export class PaperDetailModalComponent implements OnChanges {
   private readonly api = inject(LitrixApiService);
+  private readonly auth = inject(AuthService);
 
   @Input() paperId: number | null = null;
   @Output() closed = new EventEmitter<void>();
@@ -20,6 +24,8 @@ export class PaperDetailModalComponent implements OnChanges {
   readonly data    = signal<any | null>(null);
   readonly loading = signal<boolean>(false);
   readonly error   = signal<string | null>(null);
+  /** Printed addresses from Web of Science, asked for only by reviewers. */
+  readonly evidence = signal<WosEvidence | null>(null);
 
   // Show the first N chars of the abstract; "Show more" reveals the rest.
   readonly ABSTRACT_PREVIEW_CHARS = 220;
@@ -92,11 +98,13 @@ export class PaperDetailModalComponent implements OnChanges {
     this.loading.set(true);
     this.error.set(null);
     this.data.set(null);
+    this.evidence.set(null);
     this.abstractExpanded.set(false);  // reset for each new paper
     this.api.getPaperDetail(id).subscribe({
       next: payload => {
         this.data.set(payload);
         this.loading.set(false);
+        if (payload.wos && this.auth.hasPermission('review_affiliation')) this.loadEvidence(id);
       },
       error: err => {
         this.error.set(err.status === 404
@@ -104,6 +112,14 @@ export class PaperDetailModalComponent implements OnChanges {
           : `Failed to load: ${err.message}`);
         this.loading.set(false);
       },
+    });
+  }
+
+  // The paper stays readable when this fails, so there is no error to show.
+  private loadEvidence(id: number) {
+    this.api.getWosEvidence(id).subscribe({
+      next: r => { if (this.paperId === id) this.evidence.set(r.evidence); },
+      error: () => {},
     });
   }
 

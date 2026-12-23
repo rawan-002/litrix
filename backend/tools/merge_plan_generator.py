@@ -460,6 +460,8 @@ CHILD_TABLE_SPECS = [
      "compute_classification() will automatically start reporting and evaluating it in every plan, with no "
      "further code change. Its real columns/constraints remain NOT VERIFIED until the table actually "
      "exists -- re-audit then, the same way Phase 5K/5K.1 did for PaperKeywords."),
+    ("PaperWosRecord", "PaperID", "NO ACTION", True, "wos_record_move",
+     "Special-cased in merge_group(): moved to the survivor. Two records mean two Web of Science publications, so that merge is blocked."),
 ]
 
 
@@ -479,6 +481,13 @@ def plan_child_action(table, fk_col, on_delete, remapped_today, special, note, w
     elif special == "simple_children_remap" and remapped_today:
         planned_action = "REMAP_TO_SURVIVOR"
         risk = "low -- existing remap_simple_child() bulk UPDATE with a per-row SAVEPOINT/conflict-drop fallback on a unique-constraint violation"
+    elif special == "wos_record_move":
+        if winner_rows:
+            planned_action = "REVIEW"
+            risk = "high -- both papers have their own Web of Science record, so WoS lists two publications; the executor refuses this merge"
+        else:
+            planned_action = "REMAP_TO_SURVIVOR"
+            risk = "low -- merge_group() moves the record to the survivor"
     elif special == "unhandled_second_fk":
         planned_action = "REVIEW"
         risk = "medium -- no existing remap logic; ON DELETE SET NULL means this fails silently (not an error) but a real reference gets orphaned"
@@ -495,7 +504,7 @@ def plan_child_action(table, fk_col, on_delete, remapped_today, special, note, w
         "on_delete": on_delete,
         "winner_rows": winner_rows,
         "loser_rows": loser_rows,
-        "handled_by_merge_group_today": bool(remapped_today and loser_rows == 0 or (remapped_today and special in ("authors_union", "citations_greatest", "simple_children_remap"))),
+        "handled_by_merge_group_today": bool(remapped_today and loser_rows == 0 or (remapped_today and special in ("authors_union", "citations_greatest", "simple_children_remap", "wos_record_move"))),
         "planned_action": planned_action,
         "risk": risk,
         "note": note,

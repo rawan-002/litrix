@@ -27,6 +27,10 @@ import json
 
 from django.utils import timezone
 
+from wos_export import record_url
+
+from .paper_enrichment import fetch_paper_enrichment
+
 
 class AffiliationReviewError(Exception):
     def __init__(self, code, message=None):
@@ -97,6 +101,44 @@ def _identity_check_for_display(check, own_members):
     return {"status": check["status"], "possibleShift": bool(check.get("possible_shift")), "members": members}
 
 
+def fetch_wos_evidence(cur, tenant_id, paper_ids):
+    """{PaperID: evidence} from the papers' Web of Science records: how each
+    linked member's name and address are printed. Evidence for a person to read;
+    it decides nothing. Callers must have checked `review_affiliation`: printed
+    addresses never leave through any other endpoint. Members no longer linked to
+    the paper, or of another tenant, are left out."""
+    cur.execute('''
+        SELECT w."PaperID", w."WosID", w."DocumentType", w."ExportDate", w."MemberAddresses",
+               (SELECT json_object_agg(u."UserID", COALESCE(NULLIF(u."ScholarDisplayName", ''),
+                           NULLIF(TRIM(CONCAT_WS(' ', u."FirstName", u."LastName")), ''), u."FullName_Ar"))
+                  FROM "Authors" a JOIN "Users" u ON u."UserID" = a."UserID"
+                 WHERE a."PaperID" = w."PaperID" AND u."TenantID" = w."TenantID") AS linked
+          FROM "PaperWosRecord" w
+         WHERE w."TenantID" = %s AND w."PaperID" = ANY(%s)
+    ''', [tenant_id, list(paper_ids)])
+    evidence = {}
+    for pid, wos_id, document_type, export_date, members, linked in cur.fetchall():
+        members, linked = (json.loads(v) if isinstance(v, str) else v for v in (members, linked))
+        evidence[pid] = {
+            "wosId": wos_id, "url": record_url(wos_id), "documentType": document_type,
+            "exportDate": export_date.isoformat() if export_date else None,
+            "members": [
+                {"userId": m["user_id"], "member": linked[str(m["user_id"])],
+                 "printedName": m["printed_name"], "addresses": m["addresses"]}
+                for m in members if str(m["user_id"]) in (linked or {})
+            ],
+        }
+    return evidence
+
+
+def get_wos_evidence(cur, user, paper_id):
+    """One paper's evidence, or None when it has no Web of Science record. Same
+    permission and tenant rules as the queue."""
+    if not user.has_litrix_perm('review_affiliation'):
+        raise AffiliationReviewError("permission_denied")
+    return fetch_wos_evidence(cur, user.tenant_id, [paper_id]).get(paper_id)
+
+
 def list_null_affiliation_papers(cur, user, year_min=2024, department_id=None,
                                   has_doi=None, source=None, limit=50, offset=0):
     """Tenant-scoped (via Authors -> Users.TenantID, see module docstring),
@@ -134,12 +176,16 @@ def list_null_affiliation_papers(cur, user, year_min=2024, department_id=None,
     cur.execute('SELECT "UserID" FROM "Users" WHERE "TenantID" = %s AND "UserID" = ANY(%s)',
                 [user.tenant_id, member_ids])
     own_members = {r[0] for r in cur.fetchall()}
+    wos_evidence = fetch_wos_evidence(cur, user.tenant_id, [r[0] for r in rows])
+    enrichment = fetch_paper_enrichment(cur, user.tenant_id, [r[0] for r in rows])
 
     papers = [
         {
             "paperId": r[0], "title": r[1], "pubYear": r[2], "doi": r[3],
             "verificationSource": r[4], "authors": list(r[5]) if r[5] else [],
             "identityCheck": _identity_check_for_display(checks.get(r[0]), own_members),
+            "pubDateDisplay": enrichment[r[0]]["pub_date_display"],
+            "wosEvidence": wos_evidence.get(r[0]),
         }
         for r in rows
     ]

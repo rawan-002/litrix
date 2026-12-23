@@ -124,10 +124,10 @@
             <!-- Same rows regardless of source, so a sparse Scopus paper has the
                  same shape as a rich Scholar one. Missing values show an em dash. -->
             <dl class="grid grid-cols-2 gap-y-2 gap-x-4 text-sm">
-              <dt class="text-ink-500">Year:</dt>
+              <dt class="text-ink-500">Published:</dt>
               <dd class="font-medium"
                   [class.text-ink-900]="!!p.pub_year" [class.text-ink-300]="!p.pub_year">
-                {{ p.pub_year || '-' }}
+                {{ p.pub_date_display || p.pub_year || '-' }}
               </dd>
 
               <dt class="text-ink-500">Journal:</dt>
@@ -165,6 +165,11 @@
                 {{ p.indexing || '-' }}
               </dd>
 
+              @if (p.wos) {
+                <dt class="text-ink-500">Web of Science:</dt>
+                <dd><app-wos-badge [wos]="p.wos" /></dd>
+              }
+
               <dt class="text-ink-500">Source:</dt>
               <dd class="font-medium"
                   [class.text-ink-900]="!!p.source" [class.text-ink-300]="!p.source">
@@ -193,6 +198,15 @@
                   </li>
                 }
               </ul>
+            </div>
+          }
+
+          @if (evidence()) {
+            <div>
+              <h4 class="text-xs uppercase tracking-wide text-ink-500 font-medium mb-2">
+                Affiliation Evidence
+              </h4>
+              <app-wos-evidence [evidence]="evidence()" />
             </div>
           }
 

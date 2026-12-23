@@ -14,6 +14,7 @@ import { isLatinName, joinEnglishName } from '../../shared/utils/researcher-name
 import { CitationsChartComponent } from '../citations-chart/citations-chart.component';
 import { PaperDetailModalComponent } from '../paper-detail-modal/paper-detail-modal.component';
 import { environment } from '../../../environments/environment';
+import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 
 interface DonutSlice {
   label: string;
@@ -28,7 +29,7 @@ interface DonutSlice {
 @Component({
   selector: 'app-researcher-dashboard',
   standalone: true,
-  imports: [CommonModule, FormsModule, CitationsChartComponent, PaperDetailModalComponent],
+  imports: [WosBadgeComponent, CommonModule, FormsModule, CitationsChartComponent, PaperDetailModalComponent],
   templateUrl: './researcher-dashboard.component.html',
 })
 export class ResearcherDashboardComponent implements OnInit {
