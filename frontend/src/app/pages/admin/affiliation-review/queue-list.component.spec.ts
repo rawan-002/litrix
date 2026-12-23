@@ -14,7 +14,7 @@ function page(papers: unknown[], total: number, limit = 25, offset = 0) {
 function fakePaper(paperId: number, title = 'A Paper') {
   return {
     paperId, title, pubYear: 2025, doi: '10.1/x', verificationSource: null,
-    authors: ['A. Author'],
+    authors: ['A. Author'], identityCheck: null as unknown,
   };
 }
 
@@ -61,6 +61,39 @@ describe('QueueListComponent', () => {
     fixture.componentInstance.setHasDoiFilter('true');
     const req = httpMock.expectOne(`${BASE}/papers/?yearMin=2024&hasDoi=true&limit=25&offset=0`);
     req.flush(page([], 0));
+  });
+
+  it('shows why the identity check sent a paper here, and nothing on other papers', async () => {
+    const fixture = TestBed.createComponent(QueueListComponent);
+    const flagged = {
+      ...fakePaper(1),
+      identityCheck: {
+        status: 'other_unit', possibleShift: true,
+        members: [{
+          status: 'other_unit', affiliation: 'Faculty of Medicine, Al-Baha University', middleInitialConflict: true,
+          message: 'M. Alghamdi: the author printed as "Mohammed A Alghamdi" belongs to another Al-Baha college or unit.',
+        }],
+      },
+    };
+    httpMock.expectOne(r => r.url.includes('/papers/')).flush(page([flagged, fakePaper(2)], 2));
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el: HTMLElement = fixture.nativeElement;
+    // Cards: inside the paper's card. Table: a full-width row under the paper.
+    expect(el.querySelectorAll('ul > li').length).toBe(2);
+    expect(el.querySelectorAll('tbody > tr').length).toBe(3);
+    for (const reason of [el.querySelectorAll('ul > li')[0], el.querySelectorAll('tbody > tr')[1]]) {
+      expect(reason.textContent).toContain('belongs to another Al-Baha college or unit');
+      expect(reason.textContent).toContain('Faculty of Medicine, Al-Baha University');
+      expect(reason.textContent).toContain('weak evidence');
+      expect(reason.textContent).toContain('may have mixed up affiliations');
+    }
+    expect(el.querySelectorAll('ul > li')[1].textContent).not.toContain('Author may not be our member');
+
+    fixture.componentInstance.openDecide(flagged as never, false);
+    fixture.detectChanges();
+    expect(el.querySelector('.fixed')?.textContent).toContain('Author may not be our member');
   });
 
   it('shows a retry-able error state on load failure, never an empty-state lie', async () => {

@@ -181,7 +181,10 @@ VERIFIER_VERSION = '3.0.0'
 # ALBAHA_NAME_PATTERNS, accepted only immediately before "univ...".
 # Another detect_albaha_in_text() matching change, same audit treatment
 # as r1/r2.
-LOGIC_REVISION = '3.0.0-r3'
+# r4 (author identity check, 2026-12-23): a TRUE verdict is also checked
+# against the paper's linked members (see apply_identity_check()). When the
+# Al-Baha author is a namesake, the paper goes to pending-review instead.
+LOGIC_REVISION = '3.0.0-r4'
 
 # Logging
 # Security fix (2026-12-07): basicConfig() configures the ROOT logger, not
@@ -1598,7 +1601,8 @@ def update_paper_verification(
                 ''',
                 [json.dumps({'verifier_version': VERIFIER_VERSION,
                              'logic_revision': LOGIC_REVISION,
-                             'reverify': 'inconclusive_kept_existing'},
+                             'reverify': 'inconclusive_kept_existing',
+                             **{k: v for k, v in result['details'].items() if k == 'identity_check'}},
                             ensure_ascii=False),
                  paper_id],
             )
@@ -1721,6 +1725,66 @@ def cmd_report(conn, years: Optional[list[int]] = None, all_years: bool = False)
     print()
 
 
+def apply_identity_check(conn, paper_id: int, doi: Optional[str], result: dict[str, Any]) -> dict[str, Any]:
+    """After a TRUE verdict: is the Al-Baha author really the member this
+    paper is linked to? Returns `result` with details.identity_check added.
+
+    When no linked member can be confirmed and at least one is contradicted
+    (other_unit / not_albaha / no_match), the verdict becomes pending-review
+    -- never FALSE, because OpenAlex sometimes shifts affiliations between
+    authors. With no_data, or when the check itself fails, the TRUE verdict
+    stands and that is recorded. Papers without linked members are untouched.
+    Reads only; the caller writes."""
+    if result['verified'] is not True:
+        return result
+    # Imported here: author_affiliation imports book_part_exclusion and the
+    # matcher, which only this step needs.
+    import author_affiliation
+    import author_identity_check
+    try:
+        author_affiliation.ensure_albaha_detector()  # without it every affiliation looks foreign
+        with conn.cursor() as cur:
+            cur.execute('SELECT DISTINCT "UserID" FROM "Authors" WHERE "PaperID" = %s AND "UserID" IS NOT NULL',
+                        [paper_id])
+            user_ids = [r[0] for r in cur.fetchall()]
+        if not user_ids:
+            return result
+        users = author_affiliation.fetch_users(conn, user_ids=user_ids)
+        patterns = {t: author_affiliation.fetch_department_patterns(conn, t)
+                    for t in {u['TenantID'] for u in users}}
+        with conn.cursor() as cur:
+            cur.execute('SELECT "OpenAlexWorkID", "RawData_Log"->\'authorships\' FROM "ResearchPaper" '
+                        'WHERE "PaperID" = %s', [paper_id])
+            work_id, authorships = cur.fetchone()
+        conn.rollback()  # nothing to keep; do not hold a transaction open during the lookups
+        entries = author_affiliation.resolve_authors(
+            {'DOI': doi, 'OpenAlexWorkID': work_id, 'authorships': authorships},
+            {}, author_affiliation.SingleWorkClient())
+        check = author_identity_check.check_paper(entries, users, patterns)
+    except (Exception, SystemExit) as e:
+        conn.rollback()
+        log.error(f'  ! Identity check failed: {type(e).__name__}')
+        check = {'status': 'no_data', 'reason': 'check_failed', 'possible_shift': False, 'members': []}
+
+    details = {**result['details'], 'identity_check': check}
+    if check['status'] not in author_identity_check.NEEDS_REVIEW:
+        return {**result, 'details': details}
+    return {
+        'verified': None,
+        'verification_source': 'pending-review',
+        'details': {
+            **details,
+            'reason': f'author_identity_{check["status"]}',
+            'decision_basis': None,
+            'official_source': False,
+            'confidence': 'none',
+            # What the verdict would have been without this check.
+            'withheld_verdict': {k: result['details'].get(k)
+                                 for k in ('decision_basis', 'official_source', 'confidence', 'reason')},
+        },
+    }
+
+
 def cmd_verify(conn, args):
     """The main verification loop."""
     # Determine tiers to run
@@ -1830,6 +1894,7 @@ def cmd_verify(conn, args):
             tiers_to_run=tiers_to_run,
             mode=getattr(args, 'mode', 'strict'),
         )
+        result = apply_identity_check(conn, paper['PaperID'], doi, result)
 
         # Update stats
         if result['verified'] is True:

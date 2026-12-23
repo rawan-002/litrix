@@ -4,6 +4,20 @@
 // throughout, matching affiliation_review_service.list_null_affiliation_papers()'s
 // own dict keys.
 
+export interface IdentityCheckMember {
+  status: string;
+  message: string;
+  affiliation: string | null;
+  middleInitialConflict: boolean;
+}
+
+/** Why the verifier's author identity check sent the paper here. */
+export interface IdentityCheck {
+  status: 'other_unit' | 'not_albaha' | 'no_match';
+  possibleShift: boolean;
+  members: IdentityCheckMember[];
+}
+
 export interface QueuePaper {
   paperId: number;
   title: string;
@@ -11,6 +25,7 @@ export interface QueuePaper {
   doi: string | null;
   verificationSource: string | null;
   authors: string[];
+  identityCheck: IdentityCheck | null;
 }
 
 export interface QueueResponse {

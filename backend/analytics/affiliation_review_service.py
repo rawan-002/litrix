@@ -82,6 +82,21 @@ def _build_null_affiliation_where(tenant_id, year_min, department_id, has_doi, s
     return ' AND '.join(where), params
 
 
+def _identity_check_for_display(check, own_members):
+    """Why the verifier's author identity check sent this paper to review,
+    or None when it did not. Members of another tenant are left out."""
+    if not check or check.get("status") not in ("other_unit", "not_albaha", "no_match"):
+        return None
+    members = [
+        {"status": m["status"], "message": m["message"], "affiliation": m.get("affiliation"),
+         "middleInitialConflict": bool(m.get("middle_initial_conflict"))}
+        for m in check.get("members") or [] if m["user_id"] in own_members
+    ]
+    if not members:
+        return None
+    return {"status": check["status"], "possibleShift": bool(check.get("possible_shift")), "members": members}
+
+
 def list_null_affiliation_papers(cur, user, year_min=2024, department_id=None,
                                   has_doi=None, source=None, limit=50, offset=0):
     """Tenant-scoped (via Authors -> Users.TenantID, see module docstring),
@@ -101,7 +116,8 @@ def list_null_affiliation_papers(cur, user, year_min=2024, department_id=None,
     cur.execute(
         f'''SELECT rp."PaperID", rp."Title", rp."PubYear", rp."DOI", rp."VerificationSource",
                    (SELECT array_agg(a."AuthorNameRaw" ORDER BY a."AuthorOrder")
-                      FROM "Authors" a WHERE a."PaperID" = rp."PaperID") AS authors
+                      FROM "Authors" a WHERE a."PaperID" = rp."PaperID") AS authors,
+                   rp."VerificationDetails"->'identity_check' AS identity_check
               FROM "ResearchPaper" rp
              WHERE {where_sql}
              ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" ASC
@@ -113,10 +129,17 @@ def list_null_affiliation_papers(cur, user, year_min=2024, department_id=None,
     cur.execute(f'SELECT COUNT(*) FROM "ResearchPaper" rp WHERE {where_sql}', params)
     total = cur.fetchone()[0]
 
+    checks = {r[0]: json.loads(r[6]) if isinstance(r[6], str) else r[6] for r in rows if r[6]}
+    member_ids = [m["user_id"] for c in checks.values() for m in c.get("members") or []]
+    cur.execute('SELECT "UserID" FROM "Users" WHERE "TenantID" = %s AND "UserID" = ANY(%s)',
+                [user.tenant_id, member_ids])
+    own_members = {r[0] for r in cur.fetchall()}
+
     papers = [
         {
             "paperId": r[0], "title": r[1], "pubYear": r[2], "doi": r[3],
             "verificationSource": r[4], "authors": list(r[5]) if r[5] else [],
+            "identityCheck": _identity_check_for_display(checks.get(r[0]), own_members),
         }
         for r in rows
     ]

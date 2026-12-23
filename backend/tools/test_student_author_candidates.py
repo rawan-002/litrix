@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import psycopg2  # noqa: E402
 
+import author_affiliation as shared  # noqa: E402
 import litrix_db  # noqa: E402
 import student_author_candidates as script  # noqa: E402
 
@@ -122,10 +123,10 @@ class ResolveAuthorsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        patcher = mock.patch.object(script, 'fetch_crossref_work', return_value=None)
+        patcher = mock.patch.object(shared, 'fetch_crossref_work', return_value=None)
         self.crossref = patcher.start()
         self.addCleanup(patcher.stop)
-        mock.patch.object(script, 'REQUEST_DELAY_SECONDS', 0).start()
+        mock.patch.object(shared, 'REQUEST_DELAY_SECONDS', 0).start()
         self.addCleanup(mock.patch.stopall)
         self.client = mock.Mock()
         self.client.lookup_by_doi.return_value = None
@@ -310,8 +311,8 @@ class EndToEndTests(unittest.TestCase):
                 with mock.patch.object(litrix_db, '_load_dotenv_once'), \
                         mock.patch.object(script, 'db', db_spy), \
                         mock.patch.object(openalex_client, 'OpenAlexClient', return_value=client), \
-                        mock.patch.object(script, 'fetch_crossref_work', return_value=None), \
-                        mock.patch.object(script, 'REQUEST_DELAY_SECONDS', 0), \
+                        mock.patch.object(shared, 'fetch_crossref_work', return_value=None), \
+                        mock.patch.object(shared, 'REQUEST_DELAY_SECONDS', 0), \
                         mock.patch.dict(os.environ, {'CONTACT_EMAIL': 'test@example.com'}), \
                         mock.patch.object(sys, 'argv', ['x', '--tenant-slug', 'student-candidates-test',
                                                         '--year', str(YEAR)]), \
@@ -367,12 +368,12 @@ class EndToEndTests(unittest.TestCase):
     def test_two_authors_with_the_same_name_as_a_user_stay_listed(self):
         # find_our_authorship() refuses an ambiguous name; neither may vanish.
         users = script.fetch_users(self.conn, TENANT)
-        entries = script.openalex_entries([ship('Omar Nasser', OURS, oa_id='A1'), ship('Omar Nasser', OURS, oa_id='A2')])
+        entries = shared.openalex_entries([ship('Omar Nasser', OURS, oa_id='A1'), ship('Omar Nasser', OURS, oa_id='A2')])
         self.assertEqual(script.matched_users(entries, users, {}), {})
 
     def test_linked_author_name_on_the_paper_is_a_strict_match(self):
         users = script.fetch_users(self.conn, TENANT)
-        entries = script.openalex_entries([ship('M Alghamdi', OURS)])
+        entries = shared.openalex_entries([ship('M Alghamdi', OURS)])
         self.assertEqual(script.matched_users(entries, users, {}), {})
         self.assertEqual(script.matched_users(entries, users, {PROF: 'M Alghamdi'}), {0: PROF})
 

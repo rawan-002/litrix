@@ -79,6 +79,7 @@
               <dd class="text-ink-600 mt-0.5 break-words">{{ p.pubYear ?? '—' }}</dd>
             </div>
           </dl>
+          <ng-container *ngTemplateOutlet="identityReason; context: { $implicit: p }" />
           <div class="mt-auto flex flex-wrap items-center gap-x-3">
             <ng-container *ngTemplateOutlet="doiLink; context: { $implicit: p, card: true }" />
             <span><ng-container *ngTemplateOutlet="checkLinks; context: { $implicit: p, card: true }" /></span>
@@ -121,6 +122,13 @@
                 <ng-container *ngTemplateOutlet="decideActions; context: { $implicit: p, card: false }" />
               </td>
             </tr>
+            @if (p.identityCheck) {
+              <tr class="!border-t-0">
+                <td colspan="6" class="px-4 pb-3">
+                  <ng-container *ngTemplateOutlet="identityReason; context: { $implicit: p }" />
+                </td>
+              </tr>
+            }
           } @empty {
             <tr>
               <td colspan="6" class="px-6 py-10 text-center text-sm text-ink-400">
@@ -158,6 +166,26 @@
 </div>
 
 <!-- Pieces shared by the card and table views. -->
+<ng-template #identityReason let-p>
+  @if (p.identityCheck; as check) {
+    <div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 break-words">
+      <div class="font-medium">Author may not be our member</div>
+      @for (m of check.members; track $index) {
+        <div class="mt-1">{{ m.message }}</div>
+        @if (m.affiliation) {
+          <div class="mt-0.5 text-amber-800" dir="auto">{{ m.affiliation }}</div>
+        }
+        @if (m.middleInitialConflict) {
+          <div class="mt-0.5 text-amber-800">The middle initial also differs (weak evidence).</div>
+        }
+      }
+      @if (check.possibleShift) {
+        <div class="mt-1">Another author on this paper lists our college, so the source may have mixed up affiliations.</div>
+      }
+    </div>
+  }
+</ng-template>
+
 <ng-template #doiLink let-p let-card="card">
   @if (p.doi) {
     <a [href]="'https://doi.org/' + p.doi" target="_blank" rel="noopener"
@@ -205,6 +233,9 @@
         {{ decidingValue() ? 'Confirm: Al-Baha affiliation' : 'Confirm: Not Al-Baha affiliation' }}
       </h2>
       <p class="text-xs text-ink-500 mb-3 line-clamp-2">{{ decidingPaper()?.title }}</p>
+      <div class="mb-3">
+        <ng-container *ngTemplateOutlet="identityReason; context: { $implicit: decidingPaper() }" />
+      </div>
 
       <label class="block text-xs text-ink-500 mb-1.5">Reason (required)</label>
       <textarea rows="3" [value]="decideReason()" (input)="decideReason.set($any($event.target).value)"
