@@ -5,6 +5,7 @@ citation/affiliation SQL fragments, and the per-department / per-researcher
 windowed aggregates. The views and the Excel export both import from here so
 their numbers can't drift apart.
 """
+from .paper_enrichment import IN_WOS
 
 # YEAR_FLOOR is the institutional "all-time" floor: the College of Computing
 # was founded in 2011, so cumulative KPIs (totals strip, per-dept tables) start
@@ -215,7 +216,7 @@ def _dept_cards_windowed(years, albaha_only=False):
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q3' AND {jelig}) AS total_q3_papers,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q4' AND {jelig}) AS total_q4_papers,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS total_scopus_papers,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS total_isi_papers,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE {IN_WOS}) AS total_isi_papers,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") ILIKE 'Conference%%') AS conference_papers,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."PaperID" IS NOT NULL AND {jelig}) AS journal_papers
             FROM "Works_In" w

@@ -17,6 +17,7 @@ from datetime import date
 
 from django.db import connection
 
+from .paper_enrichment import IN_WOS
 from .public_views import H_INDEX_PER_USER_SQL, _compute_kpis
 from .stats import _cites_expr, _default_focus_years, verified_affil_clause
 
@@ -109,7 +110,7 @@ def _dept_attributed_exists_clause(alias, department_id, params):
 
 def get_overview_stats(years=None, department_id=None, *, tenant_id):
     """Institution-wide (or, if scoped, one department's) totals: papers,
-    citations, Q1-4, Scopus/ISI, venue split. `years` defaults to the full
+    citations, Q1-4, Scopus, Web of Science, venue split. `years` defaults to the full
     institutional window (2011-current).
 
     Two separate queries by design, matching views.py::overview() exactly:
@@ -138,7 +139,7 @@ def get_overview_stats(years=None, department_id=None, *, tenant_id):
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q3'{_JELIG}) AS q3,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q4'{_JELIG}) AS q4,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS scopus,
-                COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS isi,
+                COUNT(DISTINCT rp."PaperID") FILTER (WHERE {IN_WOS}) AS wos,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Journal') AS journal,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" ILIKE 'Conference%%') AS conference,
                 COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."VenueType" = 'Book') AS book,
@@ -165,7 +166,7 @@ def get_overview_stats(years=None, department_id=None, *, tenant_id):
     return {
         'years': f'{min(years)}-{max(years)}', 'papers': r[0], 'citations': citations,
         'q1_papers': r[1], 'q2_papers': r[2], 'q3_papers': r[3], 'q4_papers': r[4],
-        'scopus_papers': r[5], 'isi_papers': r[6],
+        'scopus_papers': r[5], 'web_of_science_papers': r[6],
         'journal_papers': r[7], 'conference_papers': r[8],
         'book_papers': r[9], 'book_chapter_papers': r[10], 'preprint_papers': r[11],
         'scope': 'Al-Baha affiliation confirmed (AffiliationVerified = TRUE) only',
@@ -918,7 +919,7 @@ TOOLS = {
         'fn': get_overview_stats,
         'description': (
             "Institution-wide totals: paper count, citations, Q1-Q4 counts, "
-            "Scopus/ISI counts, and the Journal/Conference/Book/BookChapter/"
+            "Scopus and Web of Science counts, and the Journal/Conference/Book/BookChapter/"
             "Preprint venue split. For 'all years' / 'all Q1 papers' / any "
             "unscoped question, call this with NO arguments at all - do not "
             "pass years as the string \"all\" or similar, only ever as an "

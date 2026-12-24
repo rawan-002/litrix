@@ -331,7 +331,7 @@
           <div>
             <h2 class="text-lg font-semibold text-ink-700">Classified Papers</h2>
             <div class="text-xs text-ink-400 mt-0.5">
-              {{ classifiedTier() ? (classifiedTier() === 'Other' ? 'Unindexed' : classifiedTier()) : 'All tiers' }}
+              {{ classifiedTier() ? (classifiedTier() === 'Other' ? 'Unranked' : classifiedTier()) : 'All tiers' }}
             </div>
           </div>
           <button (click)="closeClassifiedModal()"
@@ -347,7 +347,7 @@
             <option value="Q2">Q2</option>
             <option value="Q3">Q3</option>
             <option value="Q4">Q4</option>
-            <option value="Other">Unindexed</option>
+            <option value="Other">Unranked</option>
           </select>
           <input type="text" [(ngModel)]="classifiedSearch"
                  placeholder="Search title or journal…"
@@ -388,7 +388,7 @@
                             [class.text-white]="p.quartile === 'Q1'"
                             [class.bg-accent-light]="p.quartile !== 'Q1'"
                             [class.text-accent]="p.quartile !== 'Q1'">
-                        {{ p.quartile || 'Unindexed' }}
+                        {{ p.quartile || 'Unranked' }}
                       </span>
                       <span class="text-[10px] text-ink-400">{{ p.citations }} cites</span>
                     </div>

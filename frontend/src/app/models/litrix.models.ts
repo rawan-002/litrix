@@ -1,4 +1,5 @@
 import { WosInfo } from '../shared/wos-badge/wos-badge.component';
+import { WosBreakdown } from '../shared/wos-breakdown/wos-breakdown.component';
 
 // These mirror the DRF payloads field-for-field (each name maps to a
 // Postgres view column) so the compiler catches backend/frontend drift.
@@ -82,7 +83,9 @@ export interface OverviewPayload {
     q3_papers: number;
     q4_papers: number;
     scopus_papers: number;
+    /** Papers with a Web of Science record. The API kept the old name. */
     isi_papers: number;
+    wos_breakdown?: WosBreakdown;
     avg_h_index: number;
     journal_papers?: number;
     conference_papers?: number;

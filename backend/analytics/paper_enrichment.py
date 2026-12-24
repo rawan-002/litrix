@@ -10,6 +10,27 @@ import re
 from publication_date import format_publication_date
 from wos_export import badge_names, record_url
 
+# The one condition behind every Web of Science count, over the alias rp. The SQL
+# function holds the rule (migrations/20261224_wos_counts.sql); the views call it too.
+IN_WOS = 'paper_in_wos(rp."PaperID", rp."TenantID")'
+_BREAKDOWN_NAMES = ('SCIE', 'SSCI', 'AHCI', 'ESCI', 'CPCI', 'BKCI')
+
+
+def wos_breakdowns(cur, groups):
+    """{key: {'SCIE': n, ...}} for {key: paper ids that count as Web of Science}.
+    A paper in two indexes adds one to each, so the numbers can add up to more
+    than the total."""
+    # The record must be in the paper's own tenant, as in paper_in_wos().
+    cur.execute('''
+        SELECT w."PaperID", w."IndexNames"
+        FROM "PaperWosRecord" w
+        JOIN "ResearchPaper" rp ON rp."PaperID" = w."PaperID" AND rp."TenantID" = w."TenantID"
+        WHERE w."PaperID" = ANY(%s)
+    ''', [sorted({pid for ids in groups.values() for pid in ids})])
+    names = {pid: badge_names(codes) for pid, codes in cur.fetchall()}
+    return {key: {name: sum(name in names[pid] for pid in ids) for name in _BREAKDOWN_NAMES}
+            for key, ids in groups.items()}
+
 
 def fetch_paper_enrichment(cur, tenant_id, paper_ids):
     """{PaperID: {'pub_date_display': '8 Dec 2025' | 'Dec 2025' | '2025' | None,

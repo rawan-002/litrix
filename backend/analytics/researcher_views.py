@@ -6,7 +6,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from django.db.models.expressions import RawSQL
 
 from .models import ResearcherStats
-from .paper_enrichment import add_paper_enrichment
+from .paper_enrichment import IN_WOS, add_paper_enrichment
 from .serializers import ResearcherStatsSerializer
 from .stats import CHART_YEAR_FLOOR
 
@@ -269,7 +269,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
 
             # For citations, sum the per-paper Scholar cited_by.value (the most
             # accurate per-paper signal), falling back to OpenAlex's count.
-            cur.execute('''
+            cur.execute(f'''
                 SELECT
                     COUNT(DISTINCT rp."PaperID")                         AS total_papers,
                     COALESCE(SUM(COALESCE(
@@ -285,7 +285,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                         FILTER (WHERE rp."Indexing" = 'Scopus'
                                    OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL)         AS scopus_papers,
                     COUNT(DISTINCT rp."PaperID")
-                        FILTER (WHERE rp."Indexing" = 'ISI')             AS isi_papers
+                        FILTER (WHERE {IN_WOS})                      AS isi_papers
                 FROM "ResearchPaper" rp
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                 WHERE a."UserID" = %s

@@ -173,7 +173,7 @@ export class LitrixApiService {
 
   // Full paper list backing the overview dashboard's Quartile & Indexing
   // donut - same filters as getOverview() so the modal always matches what's
-  // on screen. `tier` narrows to one bucket (Q1/Scopus/ISI/Other); omitted or
+  // on screen. `tier` narrows to one bucket (Q1/Q2/Q3/Q4/Other); omitted or
   // 'all' returns every classified-or-not paper in scope.
   getClassifiedPapers(opts: {
     years?: number | number[];

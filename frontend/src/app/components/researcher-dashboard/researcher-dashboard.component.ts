@@ -111,7 +111,7 @@ export class ResearcherDashboardComponent implements OnInit {
   }
 
   /** `tier` is a donut slice label ('Q1'/'Q2'/'Q3'/'Q4'/'Unranked'), mapped to
-   *  'Other' to match the admin modal's "Unindexed" option value, or omitted
+   *  'Other' to match the admin modal's "Unranked" option value, or omitted
    *  to show every paper ("view all papers" link). */
   openClassifiedModal(tier?: string) {
     this.classifiedSearch.set('');

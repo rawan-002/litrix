@@ -147,7 +147,7 @@
     </header>
 
     <!-- KPI cards - values reflect the active department filter. -->
-    <section class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+    <section class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-6 mb-8">
       <div class="bg-white rounded-apple shadow-card p-6">
         <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Researchers</div>
         <div class="text-5xl font-semibold text-ink-700">{{ fmt(filteredTotals().researchers) }}</div>
@@ -167,6 +167,12 @@
         <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Citations</div>
         <div class="text-5xl font-semibold text-accent">{{ fmt(filteredTotals().citations) }}</div>
         <div class="text-ink-400 text-sm mt-2">avg h-index: {{ filteredTotals().avg_h_index | number:'1.1-1' }}</div>
+      </div>
+
+      <div class="bg-white rounded-apple shadow-card p-6">
+        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Web of Science</div>
+        <div class="text-5xl font-semibold text-ink-700">{{ fmt(filteredTotals().isi_papers) }}</div>
+        <app-wos-breakdown class="block mt-2" [counts]="filteredTotals().wos_breakdown" />
       </div>
     </section>
 
@@ -411,10 +417,11 @@
                 </div>
               </div>
               <div class="rounded-xl bg-ink-50 p-3">
-                <div class="text-[10px] uppercase tracking-widest text-ink-500">ISI</div>
+                <div class="text-[10px] uppercase tracking-widest text-ink-500">Web of Science</div>
                 <div class="text-2xl font-bold text-ink-900 mt-0.5">
                   {{ fmt(dept.total_isi_papers) }}
                 </div>
+                <app-wos-breakdown [counts]="dept.wos_breakdown" />
               </div>
               <div class="rounded-xl bg-ink-50 p-3">
                 <div class="text-[10px] uppercase tracking-widest text-ink-500">Active</div>
@@ -957,7 +964,7 @@
             @if (classifiedVenue(); as ve) {
               {{ ve | titlecase }} venue
             } @else {
-              {{ classifiedTier() ? (classifiedTier() === 'Other' ? 'Unindexed' : classifiedTier()) : 'All tiers' }}
+              {{ classifiedTier() ? (classifiedTier() === 'Other' ? 'Unranked' : classifiedTier()) : 'All tiers' }}
             }
             · follows the dashboard's department / year / Al-Baha filters
           </div>
@@ -975,7 +982,7 @@
           <option value="Q2">Q2</option>
           <option value="Q3">Q3</option>
           <option value="Q4">Q4</option>
-          <option value="Other">Unindexed</option>
+          <option value="Other">Unranked</option>
         </select>
         <input type="text" [(ngModel)]="classifiedSearch"
                placeholder="Search title or journal…"
@@ -1018,7 +1025,7 @@
                           [class.text-white]="p.tier === 'Q1'"
                           [class.bg-accent-light]="p.tier !== 'Q1'"
                           [class.text-accent]="p.tier !== 'Q1'">
-                      {{ p.tier === 'Other' ? 'Unindexed' : p.tier }}
+                      {{ p.tier === 'Other' ? 'Unranked' : p.tier }}
                     </span>
                     <span class="text-[10px] text-ink-400">{{ p.citations }} cites</span>
                   </div>

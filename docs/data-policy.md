@@ -76,7 +76,7 @@ when the Al-Baha toggle is OFF:
 
 | Component | Filter | Reason |
 |-----------|--------|--------|
-| Overview KPIs (papers / citations / Q1–Q4 / Scopus / ISI) | `TRUE` | Official statistics |
+| Overview KPIs (papers / citations / Q1–Q4 / Scopus / Web of Science) | `TRUE` | Official statistics |
 | Department KPIs & cards | `TRUE` | Official statistics |
 | Researcher leaderboard | `TRUE` | Official statistics |
 | KPI drill-down (`classified_papers`) | `TRUE` | KPI invariant (click == rows) |

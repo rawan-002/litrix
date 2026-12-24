@@ -23,6 +23,7 @@ import { PaperDetailModalComponent } from
 import { CitationsChartComponent } from
   '../citations-chart/citations-chart.component';
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
+import { WosBreakdownComponent } from '../../shared/wos-breakdown/wos-breakdown.component';
 
 interface DonutSlice {
   label: string;
@@ -36,7 +37,7 @@ interface DonutSlice {
 @Component({
   selector: 'app-overview-dashboard',
   standalone: true,
-  imports: [WosBadgeComponent, CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
+  imports: [WosBadgeComponent, WosBreakdownComponent, CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
   templateUrl: './overview-dashboard.component.html',
 })
 export class OverviewDashboardComponent implements OnInit {
@@ -125,7 +126,7 @@ export class OverviewDashboardComponent implements OnInit {
   });
 
   /** Recomputed totals respecting the selected department filter. */
-  readonly filteredTotals = computed(() => {
+  readonly filteredTotals = computed((): OverviewPayload['totals'] => {
     const d = this.data();
     if (!d) {
       return {
@@ -157,6 +158,7 @@ export class OverviewDashboardComponent implements OnInit {
       q4_papers:          dept.total_q4_papers     ?? 0,
       scopus_papers:      dept.total_scopus_papers ?? 0,
       isi_papers:         dept.total_isi_papers    ?? 0,
+      wos_breakdown:      dept.wos_breakdown,
       journal_papers:     dept.journal_papers      ?? 0,
       conference_papers:  dept.conference_papers   ?? 0,
       book_papers:        dept.book_papers         ?? 0,
@@ -240,7 +242,7 @@ export class OverviewDashboardComponent implements OnInit {
     return list.map(x => ({ ...x, pct: x.value / max }));
   });
 
-  /** Quartile donut: Q1-Q4, Unindexed. ISI dropped per request. */
+  /** Quartile donut: Q1-Q4, Unranked. Web of Science dropped per request. */
   readonly chartQuartile = computed(() => {
     const t = this.filteredTotals();
     const q1    = t.q1_papers || 0;
@@ -256,7 +258,7 @@ export class OverviewDashboardComponent implements OnInit {
       { label: 'Q2',        value: q2,    color: '#57534e' },
       { label: 'Q3',        value: q3,    color: '#a8a29e' },
       { label: 'Q4',        value: q4,    color: '#d6d3d1' },
-      { label: 'Unindexed', value: other, color: '#e7e5e4' },
+      { label: 'Unranked',  value: other, color: '#e7e5e4' },
     ].filter(s => s.value > 0);
 
     const radius = 56;
@@ -395,11 +397,11 @@ export class OverviewDashboardComponent implements OnInit {
   });
 
   /** Opens the modal. `tier` is a donut slice label ('Q1'/'Q2'/'Q3'/'Q4'/
-   *  'Unindexed') or omitted to show every paper in scope. */
+   *  'Unranked') or omitted to show every paper in scope. */
   openClassifiedModal(tier?: string) {
     this.classifiedSearch.set('');
     this.classifiedVenue.set(null);
-    this.classifiedTier.set(tier === 'Unindexed' ? 'Other' : (tier ?? null));
+    this.classifiedTier.set(tier === 'Unranked' ? 'Other' : (tier ?? null));
     this.classifiedModalOpen.set(true);
   }
 

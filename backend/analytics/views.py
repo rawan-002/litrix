@@ -27,7 +27,7 @@ from .stats import (
     _dept_cards_windowed, _researcher_rows_windowed,
 )
 from .exports import export_excel, export_my_papers  # re-exported for urls.py
-from .paper_enrichment import add_paper_enrichment, month_range_clauses, parse_month
+from .paper_enrichment import IN_WOS, add_paper_enrichment, month_range_clauses, parse_month, wos_breakdowns
 from .researcher_views import ResearcherViewSet  # re-exported for urls.py
 
 
@@ -500,7 +500,7 @@ def overview(request):
 
     from django.db import connection
     with connection.cursor() as cur:
-        # Papers KPI plus Q1-Q4/Scopus/ISI counts — papers published in window.
+        # Papers KPI plus Q1-Q4/Scopus/Web of Science counts — papers published in window.
         # The author-in-dept clause is appended for HoDs only.
         # A Scopus Quartile is a JOURNAL ranking: gate Q1-Q4 on venue so a
         # Conference paper / Book chapter linked to a ranked container is not
@@ -524,7 +524,7 @@ def overview(request):
             'SELECT COUNT(DISTINCT rp."PaperID") AS papers, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q1\'' + jelig + ') AS q1, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = \'Scopus\' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS scopus, '
-            '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = \'ISI\') AS isi, '
+            '       array_agg(DISTINCT rp."PaperID") FILTER (WHERE ' + IN_WOS + ') AS wos_paper_ids, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q2\'' + jelig + ') AS q2, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q3\'' + jelig + ') AS q3, '
             '       COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q4\'' + jelig + ') AS q4, '
@@ -619,8 +619,8 @@ def overview(request):
         cur.execute(cit_sql, cit_params)
         citations_row = cur.fetchone()
 
-        # paper_count_row is (papers, q1, scopus, isi, q2, q3, q4); splice the
-        # citation total in to get (papers, citations, q1, scopus, isi, q2, q3, q4).
+        # paper_count_row is (papers, q1, scopus, WoS paper ids, q2, q3, q4); splice the
+        # citation total in to get (papers, citations, q1, scopus, WoS paper ids, q2, q3, q4).
         paper_totals = (
             paper_count_row[0],
             citations_row[0],
@@ -762,7 +762,7 @@ def overview(request):
                     COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q4' {jelig}) AS total_q4_papers,
                     COUNT(DISTINCT rp."PaperID")
                         FILTER (WHERE rp."Indexing" = 'Scopus' OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS total_scopus_papers,
-                    COUNT(DISTINCT rp."PaperID") FILTER (WHERE rp."Indexing" = 'ISI') AS total_isi_papers,
+                    array_agg(DISTINCT rp."PaperID") FILTER (WHERE {IN_WOS}) AS wos_paper_ids,
                     -- Venue split: 'Conference Proceedings' folds into Conference;
                     -- Book chapters are their own type; NULL folds into Journal (same
                     -- rule as v_department_stats after 20260702_venue_gate_quartile_kpis).
@@ -799,7 +799,7 @@ def overview(request):
                 COALESCE(MAX(dp.total_q3_papers), 0) AS total_q3_papers,
                 COALESCE(MAX(dp.total_q4_papers), 0) AS total_q4_papers,
                 COALESCE(MAX(dp.total_scopus_papers), 0) AS total_scopus_papers,
-                COALESCE(MAX(dp.total_isi_papers), 0) AS total_isi_papers,
+                MAX(dp.wos_paper_ids) AS wos_paper_ids,
                 COALESCE(MAX(dp.conference_papers), 0) AS conference_papers,
                 COALESCE(MAX(dp.journal_papers), 0) AS journal_papers,
                 COALESCE(MAX(dp.book_papers), 0) AS book_papers,
@@ -818,6 +818,15 @@ def overview(request):
         ''', [str(y) for y in years] + [years] + [request.user.tenant_id] + [hod_dept_id, hod_dept_id])
         dept_cols = [c[0] for c in cur.description]
         departments = [dict(zip(dept_cols, row)) for row in cur.fetchall()]
+
+        # The count and its index breakdown come from the same paper ids, so they
+        # always agree. None is the key of the totals.
+        wos_ids = {None: paper_totals[4] or []}
+        wos_ids.update((d['department_id'], d.pop('wos_paper_ids') or []) for d in departments)
+        wos_breakdown = wos_breakdowns(cur, wos_ids)
+        for d in departments:
+            d['total_isi_papers'] = len(wos_ids[d['department_id']])
+            d['wos_breakdown'] = wos_breakdown[d['department_id']]
 
         # The KPI strip and per-department table use the full `years` floor, but
         # the trend chart clips to CHART_YEAR_FLOOR — 16 sparse points crush the
@@ -916,7 +925,8 @@ def overview(request):
             'citations':           paper_totals[1] or 0,
             'q1_papers':           paper_totals[2] or 0,
             'scopus_papers':       paper_totals[3] or 0,
-            'isi_papers':          paper_totals[4] or 0,
+            'isi_papers':          len(wos_ids[None]),
+            'wos_breakdown':       wos_breakdown[None],
             'q2_papers':           paper_totals[5] or 0,
             'q3_papers':           paper_totals[6] or 0,
             'q4_papers':           paper_totals[7] or 0,
@@ -956,8 +966,8 @@ def classified_papers(request):
     and the same paper-scoping rules as overview() (EXISTS on Authors, only
     department-scoped via Works_In.IsCurrentPosition when a department is
     actually selected) so the count always matches what's on screen.
-    Each paper gets a `tier` of Q1 / Scopus / ISI / Other, using the same
-    precedence the donut buckets use.
+    Each paper gets a `tier` of Q1 / Q2 / Q3 / Q4 / Other, the same buckets
+    the donut uses ("Other" is shown as "Unranked").
     """
     from django.db import connection
 

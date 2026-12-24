@@ -519,7 +519,7 @@ _NUMBER_RE = re.compile(r'\b\d{1,3}(?:,\d{3})*(?:\.\d+)?\b')
 _YEAR_RE = re.compile(r'^(19|20)\d{2}$')
 _QUALITY_WORDS_RE = re.compile(r'\b(quality|strongest|best|superior)\b', re.I)
 _METRIC_HINTS_RE = re.compile(
-    r'\b(q1|q2|q3|q4|scopus|isi|rate|citation|papers?|researchers?|metric|per researcher)\b', re.I)
+    r'\b(q1|q2|q3|q4|scopus|web of science|wos|isi|rate|citation|papers?|researchers?|metric|per researcher)\b', re.I)
 
 
 def _grounding_numbers(text):
