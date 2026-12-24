@@ -66,10 +66,17 @@ def run_checks(cur, args):
     dangling = _scalar(cur, '''
         SELECT COUNT(*) FROM "Authors" a
         WHERE NOT EXISTS (SELECT 1 FROM "ResearchPaper" rp WHERE rp."PaperID" = a."PaperID")
-           OR NOT EXISTS (SELECT 1 FROM "Users" u WHERE u."UserID" = a."UserID")
+           OR (a."UserID" IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM "Users" u WHERE u."UserID" = a."UserID"))
     ''')
     add('dangling_author_links', 'Authors links to a missing paper/user',
         dangling, 'HARD', dangling == 0)
+
+    # A NULL UserID is normal: import_wos_papers.py and manual entry store
+    # external co-authors by name only.
+    no_user = _scalar(cur, 'SELECT COUNT(*) FROM "Authors" WHERE "UserID" IS NULL')
+    add('coauthors_without_user', 'Co-authors without a user account',
+        no_user, 'WATCH', True, 'informational')
 
     total_papers = _scalar(cur, 'SELECT COUNT(*) FROM "ResearchPaper"')
     orphans = _scalar(cur, '''
