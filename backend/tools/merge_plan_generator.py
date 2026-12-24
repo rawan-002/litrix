@@ -881,8 +881,8 @@ def build_papers_dict_for_pure_functions(cur, ids):
         by_pid.setdefault(pid, []).append((uid, order))
     for pid, rows in by_pid.items():
         if pid in papers:
-            papers[pid]['authors'] = frozenset(uid for uid, _ in rows)
-            ordered = sorted(rows, key=lambda r: (r[1] is None, r[1] if r[1] is not None else 0, r[0]))
+            papers[pid]['authors'] = frozenset(uid for uid, _ in rows if uid is not None)
+            ordered = sorted(rows, key=lambda r: (r[1] is None, r[1] or 0, r[0] is None, r[0] or 0))
             papers[pid]['first_author'] = ordered[0][0] if ordered else None
     return papers
 

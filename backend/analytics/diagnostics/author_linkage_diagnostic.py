@@ -75,9 +75,9 @@ SELECT
     rp."ScrapedAt",
     COUNT(ea."ExtAuthorID")                  AS "ExternalAuthorsCount"
 FROM "ResearchPaper" rp
-LEFT JOIN "Authors"         a  ON rp."PaperID" = a."PaperID"
 LEFT JOIN "ExternalAuthors" ea ON rp."PaperID" = ea."PaperID"
-WHERE a."UserID" IS NULL
+WHERE NOT EXISTS (SELECT 1 FROM "Authors" a
+                  WHERE a."PaperID" = rp."PaperID" AND a."UserID" IS NOT NULL)
 GROUP BY rp."PaperID", rp."Title", rp."Source", rp."ScrapedAt"
 ORDER BY rp."ScrapedAt" DESC NULLS LAST;
 """

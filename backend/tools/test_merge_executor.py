@@ -360,10 +360,11 @@ class ExecutorFakeCursor:
         # this INSERT's own column list literally contains "AuthorNameRaw",
         # so it would otherwise be misrouted as a plain SELECT.)
         if sql_upper.startswith('INSERT INTO "AUTHORS"'):
-            keep, loser = params
+            keep, loser, repeated = params
             existing_keep_uids = {a["UserID"] for a in self.authors if a["PaperID"] == keep}
             for a in list(self.authors):
-                if a["PaperID"] == loser and a["UserID"] not in existing_keep_uids:
+                if (a["PaperID"] == loser and a["UserID"] not in existing_keep_uids
+                        and a.get("AuthorLinkID") not in repeated):
                     self.authors.append(dict(a, PaperID=keep))
                     existing_keep_uids.add(a["UserID"])
             self._result = []
@@ -392,6 +393,15 @@ class ExecutorFakeCursor:
             ids = set(params[0])
             self._result = [(a["PaperID"], a["UserID"], a.get("AuthorOrder"))
                              for a in self.authors if a["PaperID"] in ids]
+            return
+
+        # --- merge_group: printed names on the kept paper / external authors of the loser ---
+        if sql_upper.startswith('SELECT "AUTHORNAMERAW" FROM "AUTHORS"'):
+            self._result = [(a["AuthorNameRaw"],) for a in self.authors if a["PaperID"] == params[0]]
+            return
+        if sql_upper.startswith('SELECT "AUTHORLINKID", "AUTHORNAMERAW" FROM "AUTHORS"'):
+            self._result = [(a.get("AuthorLinkID"), a["AuthorNameRaw"]) for a in self.authors
+                            if a["PaperID"] == params[0] and a["UserID"] is None]
             return
 
         # --- fetch_authors_rows (fetch_current_state): UserID, AuthorNameRaw, scalar pid ---

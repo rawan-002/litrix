@@ -58,6 +58,8 @@ django.setup()
 
 from django.db import connection, transaction
 
+from apply_duplicate_exclusion import normalize_name
+
 AUDIT_DIR = PROJECT_ROOT / "data" / "dedup_audit"
 
 # Child tables that may reference ResearchPaper.PaperID — existence is checked
@@ -199,7 +201,9 @@ def _load_papers_impl(cur, user_id=None, tenant_id=None):
         # these two queries can never pull another tenant's Authors rows
         # in, since they only ever ask for PaperIDs this dict already has.
         cur.execute(
-            'SELECT "PaperID", "UserID" FROM "Authors" WHERE "PaperID" = ANY(%s)',
+            'SELECT "PaperID", "UserID" FROM "Authors" '
+            # External co-authors have no UserID: they are not a shared author.
+            'WHERE "PaperID" = ANY(%s) AND "UserID" IS NOT NULL',
             (list(papers),),
         )
         by_paper = defaultdict(set)
@@ -895,7 +899,7 @@ def merge_group(cur, keep, losers, papers_meta, child_tables, a_cols, *, tenant_
     sel_list = ', '.join('%s' if c == 'PaperID' else f'"{c}"' for c in a_cols)
 
     cur.execute(
-        'SELECT DISTINCT "UserID" FROM "Authors" WHERE "PaperID" = ANY(%s)',
+        'SELECT DISTINCT "UserID" FROM "Authors" WHERE "PaperID" = ANY(%s) AND "UserID" IS NOT NULL',
         ([keep] + losers,),
     )
     expected_users = {r[0] for r in cur.fetchall()}
@@ -903,12 +907,19 @@ def merge_group(cur, keep, losers, papers_meta, child_tables, a_cols, *, tenant_
     audit_log_ids = {}
 
     for loser in losers:
-        # Authors: remap, respecting the (UserID, PaperID) unique index
+        # Authors: remap, respecting the (UserID, PaperID) unique index. That index
+        # does not cover external authors (no UserID), so one whose printed name is
+        # already on the kept paper is left out here.
+        cur.execute('SELECT "AuthorNameRaw" FROM "Authors" WHERE "PaperID" = %s', (keep,))
+        kept_names = {normalize_name(r[0]) for r in cur.fetchall()} - {''}
+        cur.execute('SELECT "AuthorLinkID", "AuthorNameRaw" FROM "Authors" '
+                    'WHERE "PaperID" = %s AND "UserID" IS NULL', (loser,))
+        repeated = [r[0] for r in cur.fetchall() if normalize_name(r[1]) in kept_names]
         cur.execute(
             f'INSERT INTO "Authors" ({col_list}) '
-            f'SELECT {sel_list} FROM "Authors" WHERE "PaperID" = %s '
+            f'SELECT {sel_list} FROM "Authors" WHERE "PaperID" = %s AND "AuthorLinkID" <> ALL(%s) '
             f'ON CONFLICT ("UserID", "PaperID") DO NOTHING',
-            (keep, loser),
+            (keep, loser, repeated),
         )
         cur.execute('DELETE FROM "Authors" WHERE "PaperID" = %s', (loser,))
 
@@ -1248,9 +1259,10 @@ def author_content_conflicts(winner_authors, loser_authors):
     AuthorNameRaw differs, in the exact raw values with no normalization
     applied. A UserID present on only one side is not a conflict (nothing
     to lose from the missing side). Identical AuthorNameRaw values on a
-    shared UserID are never reported."""
-    winner_by_uid = {a["UserID"]: a for a in winner_authors}
-    loser_by_uid = {a["UserID"]: a for a in loser_authors}
+    shared UserID are never reported. External authors (UserID None) have no
+    identity to share, so they are never a conflict."""
+    winner_by_uid = {a["UserID"]: a for a in winner_authors if a["UserID"] is not None}
+    loser_by_uid = {a["UserID"]: a for a in loser_authors if a["UserID"] is not None}
     shared_uids = set(winner_by_uid) & set(loser_by_uid)
 
     conflicts = []

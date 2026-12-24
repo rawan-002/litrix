@@ -158,14 +158,14 @@ def _normalize_scalar(value):
 
 def _normalize_authors(authors):
     """authors: iterable of {"UserID":..., "AuthorNameRaw":...}. Sorted by
-    UserID so list ORDER (a presentation detail -- SQL gives no ordering
-    guarantee without ORDER BY) can never affect the fingerprint, only
-    CONTENT can."""
+    UserID (external authors, who have none, last and by name) so list
+    ORDER (a presentation detail -- SQL gives no ordering guarantee without
+    ORDER BY) can never affect the fingerprint, only CONTENT can."""
     rows = [
         {"UserID": a["UserID"], "AuthorNameRaw": _normalize_scalar(a.get("AuthorNameRaw"))}
         for a in authors
     ]
-    rows.sort(key=lambda a: a["UserID"])
+    rows.sort(key=lambda a: (a["UserID"] is None, a["UserID"] or 0, a["AuthorNameRaw"] or ""))
     return rows
 
 
@@ -938,13 +938,13 @@ def run_canary_simulation(cur, winner_id, loser_id, reference_plan, approval_art
                     "pub_year": winner_row["PubYear"], "is_verified": bool(winner_row["IsVerified"]),
                     "source": winner_row["Source"], "citations": w_cit,
                     "fuzzy_key": norm_title(winner_row["Title"]),
-                    "authors": frozenset(a["UserID"] for a in winner_authors),
+                    "authors": frozenset(a["UserID"] for a in winner_authors if a["UserID"] is not None),
                     "first_author": winner_authors[0]["UserID"] if winner_authors else None},
         loser_id: {"paper_id": loser_id, "title": loser_row["Title"] or "", "doi": loser_row["DOI"],
                    "pub_year": loser_row["PubYear"], "is_verified": bool(loser_row["IsVerified"]),
                    "source": loser_row["Source"], "citations": l_cit,
                    "fuzzy_key": norm_title(loser_row["Title"]),
-                   "authors": frozenset(a["UserID"] for a in loser_authors),
+                   "authors": frozenset(a["UserID"] for a in loser_authors if a["UserID"] is not None),
                    "first_author": loser_authors[0]["UserID"] if loser_authors else None},
     }
     keep, losers = choose_keep([winner_id, loser_id], papers)
