@@ -519,56 +519,6 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                     {'error': 'Researcher not found'}, status=404)
         return candidate_id, None
 
-    @decorators.action(detail=True, methods=['get'], url_path='openalex-live-affiliation-check')
-    def openalex_live_affiliation_check(self, request, pk=None):
-        """
-        GET /api/researchers/{id}/openalex-live-affiliation-check/
-
-        TEST ENDPOINT (Moez Krichen's profile only, for now). Runs the exact
-        same per-paper Al-Baha detection affiliation_verifier.py's OpenAlex
-        tier already does (verify_via_openalex) — live, on demand, for every
-        DOI'd paper of this researcher — so the profile's existing Al-Baha
-        filter (same list/KPIs the top-bar toggle drives) can be tried out
-        against fresh OpenAlex data instead of the stored AffiliationVerified
-        column. Nothing is written to the DB.
-
-        Returns {"results": {"<paper_id>": true|false|null, ...}} - null
-        means OpenAlex was inconclusive (no DOI, not found, no institution
-        data), same tri-state as AffiliationVerified.
-        """
-        from django.db import connection
-        import sys, os, time
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # backend/
-        from affiliation_verifier import verify_via_openalex, OPENALEX_DELAY
-
-        resolved_user_id, err = self._resolve_user_id(pk, request.user.tenant_id)
-        if err is not None:
-            return err
-
-        with connection.cursor() as cur:
-            cur.execute(
-                '''
-                SELECT rp."PaperID", rp."DOI"
-                FROM "ResearchPaper" rp
-                JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-                WHERE a."UserID" = %s
-                  AND rp."ExcludedReason" IS NULL
-                ''',
-                [resolved_user_id],
-            )
-            rows = cur.fetchall()
-
-        results = {}
-        for paper_id, doi in rows:
-            if not doi:
-                results[paper_id] = None
-                continue
-            verified, _evidence = verify_via_openalex(doi)
-            results[paper_id] = verified
-            time.sleep(OPENALEX_DELAY)
-
-        return response.Response({'results': results})
-
     @decorators.action(detail=True, methods=['get'])
     def papers(self, request, pk=None):
         """

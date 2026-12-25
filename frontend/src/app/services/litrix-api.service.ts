@@ -54,19 +54,6 @@ export class LitrixApiService {
     );
   }
 
-  // TEST endpoint (Moez Krichen's profile only, for now) - runs the same
-  // per-paper Al-Baha OpenAlex check affiliation_verifier.py uses, live and
-  // on demand, so the profile's Al-Baha filter can be tried against fresh
-  // OpenAlex data instead of the stored AffiliationVerified column. See
-  // ResearcherViewSet.openalex_live_affiliation_check.
-  getOpenAlexLiveAffiliationCheck(id: string | number): Observable<{
-    results: Record<string, boolean | null>;
-  }> {
-    return this.http.get<{ results: Record<string, boolean | null> }>(
-      `${this.baseUrl}/researchers/${id}/openalex-live-affiliation-check/`
-    );
-  }
-
   searchResearchers(query: string): Observable<{ results: any[] }> {
     let params = new HttpParams().set('q', query);
     return this.http.get<{ results: any[] }>(

@@ -135,19 +135,8 @@ export class ResearcherProfileComponent implements OnInit {
     this.affiliation.albahaOnly() ? 'albaha' : 'all'
   );
 
-  // TEST feature (Moez Krichen's profile only, see below): when active,
-  // this profile's Al-Baha filter runs off a freshly-fetched live OpenAlex
-  // per-paper check instead of the stored affiliation_verified column - same
-  // filtering pipeline as the header toggle, different data source. Remove
-  // this block (and isAlbahaFor's branch) once the trial is done.
-  readonly openAlexLiveActive = signal(false);
-  readonly effectiveAlbahaOnly = computed(() =>
-    this.openAlexLiveActive() || this.affiliationFilter() === 'albaha'
-  );
+  readonly effectiveAlbahaOnly = computed(() => this.affiliationFilter() === 'albaha');
   private isAlbahaFor(p: ProfilePaper): boolean {
-    if (this.openAlexLiveActive()) {
-      return this.openAlexLiveMap()?.get(p.paper_id) === true;
-    }
     return p.affiliation_verified === true;
   }
 
@@ -251,52 +240,6 @@ export class ResearcherProfileComponent implements OnInit {
 
   // Flips to true if the Scholar photo fails to load, so we fall back to initials.
   readonly avatarError = signal<boolean>(false);
-
-  // TEST feature: an Al-Baha filter toggle sourced from a live per-paper
-  // OpenAlex check instead of the stored affiliation_verified column -
-  // Moez Krichen's profile only (Lit-000089), a one-off trial before
-  // deciding whether to build this for every researcher. `openAlexLiveActive`
-  // and `isAlbahaFor` above are the other half of this block. Remove all of
-  // it (and the matching template button) once the trial is done.
-  readonly TEST_OPENALEX_LITRIX_ID = 'Lit-000089';
-  readonly showOpenAlexTestButton = computed(() =>
-    this.data()?.identity?.litrix_id === this.TEST_OPENALEX_LITRIX_ID
-  );
-  readonly openAlexLiveMap = signal<Map<number, boolean | null> | null>(null);
-  readonly openAlexLiveLoading = signal(false);
-  readonly openAlexLiveError = signal<string | null>(null);
-
-  // Toggle button: first click fetches (live, uncached) and turns the filter
-  // on; a second click just turns it back off - re-clicking after that
-  // reuses the already-fetched map rather than re-querying OpenAlex.
-  toggleOpenAlexLiveTest() {
-    if (this.openAlexLiveActive()) {
-      this.openAlexLiveActive.set(false);
-      return;
-    }
-    if (this.openAlexLiveMap()) {
-      this.openAlexLiveActive.set(true);
-      return;
-    }
-    const litrixId = this.data()?.identity?.litrix_id;
-    if (!litrixId) return;
-    this.openAlexLiveLoading.set(true);
-    this.openAlexLiveError.set(null);
-    this.api.getOpenAlexLiveAffiliationCheck(litrixId).subscribe({
-      next: res => {
-        const map = new Map<number, boolean | null>(
-          Object.entries(res.results).map(([pid, v]) => [Number(pid), v])
-        );
-        this.openAlexLiveMap.set(map);
-        this.openAlexLiveActive.set(true);
-        this.openAlexLiveLoading.set(false);
-      },
-      error: err => {
-        this.openAlexLiveError.set(`Failed: ${err.message}`);
-        this.openAlexLiveLoading.set(false);
-      },
-    });
-  }
 
   // Co-authors: show a first batch, reveal the rest on demand.
   readonly COAUTHOR_BATCH = 6;
