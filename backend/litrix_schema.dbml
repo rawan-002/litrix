@@ -18,7 +18,7 @@ Table "AuthorReviewQueue" {
   "ReviewID" int [pk]
   "PaperID" int [not null]
   "ScrapedName" varchar(255) [not null]
-  "ScrapedAffiliation" varchar(255)
+  "ScrapedAffiliation" text
   "SuggestedUserID" int
   "SuggestedConfidence" numeric [not null]
   "SuggestedCriteria" varchar(50) [not null]
@@ -27,6 +27,9 @@ Table "AuthorReviewQueue" {
   "ReviewedAt" timestamptz
   "ReviewerNotes" text
   "CreatedAt" timestamptz [not null]
+  indexes {
+    ("PaperID", "ScrapedName", "SuggestedUserID") [unique, name: "uq_queue_paper_name_member"]
+  }
 }
 
 Table "Authors" {

@@ -60,7 +60,7 @@ def ship(name, *affiliations, orcid=None, oa_id=None, institution=None):
 
 
 def member(name, uid=1, orcid=None, oa_id=None):
-    return {'UserID': uid, 'TenantID': 1, 'display': name, 'orcids': {orcid} - {None},
+    return {'UserID': uid, 'TenantID': 1, 'display': name, 'Orcid_ID': orcid,
             'OpenAlex_AuthorID': oa_id, 'name_keys': [shared._name_key(name)]}
 
 

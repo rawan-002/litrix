@@ -7,7 +7,11 @@ WHEN TO RUN
   retroactively links co-authors on papers scraped before the fix.
 • After a Users bulk-import (newly registered researchers won't have been
   matched against historical papers).
-• Anytime the SimilarityThreshold or matching tiers change.
+• Anytime the evidence rule (author_evidence.py) changes.
+
+Only strong evidence creates a link; a shared name goes to the review page
+(see analytics/disambiguation/pipeline.py). Crossref is asked, one free lookup
+per paper, only to double-check a link that would otherwise be made.
 
 WHAT IT DOES
 ------------
@@ -97,7 +101,9 @@ class Command(BaseCommand):
             {limit_sql}
         '''
 
-        totals = {'papers': 0, 'linked': 0, 'queued': 0, 'external': 0, 'skipped': 0}
+        totals = {'papers': 0, 'linked': 0, 'queued': 0, 'external': 0, 'skipped': 0,
+                  'not_linked': 0}
+        members_by_tenant = {}
 
         with transaction.atomic():
             with connection.cursor() as cur:
@@ -105,12 +111,13 @@ class Command(BaseCommand):
                 paper_rows = cur.fetchall()
 
                 for paper_id, trigger_uid in paper_rows:
-                    stats = link_coauthors_for_paper(cur, paper_id, trigger_uid or 0)
+                    stats = link_coauthors_for_paper(cur, paper_id, trigger_uid or 0, members_by_tenant)
                     totals['papers']   += 1
                     totals['linked']   += stats['linked']
                     totals['queued']   += stats['queued']
                     totals['external'] += stats['external']
                     totals['skipped']  += stats['skipped']
+                    totals['not_linked'] += stats['not_linked']
 
                     if totals['papers'] % 50 == 0:
                         self.stdout.write(
@@ -127,9 +134,10 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS('━' * 60))
         self.stdout.write(self.style.SUCCESS(
             f"  Papers scanned       : {totals['papers']}\n"
-            f"  Co-authors linked    : {totals['linked']}   (high confidence)\n"
+            f"  Co-authors linked    : {totals['linked']}   (strong evidence)\n"
             f"  Queued for review    : {totals['queued']}   (admin to decide)\n"
             f"  External authors     : {totals['external']} (no Litrix match)\n"
-            f"  Skipped (trigger)    : {totals['skipped']}"
+            f"  Already linked       : {totals['skipped']}\n"
+            f"  Not linked           : {totals['not_linked']} (address elsewhere, or a person already decided)"
         ))
         self.stdout.write(self.style.SUCCESS('━' * 60))

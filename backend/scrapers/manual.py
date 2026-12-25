@@ -97,6 +97,7 @@ RESEARCHERS = {
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
+from author_linking import link_blocked
 # Phase 3.6, Slice 3: affiliation_verifier is deliberately NOT imported
 # here at module level -- see _maybe_verify_created_or_updated_papers()'s
 # own docstring for why it is imported lazily, inside that function, with
@@ -443,6 +444,10 @@ def upsert_paper(cur, p_meta, user_id, oa=None, *, tenant_id=None, import_run_id
 
 
 def link_author(cur, user_id, paper_id, name_raw):
+    blocked = link_blocked(cur, paper_id, user_id)
+    if blocked:
+        print(f"    not linked ({blocked}): PaperID {paper_id}")
+        return
     cur.execute('''
         INSERT INTO "Authors" (
             "UserID", "PaperID", "AuthorOrder",

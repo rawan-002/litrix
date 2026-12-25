@@ -60,7 +60,7 @@ OPENALEX_FULL = {
     "doi": "https://doi.org/10.1000/xyz123",
     "type": "article",
     "authorships": [
-        {"author": {"display_name": "Jane Doe", "orcid": "https://orcid.org/0000-0001-2345-6789"},
+        {"author": {"display_name": "Jane Doe"}, "raw_orcid": "https://orcid.org/0000-0001-2345-6789",
          "institutions": [{"display_name": "Al-Baha University"}]},
         {"author": {"display_name": "John Smith"}, "institutions": []},
     ],
@@ -129,6 +129,13 @@ class OpenAlexParsingTests(unittest.TestCase):
         self.assertEqual(paper["authors"][0]["name"], "Jane Doe")
         self.assertEqual(paper["authors"][0]["orcid"], "0000-0001-2345-6789")
         self.assertEqual(paper["authors"][0]["affiliation"], "Al-Baha University")
+
+    def test_profile_orcid_is_not_shown_as_a_printed_one(self):
+        data = dict(OPENALEX_FULL, authorships=[
+            {"author": {"display_name": "Jane Doe", "orcid": "https://orcid.org/0000-0001-2345-6789"}}])
+        with patch.object(core, "_request_json", _fake_request_json({"api.openalex.org": data})):
+            paper = core._paper_from_openalex("10.1000/xyz123")
+        self.assertIsNone(paper["authors"][0]["orcid"])
 
     def test_falls_back_to_raw_affiliation_strings_when_no_institutions(self):
         data = dict(OPENALEX_FULL, authorships=[

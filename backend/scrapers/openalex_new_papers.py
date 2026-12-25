@@ -51,14 +51,14 @@ from datetime import date, datetime, timezone
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from orcid import (  # noqa: E402
     db, openalex_get, normalize_title,
-    upsert_work, link_author, determine_author_order,
-    source_record_id_for_work,
+    link_author, print_link_report, source_record_id_for_work, sync_work,
 )
 # orcid's own import above already put backend/ on sys.path (its
 # sys.path.insert runs as a module-level side effect), so this resolves
 # the same way scholar.py's own `from analytics import import_provenance`
 # does -- Phase 3.2, Slice 5.
 from analytics import import_provenance  # noqa: E402
+import author_linking  # noqa: E402
 
 INTER_RESEARCHER_SLEEP = 0.6  # be gentle with OpenAlex's free/polite pool
 
@@ -143,32 +143,6 @@ def _eligible_researchers(cur, only_user=None):
     return cur.fetchall()
 
 
-def _would_be_new(cur, w):
-    """Read-only mirror of upsert_work's own dedup priority (DOI ->
-    OpenAlexWorkID -> title) so --dry-run can report an honest new-vs-
-    existing preview without writing anything - matches the real merge
-    logic exactly, not a looser approximation."""
-    doi = (w.get('doi') or '').replace('https://doi.org/', '').lower() or None
-    openalex_work_id = (w.get('id') or '').replace('https://openalex.org/', '') or None
-    title = (w.get('title') or '').strip()
-    if not title:
-        return False  # upsert_work would skip it too - not "new", just unusable
-    if doi:
-        cur.execute('SELECT 1 FROM "ResearchPaper" WHERE LOWER("DOI") = %s LIMIT 1', (doi,))
-        if cur.fetchone():
-            return False
-    if openalex_work_id:
-        cur.execute('SELECT 1 FROM "ResearchPaper" WHERE "OpenAlexWorkID" = %s LIMIT 1', (openalex_work_id,))
-        if cur.fetchone():
-            return False
-    norm = normalize_title(title)
-    cur.execute(
-        'SELECT 1 FROM "ResearchPaper" WHERE "NormalizedTitle" = %s OR LOWER("Title") = LOWER(%s) LIMIT 1',
-        (norm, title),
-    )
-    return cur.fetchone() is None
-
-
 def process_researcher(cur, user_id, name, openalex_id, apply_mode,
                         tenant_id=None, import_run_id=None, seen_source_record_ids=None):
     """Returns a run-report dict for this one researcher. Never raises -
@@ -188,6 +162,8 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
         'papers_found': 0, 'papers_new': 0, 'papers_updated': 0,
         'papers_failed': 0, 'status': None, 'error': None,
         'pagination_status': None,
+        # Works that were not linked, and why (author_linking.report_line()).
+        'papers_to_review': 0, 'papers_report_only': 0, 'papers_blocked': 0, 'link_report': [],
     }
     try:
         author = openalex_get(f'authors/{openalex_id}')
@@ -234,12 +210,23 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
             record['finished_at'] = datetime.now(timezone.utc).isoformat()
             return record
 
+        member = author_linking.load_member(cur.connection, user_id, openalex_id=openalex_id)
+
+        def count(result):
+            if result['action'] == 'skipped':
+                return
+            stored = result['was_new'] and result['action'] != author_linking.REPORT
+            if stored or not result['was_new']:
+                record['papers_new' if stored else 'papers_updated'] += 1
+            if result['report']:
+                record['link_report'].append(result['report'])
+                record[{author_linking.REVIEW: 'papers_to_review', author_linking.REPORT: 'papers_report_only',
+                        author_linking.BLOCKED: 'papers_blocked'}[result['action']]] += 1
+
         for w in works:
             if not apply_mode:
-                if _would_be_new(cur, w):
-                    record['papers_new'] += 1
-                else:
-                    record['papers_updated'] += 1
+                # The same decision as --apply, so the preview is honest. Reads only.
+                count(sync_work(cur, w, member, 'openalex_author_id', apply=False))
                 continue
             title = (w.get('title') or '').strip()
             norm = normalize_title(title) if title else ''
@@ -251,17 +238,15 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
 
             try:
                 cur.execute('SAVEPOINT sp_researcher_paper')
-                paper_id, was_new = upsert_work(
-                    cur, w, user_id, tenant_id=tenant_id,
-                    import_run_id=import_run_id, source_record_id=source_record_id,
+                result = sync_work(
+                    cur, w, member, 'openalex_author_id', tenant_id=tenant_id,
+                    import_run_id=import_run_id, source_record_id=source_record_id, link=link_author,
                 )
-                if not paper_id:
+                if result['action'] == 'skipped':
                     cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
                     continue
-                order, name_raw = determine_author_order(w, openalex_author_id=openalex_id)
-                link_author(cur, user_id, paper_id, 'openalex_author_id', name_raw)
                 cur.execute('RELEASE SAVEPOINT sp_researcher_paper')
-                record['papers_new' if was_new else 'papers_updated'] += 1
+                count(result)
             except Exception as e:
                 cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
                 record['papers_failed'] += 1
@@ -373,8 +358,11 @@ def main():
             label = record['status']
             print(f"[{label}] {name} (UID {user_id}, {openalex_id}): "
                   f"found={record['papers_found']} new={record['papers_new']} "
-                  f"updated={record['papers_updated']} failed={record['papers_failed']}"
+                  f"updated={record['papers_updated']} failed={record['papers_failed']} "
+                  f"to_review={record['papers_to_review']} report_only={record['papers_report_only']} "
+                  f"blocked={record['papers_blocked']}"
                   + (f" -- {record['error']}" if record['error'] else ''))
+            print_link_report(record['link_report'])
 
         today = date.today().isoformat()
         out_path = REPORTS_DIR / (

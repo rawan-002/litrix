@@ -419,7 +419,9 @@ def _openalex_authors(data: dict) -> List[dict]:
             insts = [clean_text(x) for x in (a.get("raw_affiliation_strings") or []) if x]
         authors.append({
             "name":        name,
-            "orcid":       _strip_orcid_url(author.get("orcid")),
+            # The ORCID printed on the paper. The one on author{} belongs to
+            # OpenAlex's profile, which can mix people who share a name.
+            "orcid":       _strip_orcid_url(a.get("raw_orcid")),
             "affiliation": insts[0] if insts else None,
         })
     return authors

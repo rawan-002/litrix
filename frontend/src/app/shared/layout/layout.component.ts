@@ -130,6 +130,11 @@ export class LayoutComponent implements OnInit {
       admin.push({ label: 'Affiliation Review', icon: 'shield-check', route: '/admin/affiliation-review' });
     }
 
+    // By user type, not by permission: the API allows Admin accounts only.
+    if (this.auth.user()?.user_type === 'Admin') {
+      admin.push({ label: 'Author Reconciliation', icon: 'user-check', route: '/admin/author-reconciliation' });
+    }
+
     // Phase 3.3 -- deliberately reuses approve_paper_submissions rather
     // than a new permission: resolve_reviewer() (backend) only ever
     // resolves a Dean/HoD, and both roles are already granted this

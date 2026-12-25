@@ -53,6 +53,7 @@ from scholar import (  # noqa: E402
 # the same way scholar.py's own `from analytics import import_provenance`
 # does -- Phase 3.2, Slice 3.
 from analytics import import_provenance  # noqa: E402
+from author_linking import link_blocked  # noqa: E402
 
 MAX_PAGES_PER_RESEARCHER = 3   # 300 newest articles — plenty for "new only"
 
@@ -108,7 +109,8 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
     """Insert-or-link one Scholar article (ported from scholar.py main loop;
     Phase 3.2 Slice 3 -- now TenantID-aware on INSERT and provenance-wired).
 
-    Returns 'inserted' | 'linked_existing' | 'already_linked' for the
+    Returns 'inserted' | 'linked_existing' | 'already_linked' | 'blocked'
+    (a person already decided against this link, see author_linking.py) for the
     human-readable totals/print output. Raises on a genuine failure (e.g.
     a UniqueViolation whose fallback lookup finds nothing) -- the CALLER's
     SAVEPOINT/except wrapper (main()) is what rolls back, records it
@@ -214,16 +216,21 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
                 if operation_type != 'CREATED':
                     operation_type = 'UPDATED'
 
-    cur.execute('''
-        INSERT INTO "Authors" (
-            "UserID", "PaperID", "AuthorOrder",
-            "IsCorrespondingAuthor", "MappingConfidence", "MappingCriteria",
-            "AuthorNameRaw", "Is_Verified"
-        )
-        VALUES (%s, %s, NULL, FALSE, 1.0, 'scholar_id_verified', %s, TRUE)
-        ON CONFLICT ("UserID", "PaperID") DO NOTHING
-    ''', (user_id, paper_id, scholar_authors_str))
-    linked_now = cur.rowcount > 0
+    blocked = link_blocked(cur, paper_id, user_id)
+    linked_now = False
+    if blocked:
+        print(f'    not linked ({blocked}): PaperID {paper_id}')
+    else:
+        cur.execute('''
+            INSERT INTO "Authors" (
+                "UserID", "PaperID", "AuthorOrder",
+                "IsCorrespondingAuthor", "MappingConfidence", "MappingCriteria",
+                "AuthorNameRaw", "Is_Verified"
+            )
+            VALUES (%s, %s, NULL, FALSE, 1.0, 'scholar_id_verified', %s, TRUE)
+            ON CONFLICT ("UserID", "PaperID") DO NOTHING
+        ''', (user_id, paper_id, scholar_authors_str))
+        linked_now = cur.rowcount > 0
 
     import_provenance.record_outcome_psycopg2(
         cur, import_run_id, tenant_id, user_id, paper_id,
@@ -232,6 +239,8 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
 
     if was_new:
         return 'inserted'
+    if blocked:
+        return 'blocked'
     return 'linked_existing' if linked_now else 'already_linked'
 
 
@@ -270,7 +279,7 @@ def main():
           f"researchers with Scholar_ID: {len(researchers)} | "
           f"SerpAPI budget: {args.budget}\n")
 
-    totals = {'inserted': 0, 'linked_existing': 0, 'already_linked': 0,
+    totals = {'inserted': 0, 'linked_existing': 0, 'already_linked': 0, 'blocked': 0,
               'skipped': 0, 'no_papers_skipped': 0, 'failed': 0,
               'duplicate_in_run': 0, 'calls': 0}
     # In-memory, run-level error list (NULL-tenant skips, budget
@@ -416,6 +425,7 @@ def main():
             print(f"  New papers inserted  : {totals['inserted']}")
             print(f"  Linked to existing   : {totals['linked_existing']}")
             print(f"  Already linked       : {totals['already_linked']}")
+            print(f"  Not linked (decided) : {totals['blocked']}")
             print(f"  Skipped (no title)   : {totals['skipped']}")
             print(f"  Duplicate in run     : {totals['duplicate_in_run']}")
             print(f"  Failed (recorded)    : {totals['failed']}")

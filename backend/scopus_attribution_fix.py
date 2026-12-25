@@ -293,6 +293,7 @@ def parse_scopus_author_ids(ids_str: str) -> list[str]:
 
 # Shared DB helper (single source — litrix_db.py lives in backend/).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from author_linking import link_blocked
 from litrix_db import db as db_connect
 
 
@@ -657,6 +658,7 @@ def upsert_author_link(
     Always stamps MappingCriteria='scopus_author_id', MappingConfidence=1.0,
     Is_Verified=true — this is the canonical link from Scopus's deterministic
     Author ID, which is the highest-trust signal the schema supports.
+    'blocked': a person already decided against this link (author_linking.py).
     """
     cur.execute(
         '''
@@ -682,6 +684,9 @@ def upsert_author_link(
             (author_order, is_corresponding, author_name_raw, user_id, paper_id),
         )
         return 'updated'
+
+    if link_blocked(cur, paper_id, user_id):
+        return 'blocked'
 
     cur.execute(
         '''
@@ -817,6 +822,7 @@ def apply_for_researcher(
             "papers_updated": 0,
             "authors_inserted": 0,
             "authors_updated": 0,
+            "authors_blocked": 0,
             "external_authors_inserted": 0,
             "old_attributions_deleted": 0,
         },
@@ -870,6 +876,8 @@ def apply_for_researcher(
                     audit["stats"]["papers_updated"] += 1
                 if auth_action == 'inserted':
                     audit["stats"]["authors_inserted"] += 1
+                elif auth_action == 'blocked':
+                    audit["stats"]["authors_blocked"] += 1
                 else:
                     audit["stats"]["authors_updated"] += 1
                 audit["stats"]["external_authors_inserted"] += ext_count

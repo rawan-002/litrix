@@ -1,0 +1,307 @@
+"""The one place that decides whether a paper is linked to a member without a
+person, and what happens when it is not.
+
+    Evidence (author_evidence.py)                Paper        Result
+    -------------------------------------------  -----------  ----------------
+    strong                                       any          LINK
+    weak, printed address is not Al-Baha         new          REPORT, not stored
+                                                 stored       REPORT, no link
+    weak or no data, address Al-Baha or missing  any          REVIEW: queued in
+                                                              AuthorReviewQueue
+
+A person's decision always wins over the evidence:
+
+  * An "Authors" row whose MappingCriteria is unlinked_<date>_was_user_<id> was
+    unlinked by hand. That member is never linked to that paper again by a
+    script (BLOCKED). When the row does not say who it was, nobody is linked
+    automatically; strong evidence goes to review.
+  * A decided AuthorReviewQueue row (CONFIRMED, REJECTED or SKIPPED) is final
+    for scripts: no link, no new row for that paper and member.
+  * On a paper excluded as 'wrong_author' nobody is linked automatically, and
+    no script clears the exclusion. Another member's evidence goes to review.
+
+Existing links are never changed or removed.
+
+A new paper stored for review has no linked member, so it must not become
+official: it gets VerificationSource='manual-review', which the affiliation
+verifier skips, plus LINK_REVIEW_MARK in "VerificationDetails". 'manual-review'
+has other owners (the DOI conflict check, a reviewer's decision), so
+release_link_review_lock() removes it only together with that mark.
+
+Works with any psycopg2 or Django cursor: reads and writes go through a plain
+cursor on the same connection, so they are part of the caller's transaction.
+author_evidence loads the affiliation verifier, so it is imported only by the
+functions that judge evidence; the rest of this module is light enough for the
+Scholar scrapers and the API.
+"""
+from __future__ import annotations
+
+import os
+import re
+import urllib.parse
+from collections import namedtuple
+from datetime import date
+from functools import lru_cache
+
+LINK, REVIEW, REPORT, BLOCKED, ALREADY = 'linked', 'review', 'report_only', 'blocked', 'already_linked'
+
+LINK_REVIEW_MARK = 'link_review'
+WRONG_AUTHOR = 'wrong_author'
+_WAS_USER_RE = re.compile(r'_was_user_(\d+)$')
+
+REASONS = {
+    'printed_orcid': "The member's ORCID is printed on the paper and the name agrees",
+    'hint_name_address': 'Profile identifier, name and printed Al-Baha address agree',
+    'printed_orcid_other_name': "The member's ORCID is printed beside a different name",
+    'printed_orcid_conflict': 'OpenAlex and Crossref give two different printed ORCIDs for this author',
+    'printed_orcid_differs': "The author printed a different ORCID than the member's",
+    'hint_other_unit': 'The printed address names another college, campus or hospital',
+    'hint_not_albaha': 'The printed address is not Al-Baha University',
+    'hint_other_name': 'Only the profile matches: the printed name is different',
+    'name_only': 'Only the name agrees: neither the printed nor the profile identifiers are the member\'s',
+    'nobody_with_this_name': 'Nobody on the paper has this name or identifier',
+    'no_address': 'No printed address to compare',
+    'no_author_list': 'No source has an author list',
+    'member_has_no_name': 'The member has no usable name in Litrix',
+    'lookup_failed': 'A source did not answer',
+    'unlinked_by_hand': 'This member was unlinked from this paper by hand',
+    'decided_in_review': 'This suggestion was already decided on the review page',
+}
+
+Decision = namedtuple('Decision', 'action reason author', defaults=(None,))
+PaperState = namedtuple('PaperState', 'paper_id tenant_id excluded_reason linked unlinked unlinked_unknown decided')
+
+
+# ---------------------------------------------------------------------------
+# What people already decided about a paper
+# ---------------------------------------------------------------------------
+
+def _run(cur, sql, params):
+    with cur.connection.cursor() as own:  # the caller's cursor may return dict rows
+        own.execute(sql, params)
+        return own.fetchall() if own.description else own.rowcount
+
+
+def paper_state(cur, paper_id):
+    (tenant_id, excluded, linked, marks, decided), = _run(cur, '''
+        SELECT rp."TenantID", rp."ExcludedReason",
+               ARRAY(SELECT a."UserID" FROM "Authors" a WHERE a."PaperID" = rp."PaperID" AND a."UserID" IS NOT NULL),
+               ARRAY(SELECT a."MappingCriteria"::text FROM "Authors" a
+                     WHERE a."PaperID" = rp."PaperID" AND a."MappingCriteria" ~ '^unlinked_'),
+               ARRAY(SELECT q."SuggestedUserID" FROM "AuthorReviewQueue" q
+                     WHERE q."PaperID" = rp."PaperID" AND q."Status" <> 'PENDING' AND q."SuggestedUserID" IS NOT NULL)
+        FROM "ResearchPaper" rp WHERE rp."PaperID" = %s
+    ''', [paper_id])
+    who = [_WAS_USER_RE.search(m) for m in marks]
+    return PaperState(paper_id, tenant_id, excluded, set(linked), {int(m.group(1)) for m in who if m},
+                      not all(who), set(decided))
+
+
+def settled(state, user_id):
+    """The Decision when evidence cannot change it, else None."""
+    if user_id in state.linked:
+        return Decision(ALREADY, 'already_linked')
+    if user_id in state.unlinked:
+        return Decision(BLOCKED, 'unlinked_by_hand')
+    if user_id in state.decided:
+        return Decision(BLOCKED, 'decided_in_review')
+    return None
+
+
+def link_blocked(cur, paper_id, user_id):
+    """For sources that link without this rule (Google Scholar profiles, the
+    Scopus file, manual.py): why this link may not be created, or None. An
+    existing link is not blocked, so nothing changes for it."""
+    state = paper_state(cur, paper_id)
+    decision = settled(state, user_id)
+    if decision:
+        return decision.reason if decision.action == BLOCKED else None
+    if state.excluded_reason == WRONG_AUTHOR:
+        return 'excluded_wrong_author'
+    return 'unlinked_by_hand' if state.unlinked_unknown else None
+
+
+# ---------------------------------------------------------------------------
+# Evidence for one member
+# ---------------------------------------------------------------------------
+
+def load_member(conn, user_id, orcid=None, openalex_id=None):
+    """A fetch_users() row plus the tenant's department patterns, or None.
+    `orcid` / `openalex_id` are the identifiers this run was started with;
+    they are used only when the member has none stored."""
+    from author_affiliation import ensure_albaha_detector, fetch_department_patterns, fetch_users
+    from author_evidence import member_orcid
+    ensure_albaha_detector()
+    found = fetch_users(conn, user_ids=[user_id])
+    if not found:
+        return None
+    member = found[0]
+    if orcid and not member_orcid(member):
+        member['Orcid_ID'] = orcid
+    member['OpenAlex_AuthorID'] = member['OpenAlex_AuthorID'] or openalex_id
+    member['patterns'] = fetch_department_patterns(conn, member['TenantID'])
+    return member
+
+
+class LookupFailed(Exception):
+    """Crossref did not answer; the paper may still have authors there."""
+
+
+@lru_cache(maxsize=512)  # members of one paper share the answer; failures are not kept
+def fetch_crossref(doi):
+    """Crossref's author[] for a DOI, () when it does not know the DOI."""
+    import requests
+    contact = os.environ.get('CONTACT_EMAIL') or os.environ.get('LITRIX_CONTACT_EMAIL')
+    try:
+        r = requests.get(f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='/')}",
+                         params={'mailto': contact} if contact else {}, timeout=15,
+                         headers={'User-Agent': 'author-linking/1.0'})
+        if r.status_code in (400, 404, 410, 422):
+            return ()
+        if r.status_code != 200:
+            raise LookupFailed(f'HTTP {r.status_code}')
+        return tuple(((r.json() or {}).get('message') or {}).get('author') or ())
+    except (requests.RequestException, ValueError) as e:
+        raise LookupFailed(type(e).__name__) from None
+
+
+def judge(authorships, doi, member, source='openalex', only_strong=False):
+    """(assessment, True when Crossref was needed and did not answer).
+
+    Crossref is asked unless OpenAlex already shows the member's printed
+    ORCID: it can hold the missing address or ORCID, or a printed ORCID that
+    is somebody else's. only_strong: ask it only to double-check a link that
+    would otherwise be made (link_coauthors, thousands of stored papers)."""
+    from author_evidence import STRONG, assess, crossref_authors, merge_authors, openalex_authors
+    from doi_pipeline.normalize import normalize_doi
+    authors = openalex_authors(authorships, source)
+    found = assess(authors, member, member['patterns'])
+    doi = normalize_doi(doi)
+    if not doi or found['reason'] == 'printed_orcid' or (only_strong and found['status'] != STRONG):
+        return found, False
+    try:
+        answer = fetch_crossref(doi)
+    except LookupFailed as e:
+        print(f'  Crossref did not answer for {doi}: {e}')
+        return found, True
+    return assess(merge_authors(authors, crossref_authors({'author': answer})), member, member['patterns']), False
+
+
+def decide(state, member, found, lookup_failed=False):
+    """`state` is None for a paper that is not stored yet."""
+    from author_evidence import NOT_ALBAHA, STRONG
+    done = settled(state, member['UserID']) if state else None
+    if done:
+        return done
+    author = found['author']
+    if found['status'] == STRONG:
+        # Without Crossref a different printed ORCID could go unseen. Nothing is
+        # decided, so the next run tries again.
+        if lookup_failed and found['reason'] != 'printed_orcid':
+            return Decision(REPORT, 'lookup_failed', author)
+        if not state or not (state.excluded_reason == WRONG_AUTHOR or state.unlinked_unknown):
+            return Decision(LINK, found['reason'], author)
+    elif found['address'] == NOT_ALBAHA:
+        return Decision(REPORT, found['reason'], author)
+    # The review page belongs to the paper's tenant; its admin must not decide
+    # about another tenant's member.
+    if state and state.tenant_id != member['TenantID']:
+        return Decision(REPORT, found['reason'], author)
+    return Decision(REVIEW, found['reason'], author)
+
+
+# ---------------------------------------------------------------------------
+# Writes (the caller owns the transaction)
+# ---------------------------------------------------------------------------
+
+def insert_link(cur, user_id, paper_id, criteria, name_raw, author_order=None, confidence=1.0):
+    """True when a link was created. Never touches an existing one."""
+    return _run(cur, '''
+        INSERT INTO "Authors" ("UserID", "PaperID", "AuthorOrder", "IsCorrespondingAuthor", "MappingConfidence",
+                               "MappingCriteria", "AuthorNameRaw", "Is_Verified")
+        VALUES (%s, %s, %s, FALSE, %s, %s, %s, TRUE)
+        ON CONFLICT ("UserID", "PaperID") DO NOTHING
+    ''', [user_id, paper_id, author_order, confidence, criteria, name_raw or '']) == 1
+
+
+def link_review_details(criteria):
+    """"VerificationDetails" of a new paper stored for link review."""
+    return {LINK_REVIEW_MARK: {'source': criteria, 'stored': date.today().isoformat()}}
+
+
+def release_link_review_lock(cur, paper_id):
+    """Let the verifier judge the paper again, only if the lock is ours."""
+    return _run(cur, '''
+        UPDATE "ResearchPaper"
+        SET "VerificationSource" = NULL,
+            "VerificationDetails" = NULLIF("VerificationDetails" - %(mark)s::text, '{}'::jsonb)
+        WHERE "PaperID" = %(paper)s AND "AffiliationVerified" IS NULL
+          AND "VerificationSource" = 'manual-review' AND jsonb_exists("VerificationDetails", %(mark)s)
+    ''', {'paper': paper_id, 'mark': LINK_REVIEW_MARK}) == 1
+
+
+def enqueue(cur, paper_id, user_id, reason, author=None):
+    """Add one suggestion, True when it is new. At most one row per paper and
+    member, whatever its status and printed name.
+
+    ScrapedName is '' when no printed name exists; the member's own name is
+    never put there. No conflict target and a length read from the table, so
+    this works before and after 20261226_author_review_queue_members.sql.
+    Before it, a second member with the same printed name does not fit."""
+    author = author or {}
+    return _run(cur, '''
+        INSERT INTO "AuthorReviewQueue" ("PaperID", "ScrapedName", "ScrapedAffiliation", "SuggestedUserID",
+                                         "SuggestedConfidence", "SuggestedCriteria", "Status")
+        SELECT %(paper)s, %(name)s,
+               LEFT(%(address)s, COALESCE((SELECT a.atttypmod - 4 FROM pg_attribute a
+                                           WHERE a.attrelid = '"AuthorReviewQueue"'::regclass
+                                             AND a.attname = 'ScrapedAffiliation' AND a.atttypmod > 0), 10000)),
+               %(user)s, 0, %(reason)s, 'PENDING'
+        WHERE NOT EXISTS (SELECT 1 FROM "AuthorReviewQueue" q
+                          WHERE q."PaperID" = %(paper)s AND q."SuggestedUserID" = %(user)s)
+        ON CONFLICT DO NOTHING
+    ''', {'paper': paper_id, 'user': user_id, 'reason': reason, 'name': (author.get('name') or '')[:255],
+          'address': ' | '.join(author.get('affiliations') or []) or None}) == 1
+
+
+def apply_decision(cur, paper_id, user_id, decision, criteria, link=insert_link):
+    """Carry out a LINK or REVIEW decision; the others write nothing. `link`:
+    a caller's own function around insert_link()."""
+    author = decision.author or {}
+    if decision.action == LINK:
+        if link(cur, user_id, paper_id, criteria, author.get('name'), author.get('position')):
+            release_link_review_lock(cur, paper_id)
+            _run(cur, '''
+                UPDATE "AuthorReviewQueue"
+                SET "Status" = 'CONFIRMED', "ReviewedAt" = NOW(),
+                    "ReviewerNotes" = 'Linked automatically: strong evidence was found later'
+                WHERE "PaperID" = %s AND "SuggestedUserID" = %s AND "Status" = 'PENDING'
+            ''', [paper_id, user_id])
+    elif decision.action == REVIEW:
+        enqueue(cur, paper_id, user_id, decision.reason, author)
+
+
+def keep_unlink_record(cur, author_link_id):
+    """Another member is about to take over an unlinked row, which overwrites
+    who was unlinked. Keep that as a REJECTED suggestion."""
+    cur.execute('''
+        INSERT INTO "AuthorReviewQueue" ("PaperID", "ScrapedName", "SuggestedUserID", "SuggestedConfidence",
+                                         "SuggestedCriteria", "Status", "ReviewedAt")
+        SELECT a."PaperID", LEFT(COALESCE(a."AuthorNameRaw", ''), 255), u."UserID", 0, 'unlinked_by_hand',
+               'REJECTED', NOW()
+        FROM "Authors" a
+        JOIN "Users" u ON u."UserID"::text = substring(a."MappingCriteria" from '^unlinked_.*_was_user_([0-9]+)$')
+        WHERE a."AuthorLinkID" = %s AND a."UserID" IS NULL
+          AND NOT EXISTS (SELECT 1 FROM "AuthorReviewQueue" q
+                          WHERE q."PaperID" = a."PaperID" AND q."SuggestedUserID" = u."UserID"
+                            AND q."Status" <> 'PENDING')
+        ON CONFLICT DO NOTHING
+    ''', [author_link_id])
+
+
+def report_line(title, doi, decision):
+    """One entry of a run report."""
+    author = decision.author or {}
+    return {'title': title, 'doi': doi, 'action': decision.action, 'reason': decision.reason,
+            'reason_text': REASONS.get(decision.reason, decision.reason), 'printed_name': author.get('name'),
+            'printed_address': ' | '.join(author.get('affiliations') or []) or None}

@@ -1,7 +1,7 @@
 import { Routes } from '@angular/router';
 import { inject } from '@angular/core';
 import { AuthService } from './core/services/auth.service';
-import { authGuard, guestGuard, permissionGuard } from './core/guards/auth.guard';
+import { adminGuard, authGuard, guestGuard, permissionGuard } from './core/guards/auth.guard';
 
 // Every route below is lazy-loaded (loadComponent) so a first visit only
 // pays for the page it actually lands on - not all ~25 pages plus their
@@ -149,6 +149,14 @@ export const routes: Routes = [
           import('./pages/admin/affiliation-review/queue-list.component')
             .then((m) => m.QueueListComponent),
         canActivate: [permissionGuard('review_affiliation')],
+      },
+      // Author matches that need a person. The API allows user_type Admin only.
+      {
+        path: 'admin/author-reconciliation',
+        loadComponent: () =>
+          import('./admin/author-reconciliation/author-reconciliation.component')
+            .then((m) => m.AuthorReconciliationComponent),
+        canActivate: [adminGuard],
       },
       // Paper submissions by DOI (Phase 3.3). Same permission that gates
       // backend reviewer/decide access (approve_paper_submissions,

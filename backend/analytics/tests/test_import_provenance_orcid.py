@@ -17,8 +17,8 @@
 # connect. The real db() (litrix_db.db, which reads .env) is never called
 # anywhere in this file.
 #
-# openalex_new_papers.py imports openalex_get/db/upsert_work/link_author/
-# determine_author_order/source_record_id_for_work BY NAME from orcid.py,
+# openalex_new_papers.py imports openalex_get/db/sync_work/link_author/
+# source_record_id_for_work BY NAME from orcid.py,
 # so monkeypatching orcid.* would NOT affect openalex_new_papers's own
 # already-bound references -- patch targets for it are always
 # openalex_new_papers.<name>, never orcid.<name> (same gotcha noted in
@@ -48,6 +48,7 @@ TABLES = ["ResearchPaper", "Authors", "Researcher", "ImportRun",
           "PaperImportRecord", "PaperFieldProvenance", "Journals", "Tenant", "Users"]
 
 MARKER = "[TEST-ORCID]"
+OURS = "Faculty of Computing and Information, Al-Baha University, Saudi Arabia"
 
 
 def test_db_connect():
@@ -87,11 +88,13 @@ def latest_run_id(cur, tenant_id, import_type):
 
 
 def fake_work(title, doi=None, openalex_id=None, authors=None, pub_year=2024,
-              journal_name=None, issn=None, abstract_index=None, author_ids=None):
+              journal_name=None, issn=None, abstract_index=None, author_ids=None, affiliation=None):
     """authors / author_ids are parallel lists -- author_ids lets a test
-    make determine_author_order() match a SPECIFIC authorship entry (and
-    so return that entry's display_name as name_raw), by giving one
-    author an "id" equal to the --openalex-id this work is synced under."""
+    make the evidence match a SPECIFIC authorship entry (and so pass that
+    entry's name to link_author()), by giving one
+    author an "id" equal to the --openalex-id this work is synced under.
+    affiliation: printed for every author. Without it the evidence is never
+    strong, so the paper is stored but not linked (author_linking.py)."""
     authors = authors or ["A. Author"]
     author_ids = author_ids or [None] * len(authors)
     authorships = []
@@ -99,7 +102,8 @@ def fake_work(title, doi=None, openalex_id=None, authors=None, pub_year=2024,
         a = {"display_name": name}
         if aid:
             a["id"] = f"https://openalex.org/{aid}"
-        authorships.append({"author": a})
+        authorships.append({"author": a, "raw_author_name": name,
+                            "raw_affiliation_strings": [affiliation] if affiliation else []})
     return {
         "title": title,
         "doi": f"https://doi.org/{doi}" if doi else None,
@@ -130,6 +134,7 @@ def fake_orcid_fallback_work(title, put_code, pub_year=2024, journal_name=None):
 
 def main():
     orcid.db = test_db_connect
+    orcid.author_linking.fetch_crossref = lambda doi: ()  # never the network
     openalex_new_papers.db = test_db_connect
 
     # Phase 3.2, Slice 5 fix: redirect openalex_new_papers.py's own
@@ -176,6 +181,11 @@ def main():
         conn.commit()
         created_user_ids.append(uid)
         return uid
+
+    def rename_user(uid, name):
+        """The name the evidence compares with the printed one."""
+        cur.execute('UPDATE "Users" SET "ScholarDisplayName" = %s WHERE "UserID" = %s', (name, uid))
+        conn.commit()
 
     def create_openalex_researcher(tenant_id, openalex_id):
         uid = create_test_user(tenant_id)
@@ -451,17 +461,18 @@ def main():
     t6_ok_work = fake_work(t6_ok_title, doi="10.9999/test-orcid-t6-ok", openalex_id="Wt6ok",
                            authors=["Nobody Matching"], author_ids=[None])
     t6_fail_work = fake_work(t6_fail_title, doi="10.9999/test-orcid-t6-fail", openalex_id="Wt6fail",
-                             authors=["TRIGGER_MARKER_T6"], author_ids=["A-test6"])
+                             authors=["Trigger Markersix"], author_ids=["A-test6"], affiliation=OURS)
+    rename_user(user_6, "Trigger Markersix")
 
     def link_author_raises_for(marker):
-        def _la(cur_, user_id_, paper_id_, criteria_, name_raw_):
+        def _la(cur_, user_id_, paper_id_, criteria_, name_raw_, order_=None):
             if name_raw_ == marker:
                 raise RuntimeError(f"Test 6: injected link_author failure for {marker}")
-            return original_link_author(cur_, user_id_, paper_id_, criteria_, name_raw_)
+            return original_link_author(cur_, user_id_, paper_id_, criteria_, name_raw_, order_)
         return _la
 
     patch(owbai=lambda aid: [t6_ok_work, t6_fail_work])
-    orcid.link_author = link_author_raises_for("TRIGGER_MARKER_T6")
+    orcid.link_author = link_author_raises_for("Trigger Markersix")
     run_orcid_main(["--openalex-id", "A-test6", "--user", str(user_6)])
     unpatch()
 
@@ -534,17 +545,18 @@ def main():
         for i in range(25)
     ]
     t8_kbi_work = fake_work(f"{MARKER} T8 kbi work", doi="10.9999/test-orcid-t8-kbi", openalex_id="Wt8kbi",
-                            authors=["TRIGGER_KBI_T8"], author_ids=["A-test8"])
+                            authors=["Trigger Kbieight"], author_ids=["A-test8"], affiliation=OURS)
+    rename_user(user_8, "Trigger Kbieight")
 
     def link_author_kbi_for(marker):
-        def _la(cur_, user_id_, paper_id_, criteria_, name_raw_):
+        def _la(cur_, user_id_, paper_id_, criteria_, name_raw_, order_=None):
             if name_raw_ == marker:
                 raise KeyboardInterrupt(f"Test 8: injected for {marker}")
-            return original_link_author(cur_, user_id_, paper_id_, criteria_, name_raw_)
+            return original_link_author(cur_, user_id_, paper_id_, criteria_, name_raw_, order_)
         return _la
 
     patch(owbai=lambda aid: t8_ok_works + [t8_kbi_work])
-    orcid.link_author = link_author_kbi_for("TRIGGER_KBI_T8")
+    orcid.link_author = link_author_kbi_for("Trigger Kbieight")
     old_argv = sys.argv
     sys.argv = ["orcid.py", "--openalex-id", "A-test8", "--user", str(user_8)]
     kbi_caught = False

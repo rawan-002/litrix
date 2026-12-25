@@ -25,6 +25,7 @@ OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
+from author_linking import link_blocked
 from non_paper_filter import classify_non_paper_title
 from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
@@ -333,7 +334,7 @@ def main():
         )
         known_venue_names = {r[0] for r in cur.fetchall() if r[0]}
 
-        n_inserted = n_existing = n_linked_new = 0
+        n_inserted = n_existing = n_linked_new = n_link_blocked = 0
         n_enriched = n_journal_linked = 0
         n_skipped_non_paper = 0
         n_auto_excluded_preprint = 0
@@ -561,17 +562,22 @@ def main():
                                 print(f"  preprint-prefixed DOI, needs review (not auto-excluded): "
                                       f"{title[:80]!r} (DOI {final_doi}, venue {journal_name!r})")
 
-                cur.execute('''
-                    INSERT INTO "Authors" (
-                        "UserID", "PaperID", "AuthorOrder",
-                        "IsCorrespondingAuthor", "MappingConfidence", "MappingCriteria",
-                        "AuthorNameRaw", "Is_Verified"
-                    )
-                    VALUES (%s, %s, NULL, FALSE, 1.0, 'scholar_id_verified', %s, TRUE)
-                    ON CONFLICT ("UserID", "PaperID") DO NOTHING
-                ''', (user_id, paper_id, scholar_authors_str))
-                if cur.rowcount > 0:
-                    n_linked_new += 1
+                blocked = link_blocked(cur, paper_id, user_id)
+                if blocked:
+                    n_link_blocked += 1
+                    print(f"  not linked ({blocked}): PaperID {paper_id}")
+                else:
+                    cur.execute('''
+                        INSERT INTO "Authors" (
+                            "UserID", "PaperID", "AuthorOrder",
+                            "IsCorrespondingAuthor", "MappingConfidence", "MappingCriteria",
+                            "AuthorNameRaw", "Is_Verified"
+                        )
+                        VALUES (%s, %s, NULL, FALSE, 1.0, 'scholar_id_verified', %s, TRUE)
+                        ON CONFLICT ("UserID", "PaperID") DO NOTHING
+                    ''', (user_id, paper_id, scholar_authors_str))
+                    if cur.rowcount > 0:
+                        n_linked_new += 1
 
                 import_provenance.record_outcome_psycopg2(
                     cur, import_run_id, tenant_id, user_id, paper_id,
@@ -634,6 +640,7 @@ def main():
         print(f"  Inserted:        {n_inserted}")
         print(f"  Existing:        {n_existing}")
         print(f"  New links:       {n_linked_new}")
+        print(f"  Links blocked:   {n_link_blocked} (a person already decided)")
         print(f"  Enriched:        {n_enriched}")
         print(f"  Journal linked:  {n_journal_linked}")
         print(f"  Duplicate in run:{n_duplicate_in_run}")

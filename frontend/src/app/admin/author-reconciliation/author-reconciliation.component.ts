@@ -1,127 +1,158 @@
-/**
- * Author Reconciliation Component
- * ================================
- * Admin-facing page that surfaces author-paper matches whose confidence
- * fell below the auto-link threshold (< 0.70). The admin confirms, rejects,
- * or skips each suggestion.
- *
- * UX PRINCIPLES (per project guidelines):
- *  - One decision at a time. No bulk-action noise.
- *  - Generous white space. Minimal chrome.
- *  - Confidence shown as a soft horizontal bar, not a raw number.
- *  - Keyboard shortcuts: [C]onfirm, [R]eject, [S]kip - power-user friendly.
- *
- * PERMISSIONS:
- *  - This route is guarded by the AdminGuard. HoD/Dean cannot reach it.
- */
-
-import { Component, OnInit, signal, computed, inject } from '@angular/core';
-import { CommonModule } from '@angular/common';
-import { HttpClient } from '@angular/common/http';
+import { Component, HostListener, computed, inject, signal } from '@angular/core';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
+import { environment } from '../../../environments/environment';
 
-interface ReviewItem {
-  reviewId: number;
+/** One suggestion, or a link an admin removed by hand (then reviewId is null). */
+export interface ReviewItem {
+  reviewId: number | null;
+  authorLinkId: number | null;
   paperId: number;
   paperTitle: string;
-  scrapedName: string;
+  doi: string | null;
+  pubYear: number | null;
+  scrapedName: string | null;
   scrapedAffiliation: string | null;
+  hasAuthorList: boolean;
   suggestedUserId: number | null;
   suggestedName: string | null;
   suggestedDepartment: string | null;
-  suggestedConfidence: number;
-  suggestedCriteria: string;
+  reason: string;
+  excludedAsWrongAuthor: boolean;
+  status: 'PENDING' | 'CONFIRMED' | 'REJECTED' | 'SKIPPED' | 'UNLINKED';
 }
 
+type Tab = 'PENDING' | 'REJECTED' | 'SKIPPED';
 type Decision = 'CONFIRMED' | 'REJECTED' | 'SKIPPED';
 
+interface DecisionResult {
+  verification: 'will_verify' | 'needs_manual_review' | 'unchanged' | null;
+  paperExcluded: boolean;
+}
+
+const ERRORS: Record<string, string> = {
+  no_suggested_user: 'This suggestion has no member to link. Nothing was changed.',
+  already_decided: 'This suggestion was already decided. Reload the page to see the current list.',
+  not_found: 'This suggestion is no longer available. Reload the page to see the current list.',
+  permission_denied: 'Only an administrator can review authors.',
+};
+
+/**
+ * Author matches that were not strong enough to link automatically. The admin
+ * sees what is printed on the paper beside the suggested member and decides.
+ */
 @Component({
   selector: 'app-author-reconciliation',
   standalone: true,
-  imports: [CommonModule],
   templateUrl: './author-reconciliation.component.html',
-  styleUrls: ['./author-reconciliation.component.scss'],
 })
-export class AuthorReconciliationComponent implements OnInit {
-  private http = inject(HttpClient);
+export class AuthorReconciliationComponent {
+  private readonly http = inject(HttpClient);
+  private readonly base = `${environment.apiBaseUrl}/admin/author-review-queue`;
+  private loadSeq = 0;
 
-  // ---------- State ----------
-  readonly queue       = signal<ReviewItem[]>([]);
-  readonly cursor      = signal<number>(0);
-  readonly isLoading   = signal<boolean>(false);
-  readonly isSubmitting = signal<boolean>(false);
+  readonly tabs: { key: Tab; label: string }[] = [
+    { key: 'PENDING', label: 'Pending' },
+    { key: 'REJECTED', label: 'Rejected' },
+    { key: 'SKIPPED', label: 'Skipped' },
+  ];
 
-  readonly current = computed<ReviewItem | null>(() => {
-    const list = this.queue();
-    const idx  = this.cursor();
-    return list[idx] ?? null;
-  });
+  readonly tab = signal<Tab>('PENDING');
+  readonly items = signal<ReviewItem[]>([]);
+  readonly loading = signal(true);
+  readonly submitting = signal(false);
+  readonly loadError = signal('');
+  readonly error = signal('');
+  readonly notice = signal('');
 
-  readonly remaining = computed(() => this.queue().length - this.cursor());
+  /** Keyboard shortcuts act on the first pending item only. */
+  readonly current = computed(() => (this.tab() === 'PENDING' ? this.items()[0] : undefined));
 
-  // ---------- Lifecycle ----------
-  async ngOnInit(): Promise<void> {
-    await this.loadQueue();
-    this.bindKeyboardShortcuts();
+  constructor() {
+    void this.load();
   }
 
-  // ---------- Data ----------
-  private async loadQueue(): Promise<void> {
-    this.isLoading.set(true);
+  selectTab(tab: Tab): void {
+    if (tab === this.tab() || this.submitting()) return;
+    this.tab.set(tab);
+    this.notice.set('');
+    this.error.set('');
+    void this.load();
+  }
+
+  async load(): Promise<void> {
+    const seq = ++this.loadSeq;
+    this.loading.set(true);
+    this.loadError.set('');
     try {
-      const data = await firstValueFrom(
-        this.http.get<ReviewItem[]>('/api/admin/author-review-queue/?status=PENDING')
-      );
-      this.queue.set(data);
-      this.cursor.set(0);
+      const items = await firstValueFrom(
+        this.http.get<ReviewItem[]>(`${this.base}/`, { params: { status: this.tab(), limit: 200 } }));
+      if (seq === this.loadSeq) this.items.set(items);
+    } catch (err) {
+      if (seq === this.loadSeq) {
+        this.items.set([]);
+        this.loadError.set(this.message(err, 'The list could not be loaded. Please try again.'));
+      }
     } finally {
-      this.isLoading.set(false);
+      if (seq === this.loadSeq) this.loading.set(false);
     }
   }
 
-  // ---------- Actions ----------
-  async confirm(): Promise<void> { await this.decide('CONFIRMED'); }
-  async reject():  Promise<void> { await this.decide('REJECTED'); }
-  async skip():    Promise<void> { await this.decide('SKIPPED'); }
+  async decide(item: ReviewItem, decision: Decision): Promise<void> {
+    if (this.submitting() || (decision === 'CONFIRMED' && !item.suggestedUserId)) return;
+    this.submitting.set(true);
+    this.error.set('');
+    this.notice.set('');
+    const url = item.reviewId === null
+      ? `${this.base}/unlinked/${item.authorLinkId}/confirm/`
+      : `${this.base}/${item.reviewId}/decide/`;
+    try {
+      const result = await firstValueFrom(this.http.post<DecisionResult>(url, { decision }));
+      this.items.update((all) => all.filter((i) => i !== item));
+      this.notice.set(this.outcome(item, decision, result));
+      // The list holds at most 200 items; fetch the next ones when it runs out.
+      if (!this.items().length) void this.load();
+    } catch (err) {
+      this.error.set(this.message(err, 'The decision was not saved. Please try again.'));
+    } finally {
+      this.submitting.set(false);
+    }
+  }
 
-  private async decide(decision: Decision): Promise<void> {
+  // HostListener is removed together with the component.
+  @HostListener('document:keydown', ['$event'])
+  onKeydown(e: KeyboardEvent): void {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || this.loading()) return;
+    const target = e.target as Element | null;
+    if (target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
     const item = this.current();
-    if (!item || this.isSubmitting()) return;
+    const decision = ({ c: 'CONFIRMED', r: 'REJECTED', s: 'SKIPPED' } as Record<string, Decision>)[e.key?.toLowerCase()];
+    if (item && decision) void this.decide(item, decision);
+  }
 
-    this.isSubmitting.set(true);
-    try {
-      await firstValueFrom(
-        this.http.post(`/api/admin/author-review-queue/${item.reviewId}/decide/`, { decision })
-      );
-      this.advance();
-    } finally {
-      this.isSubmitting.set(false);
+  doiUrl(doi: string): string {
+    return `https://doi.org/${encodeURI(doi)}`;
+  }
+
+  private outcome(item: ReviewItem, decision: Decision, result: DecisionResult): string {
+    if (decision === 'SKIPPED') return 'Skipped. You can find it in the Skipped tab.';
+    if (decision === 'REJECTED') {
+      return result.paperExcluded
+        ? 'Rejected. No member is linked to this paper, so it was excluded as wrong author.'
+        : 'Rejected. The member was not linked.';
     }
+    const linked = `${item.suggestedName ?? 'The member'} was linked.`;
+    if (result.verification === 'will_verify') {
+      return `${linked} The paper's affiliation will be checked in the next verification run.`;
+    }
+    if (result.verification === 'needs_manual_review') {
+      return `${linked} The paper is still locked for another reason and needs a manual review in Affiliation Review.`;
+    }
+    return linked;
   }
 
-  private advance(): void {
-    this.cursor.update(c => c + 1);
-  }
-
-  // ---------- UX helpers ----------
-  confidencePct(item: ReviewItem): number {
-    return Math.round(item.suggestedConfidence * 100);
-  }
-
-  confidenceTone(item: ReviewItem): 'high' | 'medium' | 'low' {
-    const c = item.suggestedConfidence;
-    if (c >= 0.85) return 'high';
-    if (c >= 0.65) return 'medium';
-    return 'low';
-  }
-
-  private bindKeyboardShortcuts(): void {
-    document.addEventListener('keydown', (e) => {
-      if (e.target instanceof HTMLInputElement) return;
-      const key = e.key.toLowerCase();
-      if (key === 'c') this.confirm();
-      else if (key === 'r') this.reject();
-      else if (key === 's') this.skip();
-    });
+  private message(err: unknown, fallback: string): string {
+    const code = err instanceof HttpErrorResponse ? err.error?.error : undefined;
+    return (typeof code === 'string' && ERRORS[code]) || fallback;
   }
 }

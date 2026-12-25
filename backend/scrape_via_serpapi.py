@@ -58,6 +58,8 @@ django.setup()
 
 from django.db import connection, transaction
 
+from author_linking import link_blocked
+
 SERPAPI_ENDPOINT = "https://serpapi.com/search.json"
 
 DEFAULT_SCHOLAR_IDS = [
@@ -197,7 +199,7 @@ def scrape_one(api_key: str, scholar_id: str, apply: bool,
             return {"error": "no user"}
 
         # Match articles
-        matched, missing, already_linked = [], [], []
+        matched, missing, already_linked, blocked = [], [], [], []
         for art in articles:
             title = (art.get("title") or "").strip()
             year_raw = (art.get("year") or "").strip()
@@ -219,11 +221,14 @@ def scrape_one(api_key: str, scholar_id: str, apply: bool,
             )
             if cur.fetchone():
                 already_linked.append(paper_id)
+            elif link_blocked(cur, paper_id, user_id):
+                blocked.append(paper_id)
             else:
                 matched.append((paper_id, title))
 
         print(f"  matched (will link)    : {len(matched)}")
         print(f"  already linked         : {len(already_linked)}")
+        print(f"  not linked (decided)   : {len(blocked)}")
         print(f"  missing (no match)     : {len(missing)}")
 
         if not apply:

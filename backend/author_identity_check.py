@@ -35,7 +35,7 @@ from __future__ import annotations
 import re
 
 from author_affiliation import (
-    OPENALEX_LIST_AUTHOR_CAP, _albaha_university_re, _name_key, college_match, near_miss,
+    OPENALEX_LIST_AUTHOR_CAP, _albaha_university_re, _name_key, college_match, main_orcid, near_miss,
 )
 from department_attribution import matcher
 
@@ -112,12 +112,15 @@ def _printed_name(entry):
 
 
 def _match_basis(entry, user):
-    author = entry['author']
-    orcid = matcher._normalize_orcid(author.get('orcid'))
-    if orcid and orcid in user['orcids']:
-        return 'orcid'
+    author, mine = entry['author'], main_orcid(user)
+    hint_allowed = True
+    if mine:
+        printed = matcher._normalize_orcid(entry.get('raw_orcid'))
+        if mine in (printed, '' if printed else matcher._normalize_orcid(author.get('orcid'))):
+            return 'orcid'
+        hint_allowed = not printed  # somebody else's printed ORCID outweighs the profile
     oa_id = matcher._normalize_openalex_author_id(author.get('id'))
-    if oa_id and oa_id == matcher._normalize_openalex_author_id(user['OpenAlex_AuthorID']):
+    if hint_allowed and oa_id and oa_id == matcher._normalize_openalex_author_id(user['OpenAlex_AuthorID']):
         return 'openalex_id'
     keys = [_name_key(n) for n in {author['display_name'], entry.get('raw_author_name')} if n]
     return 'name' if any(near_miss(a, b) for a in keys for b in user['name_keys']) else None

@@ -18,7 +18,8 @@ Author data per paper, first source that has affiliation text wins:
   1. RawData_Log->'authorships' (stored OpenAlex data, no network)
   2. the newest reports/openalex_albaha_works_*.json, the cache written by
      affiliation_institution_crosscheck.py (no network)
-  3. this script's own cache, reports/student_candidates_cache/
+  3. this script's own cache, reports/student_candidates_cache_v2/ (the older
+     cache merged the printed and the profile ORCID, so it is not read)
   4. OpenAlex by DOI, else by OpenAlexWorkID (citations/openalex_client.py;
      free single-entity lookups, never the paid title search)
   5. Crossref by DOI (book_part_exclusion.fetch_crossref_work()) -- also
@@ -87,7 +88,8 @@ for _p in (os.path.join(BACKEND_DIR, 'citations'), os.path.join(BACKEND_DIR, 'to
 from litrix_db import setup_utf8_stdout, require_explicit_local, db  # noqa: E402
 from author_affiliation import (  # noqa: E402
     _name_key, _rows, _work_id, best_college_match, college_match, ensure_albaha_detector,
-    fetch_department_patterns, fetch_linked_authors, fetch_users, load_works_cache, near_miss,
+    fetch_department_patterns, fetch_linked_authors, fetch_users, load_works_cache, main_orcid,
+    near_miss,
     resolve_authors, with_affiliation,
 )
 from department_attribution import matcher  # noqa: E402
@@ -96,7 +98,7 @@ from kpi_report import display_name, fetch_tenant_id  # noqa: E402
 
 setup_utf8_stdout()
 
-CACHE_DIR = os.path.join('reports', 'student_candidates_cache')
+CACHE_DIR = os.path.join('reports', 'student_candidates_cache_v2')
 
 CANDIDATE_FIELDS = [
     'Name', 'Affiliation', 'CollegeMatch', 'PossibleFacultyMatch', 'PaperCount',
@@ -124,6 +126,11 @@ def fetch_papers(conn, tenant_id, year):
 # Matching + aggregation (pure)
 # ---------------------------------------------------------------------------
 
+def _entry_orcid(entry):
+    """The ORCID printed on the paper, else the OpenAlex profile's."""
+    return matcher._normalize_orcid(entry.get('raw_orcid') or entry['author']['orcid'])
+
+
 def matched_users(entries, users, linked_names):
     """{index into `entries`: UserID} for entries that ARE a Users row, via
     matcher.find_our_authorship(). `entries` are one paper's Al-Baha
@@ -134,16 +141,16 @@ def matched_users(entries, users, linked_names):
     printed = [{**e, 'author': {**e['author'], 'display_name': e['raw_author_name']}} for e in indexed]
     found = {}
     for user in users:
+        orcid = main_orcid(user)
         # find_our_authorship() returns only its best hit, so ask once per
         # identifier: a person can be listed twice on one paper.
-        hits = [matcher.find_our_authorship(indexed, orcid=o) for o in sorted(user['orcids'])]
-        hits.append(matcher.find_our_authorship(indexed, openalex_author_id=user['OpenAlex_AuthorID']))
+        hits = [matcher.find_our_authorship(indexed, orcid=orcid),
+                matcher.find_our_authorship(indexed, openalex_author_id=user['OpenAlex_AuthorID'])]
         if not any(hits):
             names = user['names'] | {n for n in [linked_names.get(user['UserID'])] if n}
             for view in (indexed, printed):
                 hit = matcher.find_our_authorship(view, candidate_names=names)
-                theirs = hit and matcher._normalize_orcid(hit['author']['orcid'])
-                if theirs and user['orcids']:
+                if hit and _entry_orcid(hit) and orcid:
                     continue  # same name, different ORCID: two people
                 hits.append(hit)
         for hit in hits:
@@ -183,7 +190,7 @@ def collect(papers, authors_by_paper, users, linked, patterns):
             if i in known:
                 continue
             author = e['author']
-            orcid = matcher._normalize_orcid(author['orcid'])
+            orcid = _entry_orcid(e)
             oa_id = matcher._normalize_openalex_author_id(author['id'])
             ids = {x for x in (orcid, oa_id) if x} or {'name:' + ' '.join(_name_key(author['display_name']))}
             person = {'ids': ids, 'orcids': {orcid} - {''}, 'oa_ids': {oa_id} - {''},

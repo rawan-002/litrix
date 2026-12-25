@@ -31,7 +31,7 @@ its own folder, so it never replaces the full list):
                  links to the paper's last member, other weak links, links
                  without data, then strong ones.
         Evidence     strong / weak / no_data
-        Reason       see REASONS
+        Reason       see REASONS in author_linking.py
         LastMember   yes: this is the paper's only linked member, so an
                      official paper would leave the KPI and department totals
         NoMemberLeftIfWeakRemoved
@@ -79,6 +79,7 @@ from author_affiliation import (  # noqa: E402
 from author_evidence import (  # noqa: E402
     EVIDENCE_VERSION, NO_DATA, STRONG, WEAK, assess, crossref_authors, member_orcid, merge_authors, openalex_authors,
 )
+from author_linking import REASONS  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from kpi_report import fetch_tenant_id  # noqa: E402
 
@@ -86,22 +87,6 @@ setup_utf8_stdout()
 
 CACHE_DIR = os.path.join('reports', 'identifier_links_cache_v2')
 CRITERIA = ['orcid_lookup', 'openalex_author_id', 'scopus_lookup', 'orcid_match', 'openalex_match']
-REASONS = {
-    'printed_orcid': "The member's ORCID is printed on the paper and the name agrees",
-    'hint_name_address': 'Profile identifier, name and printed Al-Baha address agree',
-    'printed_orcid_other_name': "The member's ORCID is printed beside a different name",
-    'printed_orcid_conflict': 'OpenAlex and Crossref give two different printed ORCIDs for this author',
-    'printed_orcid_differs': "The author printed a different ORCID than the member's",
-    'hint_other_unit': 'The printed address names another college, campus or hospital',
-    'hint_not_albaha': 'The printed address is not Al-Baha University',
-    'hint_other_name': 'Only the profile matches: the printed name is different',
-    'name_only': 'Only the name agrees: neither the printed nor the profile identifiers are the member\'s',
-    'nobody_with_this_name': 'Nobody on the paper has this name or identifier',
-    'no_address': 'No printed address to compare',
-    'no_author_list': 'No source has an author list',
-    'member_has_no_name': 'The member has no usable name in Litrix',
-    'lookup_failed': 'A source did not answer (--accept-missing)',
-}
 LINK_FIELDS = [
     'PaperID', 'Title', 'DOI', 'PubYear', 'Verdict', 'UserID', 'Member', 'Evidence', 'Reason', 'ReasonText',
     'LastMember', 'NoMemberLeftIfWeakRemoved', 'OtherMembers', 'PrintedName', 'PrintedAddress', 'AddressStatus',

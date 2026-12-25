@@ -121,6 +121,8 @@ class ProcessResearcherGateTests(unittest.TestCase):
         """Minimal cursor that records every SQL statement executed, so a
         test can assert LastSyncedAt was (or wasn't) ever touched, without
         a real DB connection."""
+        connection = None
+
         def __init__(self):
             self.executed = []
 
@@ -161,8 +163,10 @@ class ProcessResearcherGateTests(unittest.TestCase):
         self.assertEqual(record['pagination_status'], FETCH_FAILED)
         self.assertFalse(self._lastsynced_was_updated(cur))
 
+    @patch('openalex_new_papers.sync_work', return_value={'paper_id': None, 'was_new': True, 'action': 'linked', 'report': None})
+    @patch('openalex_new_papers.author_linking.load_member', return_value={'UserID': 1})
     @patch('openalex_new_papers.openalex_get')
-    def test_8_pagination_complete_with_no_count_gap_proceeds_normally(self, mock_get):
+    def test_8_pagination_complete_with_no_count_gap_proceeds_normally(self, mock_get, _member, _sync):
         mock_get.side_effect = [
             {'works_count': 2},  # authors/{id}
             _page([_work(1), _work(2)], next_cursor=None),  # works, completes in one page
@@ -170,7 +174,7 @@ class ProcessResearcherGateTests(unittest.TestCase):
         cur = self._FakeCursor()
         record = process_researcher(cur, user_id=1, name='X', openalex_id='A1', apply_mode=False)
         self.assertEqual(record['pagination_status'], PAGINATION_COMPLETE)
-        self.assertIn(record['status'], ('dry_run', 'applied'))
+        self.assertIn(record['status'], ('dry_run', 'applied'), record['error'])
         self.assertNotEqual(record['status'], 'suspected_fetch_failure')
 
     @patch('openalex_new_papers.openalex_get')

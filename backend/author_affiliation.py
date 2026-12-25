@@ -45,6 +45,13 @@ def _rows(conn, sql, params):
         return [dict(zip(columns, r)) for r in cur.fetchall()]
 
 
+def main_orcid(user):
+    """The member's ORCID: Users."Orcid_ID", the one an admin edits. The two
+    older copies are used only when it is empty."""
+    return next((o for o in (matcher._normalize_orcid(user.get(k)) for k in ('Orcid_ID', 'ORCID_ID', 'ORCID')) if o),
+                '')
+
+
 def fetch_users(conn, tenant_id=None, user_ids=None):
     """Users rows, active or not and whatever the UserType, of one tenant
     and/or an explicit UserID list. Adds an English display name,
@@ -65,6 +72,7 @@ def fetch_users(conn, tenant_id=None, user_ids=None):
         # English in the output; FullName_Ar above is for matching only.
         u['display'] = resolve_display_name_or_placeholder(
             u['ScholarDisplayName'], u['FirstName'], u['LastName'], u['UserID'])
+        # Every stored copy, for reports. Matching uses main_orcid(u).
         u['orcids'] = {matcher._normalize_orcid(u[k]) for k in ('ORCID_ID', 'Orcid_ID', 'ORCID')} - {''}
         u['name_keys'] = [k for k in (_name_key(n) for n in u['names']) if k]
     return users
@@ -112,7 +120,9 @@ def openalex_entries(authorships, source='openalex'):
     """Trim OpenAlex authorships[] to the fields used here, keeping the
     shape matcher.find_our_authorship() expects. `albaha_institution`:
     OpenAlex itself linked this author to Al-Baha University, even when the
-    printed text is misspelled."""
+    printed text is misspelled. author.orcid is the PROFILE's ORCID, a hint;
+    the one printed on the paper is raw_orcid, kept only when the record has
+    the key at all (older stored ones do not)."""
     entries = []
     for a in authorships or []:
         author = a.get('author') or {}
@@ -121,7 +131,8 @@ def openalex_entries(authorships, source='openalex'):
             continue
         entries.append({
             'author': {'id': author.get('id') or '', 'display_name': name,
-                       'orcid': author.get('orcid') or a.get('raw_orcid') or ''},
+                       'orcid': author.get('orcid') or ''},
+            **({'raw_orcid': a['raw_orcid'] or ''} if 'raw_orcid' in a else {}),
             'raw_author_name': a.get('raw_author_name') or '',
             'raw_affiliation_strings': _raw_strings(a),
             'albaha_institution': any(
@@ -140,7 +151,8 @@ def crossref_entries(message):
         if not name:
             continue
         entries.append({
-            'author': {'id': '', 'display_name': name, 'orcid': a.get('ORCID') or ''},
+            'author': {'id': '', 'display_name': name, 'orcid': ''},
+            'raw_orcid': a.get('ORCID') or '',  # Crossref's ORCID is a printed one
             'raw_author_name': '',
             'raw_affiliation_strings': [x['name'].strip() for x in (a.get('affiliation') or [])
                                         if (x.get('name') or '').strip()],

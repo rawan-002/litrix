@@ -10,8 +10,9 @@ Author data, first source that has affiliation text for every author:
     1. authorships stored on the paper
     2. the newest reports/openalex_albaha_works_*.json cache
     3. free single-work lookups by DOI: OpenAlex, then Crossref
-Answers from 3 are cached in reports/author_identity_cache/, so an
-interrupted run continues where it stopped.
+Answers from 3 are cached in reports/author_identity_cache_v2/, so an
+interrupted run continues where it stopped. The older cache merged the printed
+and the profile ORCID, so it is not read.
 
 Output (reports/author_identity_<date>/):
     members.csv   one row per paper + linked member: PaperID, Title, DOI,
@@ -57,7 +58,7 @@ from kpi_report import fetch_tenant_id  # noqa: E402
 
 setup_utf8_stdout()
 
-CACHE_DIR = os.path.join('reports', 'author_identity_cache')
+CACHE_DIR = os.path.join('reports', 'author_identity_cache_v2')
 FIELDS = [
     'PaperID', 'Title', 'DOI', 'PubYear', 'Verdict', 'UserID', 'Member', 'Status', 'PaperStatus',
     'PrintedName', 'Affiliation', 'Source', 'MatchedBy', 'MiddleInitialConflict', 'PossibleShift', 'Reason',

@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import time
@@ -22,6 +23,8 @@ OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
+import author_linking
+from author_affiliation import OPENALEX_LIST_AUTHOR_CAP
 from non_paper_filter import classify_non_paper_title
 from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
 
@@ -411,9 +414,45 @@ def source_record_id_for_work(w, norm_title):
     return f"title:{norm_title}"
 
 
+def work_doi(w):
+    return (w.get("doi") or "").replace("https://doi.org/", "").lower() or None
+
+
+def find_existing_paper(cur, w):
+    """(PaperID, DOI, JournalID, Abstract, OpenAlexWorkID) of the stored paper
+    this work is, or None.
+
+    Dedup priority: DOI (globally unique) -> OpenAlex Work ID (equally
+    unique, covers works OpenAlex hasn't DOI-matched yet) -> title as a
+    last resort. Title-only matching used to be the ONLY check here -
+    two sources describing the same paper with slightly different title
+    formatting could both insert instead of the second one correctly
+    recognizing the first. A DOI or Work ID match is definitionally the
+    same paper; title match stays as the fallback for works with neither."""
+    title = (w.get("title") or "").strip()
+    doi = work_doi(w)
+    openalex_work_id = (w.get("id") or "").replace("https://openalex.org/", "") or None
+    for value, where, params in (
+            (doi, 'LOWER("DOI") = %s', (doi,)),
+            (openalex_work_id, '"OpenAlexWorkID" = %s', (openalex_work_id,)),
+            (title, '"NormalizedTitle" = %s OR LOWER("Title") = LOWER(%s)', (normalize_title(title), title))):
+        if not value:
+            continue
+        cur.execute('SELECT "PaperID", "DOI", "JournalID", "Abstract", "OpenAlexWorkID" '
+                    f'FROM "ResearchPaper" WHERE {where} LIMIT 1', params)
+        row = cur.fetchone()
+        if row:
+            return row
+    return None
+
+
 def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
-                 source_record_id=None, known_venue_names=None):
+                 source_record_id=None, known_venue_names=None, link_review=None):
     """Insert-or-enrich one OpenAlex-shaped work dict into ResearchPaper.
+
+    link_review: the criteria of a link that needs a person. A NEW paper is
+    then stored with the link-review lock (author_linking.py); a stored one is
+    never locked.
 
     Phase 3.2, Slice 5: tenant_id/import_run_id/source_record_id are
     OPTIONAL keyword-only args -- a hybrid of the Slice 1-4 provenance
@@ -449,7 +488,7 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
         )
 
     norm = normalize_title(title)
-    doi = (w.get("doi") or "").replace("https://doi.org/", "").lower() or None
+    doi = work_doi(w)
     openalex_work_id = (w.get("id") or "").replace("https://openalex.org/", "") or None
     pub_year = w.get("publication_year")
     cited = w.get("cited_by_count") or 0
@@ -465,37 +504,7 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
     )
     source_provider = 'ORCID' if w.get("_orcid_fallback") else 'OpenAlex'
 
-    # Dedup priority: DOI (globally unique) -> OpenAlex Work ID (equally
-    # unique, covers works OpenAlex hasn't DOI-matched yet) -> title as a
-    # last resort. Title-only matching used to be the ONLY check here -
-    # two sources describing the same paper with slightly different title
-    # formatting could both insert instead of the second one correctly
-    # recognizing the first. A DOI or Work ID match is definitionally the
-    # same paper; title match stays as the fallback for works with neither.
-    #
-    # Phase 3.2, Slice 5: also fetches Abstract/OpenAlexWorkID now, so the
-    # "actually filled" provenance rule below can tell CREATED-vs-SKIPPED
-    # apart for those two fields too, not just DOI/JournalID.
-    row = None
-    if doi:
-        cur.execute(
-            'SELECT "PaperID", "DOI", "JournalID", "Abstract", "OpenAlexWorkID" '
-            'FROM "ResearchPaper" WHERE LOWER("DOI") = %s LIMIT 1', (doi,),
-        )
-        row = cur.fetchone()
-    if not row and openalex_work_id:
-        cur.execute(
-            'SELECT "PaperID", "DOI", "JournalID", "Abstract", "OpenAlexWorkID" '
-            'FROM "ResearchPaper" WHERE "OpenAlexWorkID" = %s LIMIT 1', (openalex_work_id,),
-        )
-        row = cur.fetchone()
-    if not row:
-        cur.execute(
-            'SELECT "PaperID", "DOI", "JournalID", "Abstract", "OpenAlexWorkID" '
-            'FROM "ResearchPaper" WHERE "NormalizedTitle" = %s OR LOWER("Title") = LOWER(%s) LIMIT 1',
-            (norm, title),
-        )
-        row = cur.fetchone()
+    row = find_existing_paper(cur, w)
 
     raw_log = {
         "title": title, "authors": authors_str,
@@ -591,13 +600,15 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
                 "TenantID", "Title", "NormalizedTitle", "PubYear", "DOI", "JournalID",
                 "Abstract", "AbstractSource", "OpenAlexWorkID",
                 "Source", "RawData_Log", "ScrapedAt", "IsVerified",
-                "ExcludedReason", "ExcludedAt"
+                "ExcludedReason", "ExcludedAt", "VerificationSource", "VerificationDetails"
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE,
-                    %s, (CASE WHEN %s IS NOT NULL THEN NOW() END))
+                    %s, (CASE WHEN %s IS NOT NULL THEN NOW() END), %s, %s)
             RETURNING "PaperID"
         ''', (tenant_id, title, norm, pub_year, doi, jid, abstract, abstract_source,
-              openalex_work_id, src, Json(raw_log), excluded_reason, excluded_reason))
+              openalex_work_id, src, Json(raw_log), excluded_reason, excluded_reason,
+              'manual-review' if link_review else None,
+              Json(author_linking.link_review_details(link_review)) if link_review else None))
         paper_id = cur.fetchone()[0]
         cur.execute('RELEASE SAVEPOINT sp_paper')
     except psycopg2.errors.UniqueViolation as e:
@@ -661,30 +672,99 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
         return paper_id, True
 
 
-def link_author(cur, user_id, paper_id, criteria, name_raw):
-    cur.execute('''
-        INSERT INTO "Authors" (
-            "UserID", "PaperID", "AuthorOrder",
-            "IsCorrespondingAuthor", "MappingConfidence", "MappingCriteria",
-            "AuthorNameRaw", "Is_Verified"
-        )
-        VALUES (%s, %s, 1, FALSE, 1.0, %s, %s, TRUE)
-        ON CONFLICT ("UserID", "PaperID") DO NOTHING
-    ''', (user_id, paper_id, criteria, name_raw or ''))
+def link_author(cur, user_id, paper_id, criteria, name_raw, author_order=None):
+    """Create one link; author_linking.decide() must have allowed it."""
+    return author_linking.insert_link(cur, user_id, paper_id, criteria, name_raw, author_order)
 
 
-def determine_author_order(work, orcid=None, openalex_author_id=None):
-    target_orcid = normalize_orcid(orcid) if orcid else None
-    target_aid = openalex_author_id
-    for idx, ship in enumerate(work.get("authorships") or [], start=1):
-        a = ship.get("author") or {}
-        a_orcid = normalize_orcid((a.get("orcid") or "").replace("https://orcid.org/", ""))
-        a_id = (a.get("id") or "").replace("https://openalex.org/", "")
-        if target_orcid and a_orcid == target_orcid:
-            return idx, (a.get("display_name") or "")
-        if target_aid and a_id == target_aid:
-            return idx, (a.get("display_name") or "")
-    return 1, ""
+def _authorships(w):
+    """The work's authors. A works LIST stops at 100 authors, so a longer
+    list is read from the single work."""
+    ships = w.get("authorships") or []
+    if len(ships) == OPENALEX_LIST_AUTHOR_CAP and w.get("id"):
+        full = openalex_get(f"works/{w['id'].rsplit('/', 1)[-1]}")
+        ships = (full or {}).get("authorships") or ships
+    return ships
+
+
+def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_run_id=None,
+              source_record_id=None, known_venue_names=frozenset(), link=None):
+    """Store one fetched work and link `member` (author_linking.load_member())
+    to it when the evidence allows. Used by every importer that starts from
+    an ORCID, OpenAlex or Scopus author ID.
+
+    Returns {'paper_id', 'was_new', 'action', 'report'}. `action` is one of
+    author_linking's (linked / already_linked / review / report_only /
+    blocked), or 'skipped' for a work that is not a paper. `report` is the
+    line for the run report, None when there is nothing to tell. was_new is
+    True for a new paper that is not stored too, so read it with `action`.
+    apply=False decides the same way and writes nothing. `link` is the
+    calling module's link_author.
+
+    A new work that may not be stored leaves only a REJECTED
+    PaperImportRecord. That row is a record for people: nothing reads it to
+    skip the work, so the next run judges the work again."""
+    title = (w.get("title") or "").strip()
+    skipped = {'paper_id': None, 'was_new': False, 'action': 'skipped', 'report': None}
+    if not title:
+        return skipped
+    existing = find_existing_paper(cur, w)
+    if not existing and classify_non_paper_title(title, known_venue_names):
+        return skipped
+
+    ships, doi = None, work_doi(w)
+
+    def decide(paper_id):
+        nonlocal ships
+        state = author_linking.paper_state(cur, paper_id) if paper_id else None
+        done = author_linking.settled(state, member['UserID']) if state else None
+        if done:
+            return done
+        if ships is None:
+            ships = _authorships(w)
+        found, failed = author_linking.judge(ships, doi, member)
+        return author_linking.decide(state, member, found, failed)
+
+    decision = decide(existing and existing[0])
+    paper_id, was_new = existing and existing[0], not existing
+    stored = existing or decision.action != author_linking.REPORT
+
+    if apply and stored:
+        lock = criteria if was_new and decision.action == author_linking.REVIEW else None
+        paper_id, created = upsert_work(
+            cur, w, member['UserID'], tenant_id=tenant_id, import_run_id=import_run_id,
+            source_record_id=source_record_id, known_venue_names=known_venue_names, link_review=lock)
+        if not paper_id:
+            return skipped
+        if was_new and not created:  # stored by someone else since we looked
+            decision, was_new = decide(paper_id), False
+        author_linking.apply_decision(cur, paper_id, member['UserID'], decision, criteria, link or link_author)
+    elif apply and import_run_id is not None:
+        cur.execute('''
+            INSERT INTO "PaperImportRecord"
+                ("ImportRunID", "TenantID", "ResearcherID", "SourceRecordID", "OperationType", "ErrorDetails")
+            VALUES (%s, %s, %s, %s, 'REJECTED', %s)
+        ''', (import_run_id, tenant_id, member['UserID'], source_record_id,
+              json.dumps(author_linking.report_line(title, doi, decision), ensure_ascii=False)))
+
+    told = decision.action in (author_linking.REVIEW, author_linking.REPORT, author_linking.BLOCKED)
+    report = {'paper_id': paper_id, 'stored': bool(stored),
+              **author_linking.report_line(title, doi, decision)} if told else None
+    return {'paper_id': paper_id, 'was_new': was_new, 'action': decision.action, 'report': report}
+
+
+def print_link_report(lines):
+    """The works that were not linked, for the run's output."""
+    for action, heading in ((author_linking.REVIEW, 'Sent to Author Reconciliation'),
+                            (author_linking.REPORT, 'Not linked, listed here only'),
+                            (author_linking.BLOCKED, 'Not linked: a person already decided')):
+        mine = [r for r in lines if r['action'] == action]
+        if mine:
+            print(f"\n{heading}: {len(mine)}")
+        for r in mine:
+            where = f"PaperID {r['paper_id']}" if r['paper_id'] else 'not stored'
+            print(f"  [{where}] {r['title'][:90]!r} | {r['reason_text']} | printed: "
+                  f"{r['printed_name'] or '-'} | {(r['printed_address'] or '-')[:120]}")
 
 
 def mode_search(name, affiliation):
@@ -748,8 +828,10 @@ def mode_sync(works, user_id, criteria, orcid=None, openalex_author_id=None,
         )
         known_venue_names = {r[0] for r in cur.fetchall() if r[0]}
 
+        member = author_linking.load_member(conn, user_id, orcid=orcid, openalex_id=openalex_author_id)
         n_new = n_existing = n_linked = n_failed = n_duplicate_in_run = 0
         n_skipped_non_paper = 0
+        report = []
         # In-run dedup (Phase 3.2, Slice 5 -- same reasoning as scholar.py's
         # own seen_source_record_ids): a duplicate work within one fetch
         # must be skipped BEFORE any write, so a second PaperImportRecord
@@ -767,27 +849,25 @@ def mode_sync(works, user_id, criteria, orcid=None, openalex_author_id=None,
 
             try:
                 cur.execute('SAVEPOINT outer_sp')
-                paper_id, was_new = upsert_work(
-                    cur, w, user_id, tenant_id=tenant_id,
+                result = sync_work(
+                    cur, w, member, criteria, tenant_id=tenant_id,
                     import_run_id=import_run_id, source_record_id=source_record_id,
-                    known_venue_names=known_venue_names,
+                    known_venue_names=known_venue_names, link=link_author,
                 )
-                if not paper_id:
+                if result['action'] == 'skipped':
                     cur.execute('ROLLBACK TO SAVEPOINT outer_sp')
                     if classify_non_paper_title(title, known_venue_names):
                         n_skipped_non_paper += 1
                         print(f"  skipped (non-paper record): {title[:80]!r}")
                     continue
-                order, name_raw = determine_author_order(
-                    w, orcid=orcid, openalex_author_id=openalex_author_id
-                )
-                link_author(cur, user_id, paper_id, criteria, name_raw)
                 cur.execute('RELEASE SAVEPOINT outer_sp')
-                if was_new:
+                if result['report']:
+                    report.append(result['report'])
+                if result['paper_id'] and result['was_new']:
                     n_new += 1
-                else:
+                elif result['paper_id']:
                     n_existing += 1
-                n_linked += 1
+                n_linked += result['action'] in (author_linking.LINK, author_linking.ALREADY)
             except Exception as e:
                 try:
                     cur.execute('ROLLBACK TO SAVEPOINT outer_sp')
@@ -808,9 +888,14 @@ def mode_sync(works, user_id, criteria, orcid=None, openalex_author_id=None,
                 conn.commit()
 
         conn.commit()
+        print_link_report(report)
+        count = {a: sum(r['action'] == a for r in report)
+                 for a in (author_linking.REVIEW, author_linking.REPORT, author_linking.BLOCKED)}
         print(f"\nDone — new={n_new} existing={n_existing} linked={n_linked} "
               f"failed={n_failed} duplicate_in_run={n_duplicate_in_run} "
-              f"skipped_non_paper={n_skipped_non_paper}")
+              f"skipped_non_paper={n_skipped_non_paper} "
+              f"to_review={count[author_linking.REVIEW]} report_only={count[author_linking.REPORT]} "
+              f"blocked={count[author_linking.BLOCKED]}")
     finally:
         # Phase 3.2, Slice 5: guaranteed close even on BaseException (e.g.
         # KeyboardInterrupt propagating out of the loop above) -- this

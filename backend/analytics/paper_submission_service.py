@@ -43,6 +43,8 @@ from doi_pipeline.identity_match import (  # noqa: E402
 )
 from doi_pipeline.normalize import normalize_doi, title_token_jaccard  # noqa: E402
 
+import author_linking  # noqa: E402
+
 from . import import_provenance
 from . import paper_metadata_job_queue as job_queue
 from .display_name import FIELD_SEP, RECORD_SEP, decode_linked_user_display_names, resolve_display_name
@@ -427,8 +429,13 @@ def detect_doi_identity_conflict(cur, normalized_doi, fresh_payload):
         reasons.append("no_author_overlap")
 
     cur.execute(
-        'UPDATE "ResearchPaper" SET "VerificationSource" = %s '
-        'WHERE "PaperID" = %s AND COALESCE("VerificationSource", \'\') <> %s',
+        # A paper locked only for link review (author_linking.py) loses that
+        # mark: from here on the lock is this check's, and confirming the
+        # author must not release it.
+        'UPDATE "ResearchPaper" SET "VerificationSource" = %s, '
+        '"VerificationDetails" = NULLIF("VerificationDetails" - \'link_review\'::text, \'{}\'::jsonb) '
+        'WHERE "PaperID" = %s AND (COALESCE("VerificationSource", \'\') <> %s '
+        'OR jsonb_exists("VerificationDetails", \'link_review\'))',
         ["manual-review", existing_paper_id, "manual-review"],
     )
     newly_flagged = cur.rowcount > 0
@@ -1091,6 +1098,7 @@ def _approve_claim(cur, researcher_id, existing_paper_id, claimed_author_id):
     here is purely the race-safe re-validation of THAT row's own
     claimability, not a second already-linked guard."""
     if claimed_author_id is not None:
+        author_linking.keep_unlink_record(cur, claimed_author_id)
         cur.execute(
             'UPDATE "Authors" SET "UserID" = %s, "MappingCriteria" = \'doi_submission_claim\', '
             '"MappingConfidence" = 1.0, "Is_Verified" = TRUE '

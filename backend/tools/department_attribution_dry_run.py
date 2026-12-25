@@ -107,7 +107,7 @@ def fetch_authorship_rows(cur, tenant_id):
                rp."PubYear", rp."AffiliationVerified", rp."DOI",
                rp."RawData_Log"->'authorships' AS authorships_jsonb,
                u."FullName_Ar", u."ScholarDisplayName", u."FirstName", u."LastName",
-               COALESCE(r."ORCID_ID", u."Orcid_ID") AS orcid,
+               COALESCE(NULLIF(TRIM(u."Orcid_ID"), ''), r."ORCID_ID") AS orcid,
                r."OpenAlex_AuthorID" AS openalex_author_id
         FROM "Authors" a
         JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"

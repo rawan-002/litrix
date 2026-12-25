@@ -25,7 +25,8 @@ Printed means printed: the name is `raw_author_name`, the address is
 used. Older stored records have no `raw_orcid` key at all; for those the
 printed ORCID is unknown and the profile ORCID stays a hint.
 
-Pure: no network, no DB. Nothing in production imports this module yet.
+Pure: no network, no DB. author_linking.py turns the result into a link, a
+review item or a report line; nothing else may create a link from it.
 Callers must run author_affiliation.ensure_albaha_detector() first; without
 it every address reads as "not Al-Baha", which is never `strong`.
 """
@@ -34,7 +35,7 @@ from __future__ import annotations
 import re
 
 from author_affiliation import (
-    _ANY_UNIVERSITY_RE, _OTHER_COLLEGE_RE, _OUR_COLLEGE_RE, _name_key, _raw_strings, near_miss,
+    _ANY_UNIVERSITY_RE, _OTHER_COLLEGE_RE, _OUR_COLLEGE_RE, _name_key, _raw_strings, main_orcid, near_miss,
 )
 from author_identity_check import CONFIRMED, _COMPUTING_RE, _entry_status, _names_other_unit, _normalized
 from department_attribution import matcher
@@ -68,8 +69,9 @@ _MAIN_CAMPUS_WORDS = frozenset('main university baha bahah albaha albahah aqiq a
 # ---------------------------------------------------------------------------
 
 def openalex_authors(authorships, source='openalex'):
+    """`position` is the author's 1-based place in the source's own list."""
     authors = []
-    for a in authorships or []:
+    for position, a in enumerate(authorships or [], 1):
         profile = a.get('author') or {}
         printed = (a.get('raw_author_name') or '').strip()
         if not printed and not profile.get('display_name'):
@@ -82,6 +84,7 @@ def openalex_authors(authorships, source='openalex'):
             'profile_orcid': matcher._normalize_orcid(profile.get('orcid')),
             'openalex_id': matcher._normalize_openalex_author_id(profile.get('id')),
             'affiliations': _raw_strings(a),
+            'position': position,
             'source': source,
         })
     return authors
@@ -89,7 +92,7 @@ def openalex_authors(authorships, source='openalex'):
 
 def crossref_authors(message):
     authors = []
-    for a in (message or {}).get('author') or []:
+    for position, a in enumerate((message or {}).get('author') or [], 1):
         name = ' '.join(p for p in (a.get('given'), a.get('family')) if p).strip() or a.get('name') or ''
         if not name:
             continue
@@ -100,6 +103,7 @@ def crossref_authors(message):
             'profile_orcid': '',
             'openalex_id': '',
             'affiliations': [x['name'].strip() for x in a.get('affiliation') or [] if (x.get('name') or '').strip()],
+            'position': position,
             'source': 'crossref',
         })
     return authors
@@ -144,10 +148,8 @@ def merge_authors(openalex, crossref):
 # ---------------------------------------------------------------------------
 
 def member_orcid(user):
-    """The member's ORCID: Users."Orcid_ID", the one an admin edits. The two
-    older copies are used only when it is empty."""
-    return next((o for o in (matcher._normalize_orcid(user.get(k)) for k in ('Orcid_ID', 'ORCID_ID', 'ORCID')) if o),
-                '')
+    """The member's one ORCID, see author_affiliation.main_orcid()."""
+    return main_orcid(user)
 
 
 def _names_other_place(part):

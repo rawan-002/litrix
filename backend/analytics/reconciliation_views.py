@@ -1,214 +1,331 @@
 """
 Admin author-reconciliation endpoints — the page where an admin works
-through low-confidence co-author matches one at a time.
+through author matches that were not strong enough to link automatically
+(author_linking.py), one at a time.
 
-    GET  /api/admin/author-review-queue/             → list pending items
-    POST /api/admin/author-review-queue/<id>/decide/ → CONFIRM / REJECT / SKIP
+    GET  /api/admin/author-review-queue/                        → list items
+    GET  /api/admin/author-review-queue/stats/                  → counters
+    POST /api/admin/author-review-queue/<id>/decide/            → CONFIRM / REJECT / SKIP
+    POST /api/admin/author-review-queue/unlinked/<id>/confirm/  → link again a
+         member who was unlinked by hand (<id> is the "Authors" row)
 
-Permissions reuse manage_users (author linkage is a user-data integrity
-operation; Admin and Dean already hold it). Each decision is one atomic
-transaction — flip the queue row, on CONFIRM insert into Authors with
-MappingCriteria='admin_reconcile', and write the AuditLog — so a failure
-mid-way lands nothing. The list is paged (default 50/req).
+Admin only (user_type = 'Admin'), and only papers and members of the admin's
+own tenant. Papers excluded as 'wrong_author' are included, because a
+suggestion may be about their real author; papers excluded for any other
+reason are not shown and cannot be decided.
+
+Every check runs before the first write: returning a Response inside
+transaction.atomic() COMMITS, so nothing may be written before a refusal.
 """
-import json
-
 from django.db import connection, transaction
 from rest_framework import status as http
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+import author_linking
 from accounts.views import audit
 
+_VISIBLE = 'rp."TenantID" = %s AND (rp."ExcludedReason" IS NULL OR rp."ExcludedReason" = \'wrong_author\')'
 
-# Permission helper (mirrors the campaign_views convention).
-def _can_reconcile(user) -> bool:
-    return user.is_authenticated and (
-        user.has_litrix_perm('manage_users')
-        or user.user_type == 'Admin'
-    )
+# "Authors" rows whose member was unlinked by hand: who it was is in the text.
+_UNLINKED_USER = '''substring(a."MappingCriteria" from '^unlinked_.*_was_user_([0-9]+)$')'''
+
+# Suggestions written by the matching used before author_linking.py.
+_OLD_REASONS = {
+    'orcid_match': "An online profile with the member's ORCID lists this paper",
+    'openalex_match': "The member's OpenAlex profile lists this paper",
+    'name_albaha_match': 'Only the name and an Al-Baha address agree',
+    'fuzzy_name_match': 'Only a similar name',
+}
+
+# What a person may still change. CONFIRMED is final here.
+_ALLOWED = {
+    'PENDING': ('CONFIRMED', 'REJECTED', 'SKIPPED'),
+    'SKIPPED': ('CONFIRMED', 'REJECTED'),
+    'REJECTED': ('CONFIRMED',),
+}
+
+
+def _is_admin(user) -> bool:
+    return user.is_authenticated and user.user_type == 'Admin'
+
+
+def _denied():
+    return Response({'error': 'permission_denied'}, status=http.HTTP_403_FORBIDDEN)
+
+
+_MEMBER_COLUMNS = '''
+    COALESCE(NULLIF(u."ScholarDisplayName", ''),
+             NULLIF(TRIM(CONCAT(u."FirstName", ' ', u."LastName")), ''), u."FullName_Ar") AS member,
+    (SELECT d."DepartmentName" FROM "Works_In" w JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
+     WHERE w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
+     ORDER BY w."StartDate" DESC NULLS LAST, w."DepartmentID" LIMIT 1) AS department
+'''
+
+
+def _rows(cur, sql, params):
+    cur.execute(sql, params)
+    columns = [c[0] for c in cur.description]
+    return [dict(zip(columns, r)) for r in cur.fetchall()]
+
+
+def _item(r):
+    reason = r['reason']
+    return {
+        'reviewId':            r.get('review_id'),
+        'authorLinkId':        r.get('author_link_id'),
+        'paperId':             r['paper_id'],
+        'paperTitle':          r['title'] or '',
+        'doi':                 r['doi'],
+        'pubYear':             r['pub_year'],
+        # Only what is printed on the paper. Empty means there is none; the
+        # member's own name is never shown in its place.
+        'scrapedName':         (r['printed_name'] or '').strip() or None,
+        'scrapedAffiliation':  r['printed_address'],
+        'hasAuthorList':       reason != 'no_author_list',
+        'suggestedUserId':     r['user_id'],
+        'suggestedName':       (r['member'] or '').strip() or None,
+        'suggestedDepartment': r['department'],
+        'suggestedCriteria':   reason,
+        'reason':              author_linking.REASONS.get(reason) or _OLD_REASONS.get(reason) or reason,
+        'excludedAsWrongAuthor': r['excluded'] == author_linking.WRONG_AUTHOR,
+        'status':              r['status'],
+        'createdAt':           r['created_at'].isoformat() if r['created_at'] else None,
+    }
 
 
 # GET /api/admin/author-review-queue/
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def review_queue_list(request):
-    if not _can_reconcile(request.user):
-        return Response({'error': 'permission_denied'}, status=http.HTTP_403_FORBIDDEN)
+    if not _is_admin(request.user):
+        return _denied()
 
     status_filter = request.GET.get('status', 'PENDING').upper()
     if status_filter not in ('PENDING', 'CONFIRMED', 'REJECTED', 'SKIPPED', 'ALL'):
         return Response({'error': 'invalid_status'}, status=http.HTTP_400_BAD_REQUEST)
 
     try:
-        limit = min(int(request.GET.get('limit', 50)), 200)
+        limit = max(1, min(int(request.GET.get('limit', 50)), 200))
     except ValueError:
         limit = 50
 
-    where = 'WHERE rp."TenantID" = %s AND rp."ExcludedReason" IS NULL'
-    params = [request.user.tenant_id]
-    if status_filter != 'ALL':
-        where += ' AND q."Status" = %s'
-        params.append(status_filter)
-
+    tenant_id = request.user.tenant_id
     with connection.cursor() as cur:
-        cur.execute(f'''
-            SELECT
-                q."ReviewID",
-                q."PaperID",
-                rp."Title",
-                q."ScrapedName",
-                q."ScrapedAffiliation",
-                q."SuggestedUserID",
-                CONCAT(u."FirstName", ' ', u."LastName") AS suggested_name_en,
-                u."FullName_Ar"                          AS suggested_name_ar,
-                d."DepartmentName"                       AS suggested_department,
-                q."SuggestedConfidence",
-                q."SuggestedCriteria",
-                q."Status",
-                q."CreatedAt"
+        rows = _rows(cur, f'''
+            SELECT q."ReviewID" AS review_id, q."PaperID" AS paper_id, rp."Title" AS title, rp."DOI" AS doi,
+                   rp."PubYear" AS pub_year, rp."ExcludedReason" AS excluded, q."ScrapedName" AS printed_name,
+                   q."ScrapedAffiliation" AS printed_address, u."UserID" AS user_id,
+                   q."SuggestedCriteria" AS reason, q."Status" AS status, q."CreatedAt" AS created_at,
+                   {_MEMBER_COLUMNS}
             FROM "AuthorReviewQueue" q
-            JOIN "ResearchPaper" rp      ON rp."PaperID"  = q."PaperID"
-            LEFT JOIN "Users" u          ON u."UserID"    = q."SuggestedUserID"
-            LEFT JOIN "Works_In" w       ON w."UserID"    = q."SuggestedUserID"
-                                          AND w."IsCurrentPosition" = TRUE
-            LEFT JOIN "Department" d     ON d."DepartmentID" = w."DepartmentID"
-            {where}
-            ORDER BY q."SuggestedConfidence" DESC, q."CreatedAt" DESC
+            JOIN "ResearchPaper" rp ON rp."PaperID" = q."PaperID"
+            LEFT JOIN "Users" u     ON u."UserID" = q."SuggestedUserID" AND u."TenantID" = rp."TenantID"
+            WHERE {_VISIBLE} AND (%s = 'ALL' OR q."Status" = %s)
+            ORDER BY q."CreatedAt" DESC, q."ReviewID" DESC
             LIMIT %s
-        ''', params + [limit])
-        rows = cur.fetchall()
+        ''', [tenant_id, status_filter, status_filter, limit])
+        if status_filter in ('REJECTED', 'ALL'):
+            rows += _rows(cur, f'''
+                SELECT a."AuthorLinkID" AS author_link_id, a."PaperID" AS paper_id, rp."Title" AS title,
+                       rp."DOI" AS doi, rp."PubYear" AS pub_year, rp."ExcludedReason" AS excluded,
+                       a."AuthorNameRaw" AS printed_name, a."AffiliationRaw" AS printed_address,
+                       u."UserID" AS user_id, 'unlinked_by_hand' AS reason, 'UNLINKED' AS status,
+                       NULL::timestamptz AS created_at, {_MEMBER_COLUMNS}
+                FROM "Authors" a
+                JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+                JOIN "Users" u ON u."UserID"::text = {_UNLINKED_USER} AND u."TenantID" = rp."TenantID"
+                WHERE {_VISIBLE} AND a."UserID" IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM "Authors" l
+                                  WHERE l."PaperID" = a."PaperID" AND l."UserID" = u."UserID")
+                  AND NOT EXISTS (SELECT 1 FROM "AuthorReviewQueue" q
+                                  WHERE q."PaperID" = a."PaperID" AND q."SuggestedUserID" = u."UserID")
+                ORDER BY a."AuthorLinkID" DESC
+                LIMIT %s
+            ''', [tenant_id, limit])
+    return Response([_item(r) for r in rows])
 
-    items = [
-        {
-            'reviewId':             r[0],
-            'paperId':              r[1],
-            'paperTitle':           r[2] or '',
-            'scrapedName':          r[3],
-            'scrapedAffiliation':   r[4],
-            'suggestedUserId':      r[5],
-            'suggestedName':        (r[7] or r[6] or '').strip() or None,
-            'suggestedDepartment':  r[8],
-            'suggestedConfidence':  float(r[9]) if r[9] is not None else 0.0,
-            'suggestedCriteria':    r[10],
-            'status':               r[11],
-            'createdAt':            r[12].isoformat() if r[12] else None,
-        }
-        for r in rows
-    ]
-    return Response(items)
+
+# ---------------------------------------------------------------------------
+# Decisions
+# ---------------------------------------------------------------------------
+
+def _member_in_tenant(cur, user_id, tenant_id):
+    cur.execute('SELECT 1 FROM "Users" WHERE "UserID" = %s AND "TenantID" = %s', [user_id, tenant_id])
+    return cur.fetchone() is not None
+
+
+def _link_member(cur, paper_id, user_id, printed_name):
+    """The person's decision to link. The caller has locked the paper and made
+    every check. Returns what happens to the paper's verification:
+    'will_verify', 'needs_manual_review' (another lock is on the paper and
+    stays), or 'unchanged' (the paper already has a verdict)."""
+    # The member's own unlinked row comes back to life, so the author is not
+    # listed twice.
+    cur.execute(f'''
+        UPDATE "Authors" SET "UserID" = %s, "MappingConfidence" = 1.0, "MappingCriteria" = 'admin_reconcile',
+                             "Is_Verified" = TRUE
+        WHERE "AuthorLinkID" = (SELECT a."AuthorLinkID" FROM "Authors" a
+                                WHERE a."PaperID" = %s AND a."UserID" IS NULL AND {_UNLINKED_USER} = %s
+                                ORDER BY a."AuthorLinkID" LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM "Authors" l WHERE l."PaperID" = %s AND l."UserID" = %s)
+    ''', [user_id, paper_id, str(user_id), paper_id, user_id])
+    if cur.rowcount == 0:
+        cur.execute('''
+            INSERT INTO "Authors" (
+                "UserID", "PaperID", "AuthorOrder", "IsCorrespondingAuthor",
+                "MappingConfidence", "MappingCriteria", "AuthorNameRaw", "Is_Verified"
+            )
+            VALUES (%s, %s, NULL, FALSE, 1.0, 'admin_reconcile', %s, TRUE)
+            ON CONFLICT ("UserID", "PaperID") DO UPDATE
+            SET "MappingConfidence" = GREATEST("Authors"."MappingConfidence", EXCLUDED."MappingConfidence"),
+                "MappingCriteria"   = 'admin_reconcile',
+                "Is_Verified"       = TRUE
+        ''', [user_id, paper_id, printed_name or ''])
+
+    cur.execute('''UPDATE "ResearchPaper" SET "ExcludedReason" = NULL, "ExcludedAt" = NULL
+                   WHERE "PaperID" = %s AND "ExcludedReason" = 'wrong_author\'''', [paper_id])
+
+    cur.execute('SELECT "AffiliationVerified", "VerificationSource" FROM "ResearchPaper" WHERE "PaperID" = %s',
+                [paper_id])
+    verified, source = cur.fetchone()
+    if verified is not None:
+        return 'unchanged'
+    if source == 'manual-review':
+        return 'will_verify' if author_linking.release_link_review_lock(cur, paper_id) else 'needs_manual_review'
+    cur.execute('UPDATE "ResearchPaper" SET "VerificationSource" = NULL WHERE "PaperID" = %s', [paper_id])
+    return 'will_verify'
+
+
+def _exclude_if_nobody_linked(cur, paper_id):
+    cur.execute('''
+        UPDATE "ResearchPaper" rp SET "ExcludedReason" = 'wrong_author', "ExcludedAt" = NOW()
+        WHERE rp."PaperID" = %s AND rp."ExcludedReason" IS NULL
+          AND NOT EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID" AND a."UserID" IS NOT NULL)
+    ''', [paper_id])
+    return cur.rowcount == 1
 
 
 # POST /api/admin/author-review-queue/<id>/decide/
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def review_queue_decide(request, review_id: int):
-    if not _can_reconcile(request.user):
-        return Response({'error': 'permission_denied'}, status=http.HTTP_403_FORBIDDEN)
+    if not _is_admin(request.user):
+        return _denied()
 
-    decision = (request.data.get('decision') or '').upper()
+    decision = str(request.data.get('decision') or '').upper()
     if decision not in ('CONFIRMED', 'REJECTED', 'SKIPPED'):
         return Response({'error': 'invalid_decision'}, status=http.HTTP_400_BAD_REQUEST)
-
-    notes = (request.data.get('notes') or '').strip() or None
+    notes = str(request.data.get('notes') or '').strip() or None
+    tenant_id = request.user.tenant_id
 
     with transaction.atomic():
         with connection.cursor() as cur:
-            cur.execute('''
-                SELECT q."ReviewID", q."PaperID", q."ScrapedName",
-                       q."SuggestedUserID", q."SuggestedConfidence",
-                       q."Status"
+            cur.execute(f'''
+                SELECT q."PaperID", q."ScrapedName", q."SuggestedUserID", q."Status", q."SuggestedCriteria"
                 FROM "AuthorReviewQueue" q
                 JOIN "ResearchPaper" rp ON rp."PaperID" = q."PaperID"
-                WHERE q."ReviewID" = %s
-                  AND rp."TenantID" = %s
-                  AND rp."ExcludedReason" IS NULL
-                FOR UPDATE OF q
-            ''', (review_id, request.user.tenant_id))
+                WHERE {_VISIBLE} AND q."ReviewID" = %s
+                FOR UPDATE OF q, rp
+            ''', (tenant_id, review_id))
             row = cur.fetchone()
             if not row:
                 return Response({'error': 'not_found'}, status=http.HTTP_404_NOT_FOUND)
+            paper_id, printed_name, user_id, current_status, reason = row
+            if decision not in _ALLOWED.get(current_status, ()):
+                return Response({'error': 'already_decided', 'currentStatus': current_status},
+                                status=http.HTTP_409_CONFLICT)
+            if decision == 'CONFIRMED' and not (user_id and _member_in_tenant(cur, user_id, tenant_id)):
+                return Response({'error': 'no_suggested_user'}, status=http.HTTP_400_BAD_REQUEST)
 
-            (_rid, paper_id, scraped_name, suggested_user_id,
-             suggested_confidence, current_status) = row
-
-            if current_status != 'PENDING':
-                return Response(
-                    {'error': 'already_decided', 'currentStatus': current_status},
-                    status=http.HTTP_409_CONFLICT,
-                )
-
-            # Update the queue row.
+            # Every check passed: write.
             cur.execute('''
                 UPDATE "AuthorReviewQueue"
-                SET "Status"           = %s,
-                    "ReviewedByUserID" = %s,
-                    "ReviewedAt"       = NOW(),
-                    "ReviewerNotes"    = %s
+                SET "Status" = %s, "ReviewedByUserID" = %s, "ReviewedAt" = NOW(), "ReviewerNotes" = %s
                 WHERE "ReviewID" = %s
             ''', (decision, request.user.user_id, notes, review_id))
-
-            # On CONFIRMED, write the link into Authors — the admin decision
-            # is the authoritative criteria and gets full confidence.
-            if decision == 'CONFIRMED':
-                if not suggested_user_id:
-                    return Response(
-                        {'error': 'no_suggested_user'},
-                        status=http.HTTP_400_BAD_REQUEST,
-                    )
-                cur.execute('''
-                    INSERT INTO "Authors" (
-                        "UserID", "PaperID", "AuthorOrder",
-                        "IsCorrespondingAuthor",
-                        "MappingConfidence", "MappingCriteria",
-                        "AuthorNameRaw", "Is_Verified"
-                    )
-                    VALUES (%s, %s, NULL, FALSE, 1.0, 'admin_reconcile', %s, TRUE)
-                    ON CONFLICT ("UserID", "PaperID") DO UPDATE
-                    SET "MappingConfidence" = GREATEST(
-                            "Authors"."MappingConfidence", EXCLUDED."MappingConfidence"
-                        ),
-                        "MappingCriteria"   = 'admin_reconcile',
-                        "Is_Verified"       = TRUE
-                ''', (suggested_user_id, paper_id, scraped_name))
+            verification = _link_member(cur, paper_id, user_id, printed_name) if decision == 'CONFIRMED' else None
+            excluded = decision == 'REJECTED' and _exclude_if_nobody_linked(cur, paper_id)
 
         # Audit outside the cursor block — audit() opens its own cursor.
         audit(
             user_id=request.user.user_id,
-            tenant_id=getattr(request.user, 'tenant_id', 1),
+            tenant_id=tenant_id,
             action=f'author_review.{decision.lower()}',
             target_type='AuthorReviewQueue',
             target_id=review_id,
             metadata={
-                'paperId':             paper_id,
-                'scrapedName':         scraped_name,
-                'suggestedUserId':     suggested_user_id,
-                'suggestedConfidence': float(suggested_confidence)
-                                        if suggested_confidence is not None else None,
-                'notes':               notes,
+                'paperId':         paper_id,
+                'scrapedName':     printed_name,
+                'suggestedUserId': user_id,
+                'reason':          reason,
+                'previousStatus':  current_status,
+                'verification':    verification,
+                'paperExcluded':   excluded,
+                'notes':           notes,
             },
             request=request,
         )
 
-    return Response({'ok': True, 'reviewId': review_id, 'status': decision})
+    return Response({'ok': True, 'reviewId': review_id, 'status': decision,
+                     'verification': verification, 'paperExcluded': excluded})
+
+
+# POST /api/admin/author-review-queue/unlinked/<id>/confirm/
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def review_unlinked_confirm(request, author_link_id: int):
+    """Undo an unlink made by hand. Only a person can: every script skips
+    these members (author_linking.py)."""
+    if not _is_admin(request.user):
+        return _denied()
+    tenant_id = request.user.tenant_id
+
+    with transaction.atomic():
+        with connection.cursor() as cur:
+            cur.execute(f'''
+                SELECT a."PaperID", a."AuthorNameRaw", u."UserID"
+                FROM "Authors" a
+                JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+                JOIN "Users" u ON u."UserID"::text = {_UNLINKED_USER} AND u."TenantID" = rp."TenantID"
+                WHERE {_VISIBLE} AND a."AuthorLinkID" = %s AND a."UserID" IS NULL
+                FOR UPDATE OF a, rp
+            ''', (tenant_id, author_link_id))
+            row = cur.fetchone()
+            if not row:
+                return Response({'error': 'not_found'}, status=http.HTTP_404_NOT_FOUND)
+            paper_id, printed_name, user_id = row
+            verification = _link_member(cur, paper_id, user_id, printed_name)
+
+        audit(
+            user_id=request.user.user_id,
+            tenant_id=tenant_id,
+            action='author_review.relinked',
+            target_type='ResearchPaper',
+            target_id=paper_id,
+            metadata={'paperId': paper_id, 'authorLinkId': author_link_id, 'userId': user_id,
+                      'verification': verification},
+            request=request,
+        )
+
+    return Response({'ok': True, 'status': 'CONFIRMED', 'verification': verification, 'paperExcluded': False})
 
 
 # GET /api/admin/author-review-queue/stats/
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def review_queue_stats(request):
-    """Cheap counters for the header / nav badge."""
-    if not _can_reconcile(request.user):
-        return Response({'error': 'permission_denied'}, status=http.HTTP_403_FORBIDDEN)
+    """Cheap counters for the page's tabs."""
+    if not _is_admin(request.user):
+        return _denied()
 
     with connection.cursor() as cur:
-        cur.execute('''
+        cur.execute(f'''
             SELECT q."Status", COUNT(*)
             FROM "AuthorReviewQueue" q
             JOIN "ResearchPaper" rp ON rp."PaperID" = q."PaperID"
-            WHERE rp."TenantID" = %s
-              AND rp."ExcludedReason" IS NULL
+            WHERE {_VISIBLE}
             GROUP BY q."Status"
         ''', [request.user.tenant_id])
         by_status = {r[0]: r[1] for r in cur.fetchall()}

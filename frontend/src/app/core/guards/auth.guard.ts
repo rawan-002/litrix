@@ -35,6 +35,18 @@ export const permissionGuard = (...required: string[]): CanActivateFn => {
 };
 
 
+/** For pages whose API checks user_type = 'Admin' instead of a permission. */
+export const adminGuard: CanActivateFn = () => {
+  const auth = inject(AuthService);
+  const router = inject(Router);
+
+  if (!auth.isAuthenticated()) {
+    return router.createUrlTree(['/welcome']);
+  }
+  return auth.user()?.user_type === 'Admin' ? true : router.createUrlTree(['/forbidden']);
+};
+
+
 export const guestGuard: CanActivateFn = () => {
   const auth = inject(AuthService);
   const router = inject(Router);

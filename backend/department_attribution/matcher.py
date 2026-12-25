@@ -279,6 +279,10 @@ def find_our_authorship(authorships, orcid=None, openalex_author_id=None, candid
       (b) that one authorship's own raw_affiliation_strings passes
           detect_albaha_in_text() -- a same-named author at a different
           institution must never be attributed to us.
+    The ORCID printed on the paper (`raw_orcid`) comes before the one on
+    the OpenAlex profile (`author.orcid`), and an author who printed a
+    different ORCID than `orcid` is never matched by a profile identifier.
+
     Every accepted match is tagged basis='orcid'/'openalex_id'/'name' in
     the returned dict so a caller (e.g. the dry-run report) can list
     name-based matches separately for review, per instruction.
@@ -291,16 +295,20 @@ def find_our_authorship(authorships, orcid=None, openalex_author_id=None, candid
     if not authorships:
         return None
 
-    if orcid:
-        target = _normalize_orcid(orcid)
+    target_orcid = _normalize_orcid(orcid)
+    by_profile = authorships
+    if target_orcid:
         for a in authorships:
-            author_orcid = _normalize_orcid((a.get('author') or {}).get('orcid') or '')
-            if author_orcid and author_orcid == target:
+            if _normalize_orcid(a.get('raw_orcid')) == target_orcid:
+                return {**a, 'basis': 'orcid'}
+        by_profile = [a for a in authorships if not _normalize_orcid(a.get('raw_orcid'))]
+        for a in by_profile:
+            if _normalize_orcid((a.get('author') or {}).get('orcid')) == target_orcid:
                 return {**a, 'basis': 'orcid'}
 
     if openalex_author_id:
         target = _normalize_openalex_author_id(openalex_author_id)
-        for a in authorships:
+        for a in by_profile:
             author_id = _normalize_openalex_author_id((a.get('author') or {}).get('id') or '')
             if author_id and author_id == target:
                 return {**a, 'basis': 'openalex_id'}
