@@ -24,6 +24,7 @@ import { CitationsChartComponent } from
   '../citations-chart/citations-chart.component';
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 import { WosBreakdownComponent } from '../../shared/wos-breakdown/wos-breakdown.component';
+import { QuartileBreakdownComponent } from '../../shared/quartile-breakdown/quartile-breakdown.component';
 
 interface DonutSlice {
   label: string;
@@ -37,7 +38,7 @@ interface DonutSlice {
 @Component({
   selector: 'app-overview-dashboard',
   standalone: true,
-  imports: [WosBadgeComponent, WosBreakdownComponent, CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
+  imports: [WosBadgeComponent, WosBreakdownComponent, QuartileBreakdownComponent, CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
   templateUrl: './overview-dashboard.component.html',
 })
 export class OverviewDashboardComponent implements OnInit {
@@ -169,6 +170,15 @@ export class OverviewDashboardComponent implements OnInit {
       // per department), so carry the institution value through the dept filter.
       pending_review:     d.totals.pending_review ?? 0,
     };
+  });
+
+  /** Papers with a SCImago quartile: the same numbers as the Q1-Q4 slices of the quartile donut. */
+  readonly scimagoRanked = computed(() => {
+    const t = this.filteredTotals();
+    const quartiles = {
+      Q1: t.q1_papers || 0, Q2: t.q2_papers || 0, Q3: t.q3_papers || 0, Q4: t.q4_papers || 0,
+    };
+    return { quartiles, total: quartiles.Q1 + quartiles.Q2 + quartiles.Q3 + quartiles.Q4 };
   });
 
   /** Top researchers filtered by selected dept (matched on dept name). */

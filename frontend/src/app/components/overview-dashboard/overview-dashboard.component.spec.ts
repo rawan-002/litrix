@@ -1,4 +1,4 @@
-import { TestBed } from '@angular/core/testing';
+import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { provideRouter } from '@angular/router';
@@ -80,5 +80,85 @@ describe('OverviewDashboardComponent Web of Science', () => {
     expect(modal.querySelector('select')!.selectedOptions[0].textContent).toBe('Unranked');
     expect(modal.querySelector('li')!.textContent).toContain('Unranked');
     expect(modal.textContent).not.toContain('Unindexed');
+  });
+});
+
+describe('OverviewDashboardComponent SCImago Ranked', () => {
+  const RANKED = {
+    ...PAYLOAD,
+    totals: { ...PAYLOAD.totals, papers: 4000, q1_papers: 1200, q2_papers: 300, q3_papers: 0, q4_papers: 45 },
+    departments: [{ ...DEPT, total_q1_papers: 5, total_q2_papers: 0, total_q3_papers: 3, total_q4_papers: 2 }],
+  };
+  const YEAR_2025 = {
+    ...RANKED,
+    totals: { ...RANKED.totals, papers: 50, q1_papers: 7, q2_papers: 0, q3_papers: 0, q4_papers: 4 },
+    departments: [{ ...RANKED.departments[0], total_q1_papers: 0, total_q3_papers: 1 }],
+  };
+  let http: HttpTestingController;
+
+  function flush(fixture: ComponentFixture<OverviewDashboardComponent>, payload: object) {
+    http.match(r => r.url.endsWith('/stats/overview/')).filter(r => !r.cancelled).forEach(r => r.flush(payload));
+    fixture.detectChanges();
+  }
+
+  function open() {
+    TestBed.configureTestingModule({
+      imports: [OverviewDashboardComponent],
+      providers: [
+        provideHttpClient(), provideHttpClientTesting(), provideRouter([]),
+        { provide: AuthService, useValue: { hasPermission: () => true, user: () => null } },
+      ],
+    });
+    http = TestBed.inject(HttpTestingController);
+    const fixture = TestBed.createComponent(OverviewDashboardComponent);
+    fixture.detectChanges();
+    flush(fixture, RANKED);
+    return fixture;
+  }
+
+  /** Number and breakdown of every SCImago Ranked card and tile on the page. */
+  const ranked = (el: HTMLElement) =>
+    [...el.querySelectorAll('app-quartile-breakdown')].map(b => ({
+      title: b.parentElement!.getAttribute('title'),
+      label: b.parentElement!.children[0].textContent!.trim(),
+      total: b.parentElement!.children[1].textContent!.trim(),
+      parts: [...b.querySelectorAll('span')].map(s => s.textContent),
+    }));
+  const card = (total: string, parts: string[]) =>
+    ({ title: 'Journal papers with a SCImago quartile', label: 'SCImago Ranked', total, parts });
+
+  function expectSameAsDonut(c: OverviewDashboardComponent) {
+    const slices = c.chartQuartile()!.slices.filter(s => s.label !== 'Unranked');
+    expect(c.scimagoRanked().total).toBe(slices.reduce((sum, s) => sum + s.value, 0));
+    expect(Object.entries(c.scimagoRanked().quartiles).filter(([, n]) => n > 0))
+      .toEqual(slices.map(s => [s.label, s.value]));
+  }
+
+  it('shows Q1+Q2+Q3+Q4 and leaves out a quartile with no papers', () => {
+    const fixture = open();
+    expect(ranked(fixture.nativeElement)).toEqual([card('1,545', ['Q1 1,200', 'Q2 300', 'Q4 45'])]);
+    expectSameAsDonut(fixture.componentInstance);
+  });
+
+  it('follows the department filter in the card and in Department Focus', () => {
+    const fixture = open();
+    fixture.componentInstance.setDepartment(5);
+    fixture.detectChanges();
+    const expected = card('10', ['Q1 5', 'Q3 3', 'Q4 2']);
+    expect(ranked(fixture.nativeElement)).toEqual([expected, expected]);
+    expect(fixture.nativeElement.textContent).not.toContain('Scopus');
+    expectSameAsDonut(fixture.componentInstance);
+  });
+
+  it('follows the year filter, alone and with a department', () => {
+    const fixture = open();
+    fixture.componentInstance.toggleYear(2025);
+    flush(fixture, YEAR_2025);
+    expect(ranked(fixture.nativeElement)).toEqual([card('11', ['Q1 7', 'Q4 4'])]);
+    expectSameAsDonut(fixture.componentInstance);
+    fixture.componentInstance.setDepartment(5);
+    fixture.detectChanges();
+    expect(ranked(fixture.nativeElement)[0]).toEqual(card('3', ['Q3 1', 'Q4 2']));
+    expectSameAsDonut(fixture.componentInstance);
   });
 });

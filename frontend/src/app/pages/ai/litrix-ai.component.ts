@@ -111,7 +111,7 @@ export class LitrixAiComponent {
     'Who are the top-cited researchers in Computer Science?',
     'Show me all Q1 journal papers',
     "What's the publication trend over the last 5 years?",
-    'Which department has the most Scopus-indexed papers?',
+    'Which department has the most Q1 papers?',
     'How many books and book chapters do we have?',
   ];
   readonly showSuggestions = computed(() =>

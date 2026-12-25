@@ -147,7 +147,7 @@
     </header>
 
     <!-- KPI cards - values reflect the active department filter. -->
-    <section class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-6 mb-8">
+    <section class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6">
       <div class="bg-white rounded-apple shadow-card p-6">
         <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Researchers</div>
         <div class="text-5xl font-semibold text-ink-700">{{ fmt(filteredTotals().researchers) }}</div>
@@ -167,6 +167,16 @@
         <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Citations</div>
         <div class="text-5xl font-semibold text-accent">{{ fmt(filteredTotals().citations) }}</div>
         <div class="text-ink-400 text-sm mt-2">avg h-index: {{ filteredTotals().avg_h_index | number:'1.1-1' }}</div>
+      </div>
+
+    </section>
+
+    <!-- Index cards. A paper can be in both, so the two numbers are never added together. -->
+    <section class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+      <div class="bg-white rounded-apple shadow-card p-6" title="Journal papers with a SCImago quartile">
+        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">SCImago Ranked</div>
+        <div class="text-5xl font-semibold text-ink-700">{{ fmt(scimagoRanked().total) }}</div>
+        <app-quartile-breakdown class="block mt-2" [counts]="scimagoRanked().quartiles" />
       </div>
 
       <div class="bg-white rounded-apple shadow-card p-6">
@@ -410,11 +420,12 @@
                   {{ fmt(dept.total_q1_papers) }}
                 </div>
               </div>
-              <div class="rounded-xl bg-ink-50 p-3">
-                <div class="text-[10px] uppercase tracking-widest text-ink-500">Scopus</div>
+              <div class="rounded-xl bg-ink-50 p-3" title="Journal papers with a SCImago quartile">
+                <div class="text-[10px] uppercase tracking-widest text-ink-500">SCImago Ranked</div>
                 <div class="text-2xl font-bold text-ink-900 mt-0.5">
-                  {{ fmt(dept.total_scopus_papers) }}
+                  {{ fmt(scimagoRanked().total) }}
                 </div>
+                <app-quartile-breakdown [counts]="scimagoRanked().quartiles" />
               </div>
               <div class="rounded-xl bg-ink-50 p-3">
                 <div class="text-[10px] uppercase tracking-widest text-ink-500">Web of Science</div>
