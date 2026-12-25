@@ -51,7 +51,7 @@ def row(ut, title, doi='', published='', year=YEAR, **extra):
     return {'UT (Unique WOS ID)': f'WOS:TEST{ut}', 'Article Title': title, 'DOI': doi, 'Publication Date': published,
             'Publication Year': str(year), 'Early Access Date': '', 'Document Type': 'Article',
             'Web of Science Index': 'Science Citation Index Expanded (SCI-EXPANDED)',
-            'Author Full Names': 'Alharbi, Ali; Other, Bo', 'ORCIDs': '',
+            'Author Full Names': 'Alharbi, Ali; Other, Bo', 'Researcher Ids': '', 'ORCIDs': '',
             'Addresses': f'[Alharbi, Ali] {ALI_ADDRESS}; [Other, Bo] Some Univ, Riyadh', 'Date of Export': '2026-12-23',
             **extra}
 
@@ -99,11 +99,32 @@ class ReaderTests(unittest.TestCase):
 
     def test_authors_and_addresses(self):
         self.assertEqual(
-            wos.parse_authors('A, One; B, Two', 'A, One/0000-0001', '[A, One; B, Two] X Univ; [A, One] Y Univ'),
-            (('A, One', '0000-0001', ('X Univ', 'Y Univ')), ('B, Two', '', ('X Univ',))))
-        self.assertEqual(wos.parse_authors('A, One', '', 'X Univ'), (('A, One', '', ('X Univ',)),))
+            wos.parse_authors('A, One; B, Two', 'B, Two/F-6616-2012; B, Two/AAB-1-2; B, Two/AAC-1234-2020', 'A, One/0000-0001',
+                              '[A, One; B, Two] X Univ; [A, One] Y Univ'),
+            (('A, One', ('0000-0001',), ('X Univ', 'Y Univ'), ()),
+             ('B, Two', (), ('X Univ',), ('F-6616-2012', 'AAC-1234-2020'))))
+        self.assertEqual(wos.parse_authors('A, One', '', '', 'X Univ'), (('A, One', (), ('X Univ',), ()),))
         # Without brackets nobody can tell which of two authors the address belongs to.
-        self.assertEqual(wos.parse_authors('A, One; B, Two', '', 'X Univ'), (('A, One', '', ()), ('B, Two', '', ())))
+        self.assertEqual(wos.parse_authors('A, One; B, Two', '', '', 'X Univ'),
+                         (('A, One', (), (), ()), ('B, Two', (), (), ())))
+
+    def test_the_name_beside_an_identifier(self):
+        for id_name, names, expected in (
+                ('Alharbi, Ali', ['Alharbi, Ali', 'Alharbi, Ali S.'], 'Alharbi, Ali'),       # exact wins
+                ('ALHARBI, ALI', ['Alharbi, Ali', 'Other, Bo'], 'Alharbi, Ali'),
+                ('Alharbi, Ali', ['Alharbi, Ali Saad', 'Other, Bo'], 'Alharbi, Ali Saad'),
+                ('Alghai, Saeed', ['Alghamdi, Saeed', 'Other, Bo'], 'Alghamdi, Saeed'),      # WoS drops "md"
+                ('Alghai, Saeed', ['Alghamdi, Saeed', 'Alghamdi, Saeed A.'], None),          # two possible authors
+                ('Alghai, Saeed', ['Alghai, Saeed', 'Alghamdi, Saeed'], None),
+                ('Alharbi, A.', ['Alharbi, Ali', 'Alharbi, Adel'], None),
+                ('Alghamdi, Saeed', ['Alghai, Saeed'], None),                                # not the other way round
+                ('Nobody, Here', ['Alharbi, Ali'], None)):
+            with self.subTest(id_name=id_name, names=names):
+                self.assertEqual(wos.find_author(id_name, names), expected)
+
+    def test_cut_off_identifiers_are_ignored(self):
+        author, = wos.parse_authors('A, One', 'A, One/F-6616-2012; A, One/AAB-12 (data truncated to fit)', '', '')
+        self.assertEqual(author.researcher_ids, ('F-6616-2012',))
 
     def read(self, rows, columns=None):
         columns = columns or [*wos.REQUIRED_COLUMNS, 'Abstract', 'Email Addresses']
@@ -191,20 +212,91 @@ class DateRuleTests(unittest.TestCase):
                                ((None, None, 2025), '2025'), ((day, 'day', None), None), ((None, None, None), None)):
             self.assertEqual(pd.format_publication_date(*args), expected)
 
-    def test_member_address_needs_one_printed_author(self):
-        def member(uid, first, last, orcid=None):
-            return {'UserID': uid, 'name_keys': [_name_key(f'{first} {last}')], 'openalex_ids': set(),
-                    'orcids': {orcid} if orcid else set()}
 
-        def found(names, users, orcids=''):
-            addresses = ' '.join(f'[{n}] {n} Univ;' for n in names)
-            record = wos.parse_row(row(1, 'T', Addresses=addresses, ORCIDs=orcids, **{'Author Full Names': '; '.join(names)}))
-            return [(m['user_id'], m['printed_name'], m['addresses']) for m in tool.member_addresses(record, users)]
-        ali = member(1, 'Ali', 'Alharbi', '0000-0002-1825-0097')
-        self.assertEqual(found(['Alharbi, Ali', 'Other, Bo'], [ali]), [(1, 'Alharbi, Ali', ['Alharbi, Ali Univ'])])
-        self.assertEqual(found(['Alharbi, A.', 'Alharbi, Ali'], [ali]), [])
-        self.assertEqual(found(['Alharbi, A.', 'Alharbi, Ali'], [ali], 'Alharbi, A./0000-0002-1825-0097')[0][1], 'Alharbi, A.')
-        self.assertEqual(found(['Other, Bo'], [ali]), [])
+class MemberTests(unittest.TestCase):
+    """match_members() and merge_addresses(). Printed authors are "Family, Given"."""
+    maxDiff = None
+    RID, RID2, ORCID, ORCID2 = 'F-6616-2012', 'AAB-1234-2020', '0000-0002-1825-0097', '0000-0001-5109-3700'
+    ALI, BO = 'Alharbi, Ali', 'Other, Bo'
+
+    @staticmethod
+    def member(uid, name, rid=None, orcid=None):
+        family, given = name.split(', ')
+        return {'UserID': uid, 'name_keys': [_name_key(f'{given} {family}')], 'OpenAlex_AuthorID': None,
+                'WosResearcherID': rid, 'orcids': {orcid} if orcid else set()}
+
+    def match(self, names, users, linked, rids='', orcids=''):
+        record = wos.parse_row(row(1, 'T', Addresses=' '.join(f'[{n}] {n} Univ;' for n in names), ORCIDs=orcids,
+                                   **{'Author Full Names': '; '.join(names), 'Researcher Ids': rids}))
+        found, issues = tool.match_members(record, users, linked)
+        self.issues = issues
+        return ({uid: (author.name, basis) for uid, (author, basis) in found.items()},
+                [(i['Issue'], i['UserID']) for i in issues])
+
+    def test_order_researcher_id_then_orcid_then_name(self):
+        ali = self.member(1, self.ALI, self.RID, self.ORCID)
+        twins = ['Alharbi, A.', self.ALI]
+        for rids, orcids, expected in (
+                (f'{self.ALI}/{self.RID}', f'{self.ALI}/{self.ORCID}', {1: (self.ALI, 'researcher_id')}),
+                ('', f'{self.ALI}/{self.ORCID}', {1: (self.ALI, 'orcid')}),
+                (f'{self.ALI}/{self.RID2}; {self.ALI}/{self.RID}', '', {1: (self.ALI, 'researcher_id')}),
+                ('', '', {})):                                      # two possible authors by name
+            with self.subTest(rids=rids, orcids=orcids):
+                self.assertEqual(self.match(twins, [ali], [1], rids, orcids), (expected, []))
+        self.assertEqual(self.match([self.ALI, self.BO], [ali], [1]), ({1: (self.ALI, 'name')}, []))
+        self.assertEqual(self.match([self.BO], [ali], [1]), ({}, []))
+
+    def test_link_candidate_needs_an_identifier(self):
+        ali = self.member(1, self.ALI, self.RID)
+        self.assertEqual(self.match([self.ALI], [ali], []), ({}, []))
+        self.assertEqual(self.match([self.ALI], [ali], [], f'{self.ALI}/{self.RID}'),
+                         ({1: (self.ALI, 'researcher_id')}, [('link_candidate', 1)]))
+        self.assertNotIn('initials', self.issues[0]['Detail'])
+        self.match(['Alharbi, Ali S.'], [self.member(1, 'Alharbi, Ali M.', self.RID)], [], f'{self.ALI}/{self.RID}')
+        self.assertIn('the middle initials differ', self.issues[0]['Detail'])
+
+    def test_same_name_with_another_researcher_id(self):
+        ali = self.member(1, self.ALI, self.RID)
+        self.assertEqual(self.match([self.ALI], [ali], [1], f'{self.ALI}/{self.RID2}'),
+                         ({}, [('different_researcher_id', 1)]))
+        detail = self.issues[0]['Detail']
+        self.assertIn('One person can have two ResearcherIDs', detail)
+        self.assertNotIn('another person', detail)
+        # Without a stored ID there is nothing to compare: the name still counts.
+        self.assertEqual(self.match([self.ALI], [self.member(1, self.ALI)], [1], f'{self.ALI}/{self.RID2}')[0],
+                         {1: (self.ALI, 'name')})
+
+    def test_conflicts_match_nobody(self):
+        ali, namesake = self.member(1, self.ALI, self.RID, self.ORCID), self.member(2, self.ALI, self.RID2, self.ORCID2)
+        conflict = 'identifier_conflict'
+        for name, users, linked, rids, orcids, expected in (
+                ('two members on one author', [ali, namesake], [1], f'{self.ALI}/{self.RID}', f'{self.ALI}/{self.ORCID2}',
+                 [(conflict, 1), (conflict, 2)]),
+                ('one member on two authors', [ali], [1], f'{self.ALI}/{self.RID}', f'{self.BO}/{self.ORCID}', [(conflict, 1)]),
+                ('same name, but the author is another member', [self.member(1, self.ALI), namesake], [1, 2],
+                 f'{self.ALI}/{self.RID2}', '', [(conflict, 1)])):
+            with self.subTest(name):
+                found, issues = self.match([self.ALI, self.BO], users, linked, rids, orcids)
+                self.assertEqual(issues, expected)
+                self.assertNotIn(1, found)
+
+    def test_identifier_on_another_name(self):
+        ali = self.member(1, self.ALI, self.RID)
+        self.assertEqual(self.match([self.ALI, self.BO], [ali], [1], f'{self.BO}/{self.RID}'),
+                         ({}, [('identifier_name_mismatch', 1)]))
+
+    def test_stored_addresses_always_win(self):
+        def entry(uid, address='X Univ'):
+            return {'user_id': uid, 'printed_name': self.ALI, 'addresses': [address]}
+        for name, stored, found, value, kept in (
+                ('nothing stored', [], [entry(2), entry(1)], [entry(1), entry(2)], []),
+                ('same', [entry(1)], [entry(1)], [entry(1)], []),
+                ('not found now', [entry(1)], [], [entry(1)], [1]),
+                ('other address', [entry(1)], [entry(1, 'Y Univ')], [entry(1)], [1]),
+                ('another member', [entry(2)], [entry(1), entry(2)], [entry(2), entry(1)], [])):
+            with self.subTest(name):
+                result, issues = tool.merge_addresses(stored, found)
+                self.assertEqual((result, [i['UserID'] for i in issues]), (value, kept))
 
 
 class CrossrefClientTests(unittest.TestCase):
@@ -392,6 +484,50 @@ class EnrichTests(DatabaseCase):
         before = self.snapshot()
         result = self.run_tool()
         self.assertEqual((result['dates'], result['records']), ([], []))
+        self.assertEqual(self.snapshot(), before)
+
+    def addresses(self, pid):
+        return self.query('SELECT "MemberAddresses" FROM "PaperWosRecord" WHERE "PaperID"=%s', pid)[0][0]
+
+    def set_researcher_id(self, uid, value):
+        self.cur.execute('UPDATE "Users" SET "WosResearcherID"=%s WHERE "UserID"=%s', [value, uid])
+        self.conn.commit()
+
+    def test_researcher_id_finds_the_member(self):
+        self.set_researcher_id(ALI, 'F-6616-2012')
+        self.set_researcher_id(SAAD, 'AAB-1234-2020')
+        names = 'Alharbi, Ali; Alharbi, A.; Alzahrani, Saad'
+        rows = [row(1, 'x', '10.9999/E-DAY', 'DEC 8', **{
+            'Author Full Names': names, 'Researcher Ids': 'ALHARBI, ALI/F-6616-2012; Alzahrani, Saad/AAB-1234-2020',
+            'Addresses': f'[Alharbi, Ali] {ALI_ADDRESS}; [Alharbi, A.; Alzahrani, Saad] Some Univ, Riyadh'})]
+        before = self.snapshot()
+        result = self.run_tool(rows=rows)
+        self.assertEqual(self.addresses(P_DAY), [{'user_id': ALI, 'printed_name': 'Alharbi, Ali', 'addresses': [ALI_ADDRESS]}])
+        # Saad is not linked to the paper: only reported, and no "Authors" row is added.
+        self.assertEqual([(i['Issue'], i['UserID'], i['PaperID'], i['Member']) for i in result['member_review']],
+                         [('link_candidate', SAAD, P_DAY, 'Saad Alzahrani')])
+        after = self.snapshot()
+        self.assertEqual([after[t] == before[t] for t in ('Authors', 'Users', 'Works_In')], [True] * 3)
+        with open(glob.glob(os.path.join(self.dir, 'wos_member_review_*.csv'))[0], encoding='utf-8-sig', newline='') as f:
+            text = f.read()
+        self.assertNotIn('\r', text)
+        self.assertEqual(next(csv.DictReader(io.StringIO(text)))['Issue'], 'link_candidate')
+        self.assertIn('link_candidate', self.out.getvalue())
+
+    def test_rerun_never_removes_stored_addresses(self):
+        self.run_tool()
+        stored = self.addresses(P_DAY)
+        self.assertEqual(len(stored), 1)
+        # The export now lists another ResearcherID for the same name, and another address.
+        self.set_researcher_id(ALI, 'F-6616-2012')
+        rows = [row(1, 'x', '10.9999/E-DAY', 'DEC 8', **{'Researcher Ids': 'Alharbi, Ali/AAB-1234-2020',
+                                                         'Document Type': 'Review'})]
+        result = self.run_tool(rows=rows)
+        self.assertEqual(self.addresses(P_DAY), stored)
+        self.assertEqual(self.query('SELECT "DocumentType" FROM "PaperWosRecord" WHERE "PaperID"=%s', P_DAY), [('Review',)])
+        self.assertEqual([i['Issue'] for i in result['member_review']], ['different_researcher_id', 'addresses_kept'])
+        before = self.snapshot()
+        self.assertEqual(self.run_tool(rows=rows)['records'], [])
         self.assertEqual(self.snapshot(), before)
 
     def test_rerun_improves_its_own_dates_only(self):

@@ -27,6 +27,7 @@ interface User {
   Scholar_ID: string | null;
   Orcid_ID: string | null;
   Scopus_ID: string | null;
+  WosResearcherID: string | null;
   LastLoginAt: string | null;
   CreatedAt: string;
   RoleID: number | null;
@@ -63,6 +64,7 @@ interface EditForm {
   account_status: string;
   is_active:      boolean;
   role_id:        number | null;
+  wos_researcher_id: string;
 }
 
 type MenuAction = 'transfer' | 'rank' | 'active' | 'delete';
@@ -491,6 +493,7 @@ export class UsersComponent {
       account_status: user.AccountStatus || 'Active',
       is_active:      !!user.IsActive,
       role_id:        user.RoleID,
+      wos_researcher_id: user.WosResearcherID || '',
     });
   }
 
@@ -515,6 +518,8 @@ export class UsersComponent {
     if (f.account_status !== u.AccountStatus)           payload.account_status = f.account_status;
     if (f.is_active      !== u.IsActive)                payload.is_active      = f.is_active;
     if (f.role_id        !== u.RoleID)                  payload.role_id        = f.role_id;
+    const researcherId = f.wos_researcher_id.trim();
+    if (researcherId     !== (u.WosResearcherID || '')) payload.wos_researcher_id = researcherId;
 
     if (Object.keys(payload).length === 0) {
       this.cancelEdit();

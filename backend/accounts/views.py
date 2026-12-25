@@ -5,7 +5,7 @@ import uuid
 from datetime import date as dt_date, timedelta
 
 from django.contrib.auth.hashers import make_password, check_password
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from rest_framework import status, permissions
 from rest_framework.decorators import (
     api_view, permission_classes, throttle_classes,
@@ -19,6 +19,7 @@ import academic_rank
 # parameter called academic_rank that shadows the module.
 from academic_rank import canonical_rank_or_raw, is_same_rank
 from json_utils import as_json
+from wos_export import normalize_researcher_id
 
 logger = logging.getLogger(__name__)
 
@@ -1243,7 +1244,7 @@ def list_users(request):
                    u."ScholarDisplayName",
                    u."UserType",
                    u."AccountStatus", u."IsActive", u."EmailVerified",
-                   u."Scholar_ID", u."Orcid_ID", u."Scopus_ID",
+                   u."Scholar_ID", u."Orcid_ID", u."Scopus_ID", u."WosResearcherID",
                    u."LastLoginAt", u."CreatedAt",
                    r."RoleID", r."Name" AS role_name,
                    w."DepartmentID", d."DepartmentName", w."IsCurrentPosition",
@@ -1301,21 +1302,44 @@ def update_user(request, user_id):
             fields.append(f'"{column}" = %s')
             params.append(cleaner(request.data[key]))
 
+    audited = request.data
+    if 'wos_researcher_id' in request.data:
+        # The ID or its full Web of Science link; empty clears it.
+        entered = str(request.data['wos_researcher_id'] or '').strip()
+        researcher_id = normalize_researcher_id(entered)
+        if entered and not researcher_id:
+            return Response(
+                {'error': 'Invalid Web of Science ResearcherID. Use a value like F-6616-2012 or its profile link.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        fields.append('"WosResearcherID" = %s')
+        params.append(researcher_id)
+        audited = {**request.data, 'wos_researcher_id': researcher_id}
+
     if not fields:
         return Response({'error': 'Nothing to update'}, status=400)
 
     params.extend([user_id, request.user.tenant_id])
-    with connection.cursor() as cur:
-        cur.execute(f'''
-            UPDATE "Users" SET {", ".join(fields)}
-            WHERE "UserID" = %s AND "TenantID" = %s
-            RETURNING "UserID"
-        ''', params)
-        if not cur.fetchone():
-            return Response({'error': 'Not found'}, status=404)
+    try:
+        with transaction.atomic(), connection.cursor() as cur:
+            cur.execute(f'''
+                UPDATE "Users" SET {", ".join(fields)}
+                WHERE "UserID" = %s AND "TenantID" = %s
+                RETURNING "UserID"
+            ''', params)
+            if not cur.fetchone():
+                return Response({'error': 'Not found'}, status=404)
+    except IntegrityError as exc:
+        if getattr(exc.__cause__, 'diag', None) is None \
+                or exc.__cause__.diag.constraint_name != 'uq_users_tenant_wosresearcherid':
+            raise
+        return Response(
+            {'error': f'ResearcherID {researcher_id} already belongs to another user.'},
+            status=status.HTTP_409_CONFLICT,
+        )
 
     audit(request.user.user_id, request.user.tenant_id,
-          'user.update', 'User', user_id, request.data, request=request)
+          'user.update', 'User', user_id, audited, request=request)
     return Response({'message': 'Updated'})
 
 

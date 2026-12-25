@@ -478,7 +478,8 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 r."ORCID_ID",
                 r."CitationsByYear",
                 u."PhotoURL",
-                r."ResearchInterests"
+                r."ResearchInterests",
+                u."WosResearcherID"
             FROM "Users" u
             LEFT JOIN "Researcher" r       ON r."UserID" = u."UserID"
             LEFT JOIN "Works_In" w
@@ -618,6 +619,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
         'h_index':         bio[8] if bio else 0,
         'scopus_id':       bio[9] if bio else None,
         'orcid_id':        bio[10] if bio else None,
+        'wos_researcher_id': bio[14] if bio else None,
         'photo_url':       bio[12] if bio else None,
         'research_interests': _normalize_interests(bio[13]) if bio else [],
         'stats': {

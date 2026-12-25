@@ -235,7 +235,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                     r."OpenAlex_AuthorID", r."LastSyncedAt",
                     d."DepartmentID", d."DepartmentName",
                     u."Litrix_ID", u."PhotoURL", r."ResearchInterests",
-                    u."ScholarDisplayName"
+                    u."ScholarDisplayName", u."WosResearcherID"
                 FROM "Users" u
                 LEFT JOIN "Researcher" r ON r."UserID" = u."UserID"
                 LEFT JOIN "Works_In" w ON w."UserID" = u."UserID"
@@ -265,6 +265,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 'photo_url':         row[12],
                 'research_interests': _normalize_interests(row[13]),
                 'scholar_display_name': row[14],
+                'wos_researcher_id': row[15],
             }
 
             # For citations, sum the per-paper Scholar cited_by.value (the most

@@ -129,7 +129,10 @@ CREATE TABLE "Users" (
     "IsActive"       BOOLEAN,
     "LastLoginAt"    TIMESTAMPTZ,
     "Orcid_ID"       VARCHAR(64),
-    "Scopus_ID"      VARCHAR(64)
+    "Scopus_ID"      VARCHAR(64),
+    "WosResearcherID" VARCHAR(20),
+    CONSTRAINT "chk_users_wosresearcherid" CHECK ("WosResearcherID" ~ '^[A-Z]{1,3}-[0-9]{4}-[0-9]{4}$'),
+    CONSTRAINT "uq_users_tenant_wosresearcherid" UNIQUE ("TenantID", "WosResearcherID")
 );
 
 

@@ -86,6 +86,12 @@ const CHART_MIN_YEAR = 2021;
                               hover:border-indigo-400 hover:text-indigo-600 transition inline-flex items-center gap-1">
                       ORCID <span class="opacity-60">↗</span>
                     </a>
+                    <a *ngIf="p.wos_researcher_id" target="_blank" rel="noopener"
+                       [href]="'https://www.webofscience.com/wos/author/record/' + p.wos_researcher_id"
+                       class="text-[11px] px-2.5 py-1 rounded-full border border-gray-200 text-gray-700
+                              hover:border-indigo-400 hover:text-indigo-600 transition inline-flex items-center gap-1">
+                      Web of Science <span class="opacity-60">↗</span>
+                    </a>
                     <span *ngIf="p.scopus_id"
                           class="text-[11px] px-2.5 py-1 rounded-full border border-gray-200 text-gray-700">
                       Scopus {{ p.scopus_id }}

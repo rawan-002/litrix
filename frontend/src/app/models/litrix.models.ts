@@ -156,6 +156,7 @@ export interface ResearcherIdentity {
   email: string | null;
   scholar_id: string | null;
   orcid: string | null;
+  wos_researcher_id: string | null;
   openalex_author_id: string | null;
   last_synced_at: string | null;
   department_id: number | null;

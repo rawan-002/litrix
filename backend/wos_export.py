@@ -13,13 +13,15 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Optional
+from functools import cached_property, lru_cache
+from typing import NamedTuple, Optional
 
 from doi_pipeline.normalize import normalize_doi, normalize_title
 
 REQUIRED_COLUMNS = (
     'UT (Unique WOS ID)', 'Article Title', 'DOI', 'Publication Date', 'Publication Year', 'Early Access Date',
-    'Document Type', 'Web of Science Index', 'Author Full Names', 'ORCIDs', 'Addresses', 'Date of Export',
+    'Document Type', 'Web of Science Index', 'Author Full Names', 'Researcher Ids', 'ORCIDs',
+    'Addresses', 'Date of Export',
 )
 RECORD_URL = 'https://www.webofscience.com/wos/woscc/full-record/'
 
@@ -31,6 +33,10 @@ _BADGE_NAMES = (('SCIE', 'SCIE'), ('SSCI', 'SSCI'), ('AHCI', 'AHCI'), ('ESCI', '
 _MONTHS = {m: i for i, m in enumerate(
     ('JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'), 1)}
 _MONTH = '(' + '|'.join(_MONTHS) + ')'
+_RESEARCHER_ID = r'[A-Z]{1,3}-[0-9]{4}-[0-9]{4}'
+_RESEARCHER_ID_LINK = re.compile(
+    r'(?:https?://)?(?:www\.)?(?:webofscience\.com/wos/author/(?:record|rid)|researcherid\.com/rid|publons\.com/researcher)'
+    rf'/({_RESEARCHER_ID})/?(?:[?#].*)?', re.IGNORECASE)
 
 
 class WosExportError(ValueError):
@@ -46,6 +52,13 @@ class PublicationDate:
     last_month: Optional[int] = None
 
 
+class PrintedAuthor(NamedTuple):
+    name: str
+    orcids: tuple
+    addresses: tuple
+    researcher_ids: tuple
+
+
 @dataclass(frozen=True)
 class WosRecord:
     wos_id: str
@@ -57,8 +70,17 @@ class WosRecord:
     early_access: str
     document_type: str
     indexes: tuple
-    authors: tuple                      # ((printed name, ORCID or '', (address, ...)), ...)
+    author_names: str                   # the four author columns as printed
+    researcher_ids: str
+    orcids: str
+    addresses: str
     export_date: Optional[date]
+
+    @cached_property
+    def authors(self):
+        """(PrintedAuthor, ...). Worked out on first use: comparing names is slow,
+        and most records of a university export are never matched to a paper."""
+        return parse_authors(self.author_names, self.researcher_ids, self.orcids, self.addresses)
 
 
 def parse_publication_date(text, year):
@@ -103,9 +125,59 @@ def record_url(wos_id):
     return RECORD_URL + wos_id
 
 
-def parse_authors(full_names, orcids, addresses):
-    """((printed name, ORCID, (address, ...)), ...) in the printed order. An
-    address without a [names] prefix is used only when there is one author."""
+def normalize_researcher_id(text):
+    """'f-6616-2012' or its full profile link -> 'F-6616-2012'; None when the text
+    is anything else."""
+    text = str(text or '').strip()
+    link = _RESEARCHER_ID_LINK.fullmatch(text)
+    value = (link.group(1) if link else text).upper()
+    return value if re.fullmatch(_RESEARCHER_ID, value) else None
+
+
+@lru_cache(maxsize=50_000)
+def _comparable(name):
+    from author_affiliation import _name_key    # loads the network helpers: only when names are compared
+    return _name_key(name)
+
+
+def same_name(a, b):
+    """Could two printed names be one person's name?"""
+    from author_affiliation import near_miss
+    return near_miss(_comparable(a), _comparable(b))
+
+
+def _without_md(name):
+    return re.sub('md', '', name, flags=re.IGNORECASE)
+
+
+def find_author(id_name, names):
+    """The printed name an identifier belongs to, or None unless exactly one author
+    is possible. WoS prints the name beside an identifier in another form: other
+    capitals, no middle name, or without the letters "md" ("Alghai" for
+    "Alghamdi"). The "md" rule is only for printed names that have those letters."""
+    lost_md = [] if 'md' in id_name.lower() else [
+        n for n in names if 'md' in n.lower() and same_name(id_name, _without_md(n))]
+    possible = ([n for n in names if n == id_name] or [n for n in names if n.lower() == id_name.lower()]
+                or [n for n in names if same_name(id_name, n)])
+    possible = set(possible + lost_md)
+    return possible.pop() if len(possible) == 1 else None
+
+
+def _identifiers(text, names):
+    """{printed name: [identifier, ...]} from "Name/ID; Name/ID"."""
+    found = {}
+    for part in text.split(';'):
+        id_name, _, value = part.strip().rpartition('/')
+        name = find_author(id_name.strip(), names) if id_name.strip() and value.strip() else None
+        if name and value.strip() not in found.setdefault(name, []):
+            found[name].append(value.strip())
+    return found
+
+
+def parse_authors(full_names, researcher_ids, orcids, addresses):
+    """(PrintedAuthor, ...) in the printed order. An address without a [names] prefix
+    is used only when there is one author. One author can have several ResearcherIDs.
+    A value that is cut off ("(data truncated to fit)") is ignored."""
     names = [n.strip() for n in full_names.split(';') if n.strip()]
     own = {n: [] for n in names}
     blocks = re.findall(r'\[([^\]]*)\]\s*([^\[]*)', addresses)
@@ -116,12 +188,10 @@ def parse_authors(full_names, orcids, addresses):
                 own[name].append(address)
     if not blocks and addresses.strip() and len(names) == 1:
         own[names[0]] = [addresses.strip()]
-    ids = {}
-    for part in orcids.split(';'):
-        name, _, orcid = part.strip().rpartition('/')
-        if name:
-            ids[name.strip()] = orcid.strip()
-    return tuple((name, ids.get(name, ''), tuple(found)) for name, found in own.items())
+    rids, orcid_ids = _identifiers(researcher_ids, list(own)), _identifiers(orcids, list(own))
+    return tuple(PrintedAuthor(
+        name, tuple(orcid_ids.get(name, ())), tuple(found),
+        tuple(filter(None, map(normalize_researcher_id, rids.get(name, ()))))) for name, found in own.items())
 
 
 def _parse_export_date(text):
@@ -144,7 +214,8 @@ def parse_row(row):
         published=parse_publication_date(row['Publication Date'], year), published_text=row['Publication Date'],
         early_access=row['Early Access Date'], document_type=row['Document Type'],
         indexes=index_codes(row['Web of Science Index']),
-        authors=parse_authors(row['Author Full Names'], row['ORCIDs'], row['Addresses']),
+        author_names=row['Author Full Names'], researcher_ids=row['Researcher Ids'], orcids=row['ORCIDs'],
+        addresses=row['Addresses'],
         export_date=_parse_export_date(row['Date of Export']))
 
 

@@ -60,6 +60,14 @@
                     ORCID <span class="opacity-60">↗</span>
                   </a>
                 }
+                @if (d.identity.wos_researcher_id) {
+                  <a [href]="'https://www.webofscience.com/wos/author/record/' + d.identity.wos_researcher_id"
+                     target="_blank" rel="noopener"
+                     class="text-[11px] px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
+                            hover:border-accent hover:text-accent transition inline-flex items-center gap-1">
+                    Web of Science <span class="opacity-60">↗</span>
+                  </a>
+                }
                 @if (d.identity.scholar_id) {
                   <a [href]="'https://scholar.google.com/citations?user=' + d.identity.scholar_id"
                      target="_blank"

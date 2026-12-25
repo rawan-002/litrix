@@ -5,9 +5,22 @@ Writes only:
   ResearchPaper."PubDate" / "PubDatePrecision" / "PubDateSource"
   PaperWosRecord (record number, indexes, document type, linked members' printed
   names and addresses)
-It never writes "PubYear", "Indexing", "AffiliationVerified" or a department.
+It never writes "PubYear", "Indexing", "AffiliationVerified", "Authors" or a
+department.
 
-Matching (wos_export.match_records): normalized DOI, then normalized title with
+Members (match_members): Users."WosResearcherID" first, then an ORCID printed in the
+export, then the name. A name alone only confirms a member who is already linked to
+the paper. Identifiers are compared with every member of the tenant, and these go to
+the member CSV instead of being used:
+  link_candidate            an identifier finds a member who is not linked to the paper
+  identifier_conflict       identifiers point to two members, or to two authors
+  identifier_name_mismatch  the author with the member's identifier has another name
+  different_researcher_id   same name, but another ResearcherID. This does not mean
+                            another person: one person can have two ResearcherIDs.
+Stored addresses are never removed or changed. When this run finds something else for
+that member, the stored value stays and the difference is reported (addresses_kept).
+
+Matching papers (wos_export.match_records): normalized DOI, then normalized title with
 the year within 1. Anything ambiguous is reported, never guessed.
 
 Dates (publication_date.py):
@@ -30,6 +43,9 @@ before the write transaction opens. Safe to run twice.
 Output:
   reports/wos_enrichment_{dryrun,apply}_<UTC>.csv   one row per match or change
   reports/wos_date_review_<UTC>.csv                 papers that need a decision
+  reports/wos_member_review_<UTC>.csv               members that need a decision
+
+Needs migrations/20261225_wos_researcher_id.sql.
 
 Usage (run from backend/):
     python tools/enrich_from_wos.py --tenant-slug <slug> --input <xls> [<xls> ...]
@@ -59,7 +75,8 @@ from psycopg2.extras import Json  # noqa: E402
 
 import publication_date as pd  # noqa: E402
 from author_affiliation import fetch_linked_authors, fetch_users  # noqa: E402
-from author_identity_check import _match_basis  # noqa: E402
+from author_identity_check import _match_basis, middle_initial_conflict  # noqa: E402
+from department_attribution.matcher import _normalize_orcid  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from kpi_report import fetch_tenant_id  # noqa: E402
 from litrix_db import db, require_explicit_local, setup_utf8_stdout  # noqa: E402
@@ -77,6 +94,7 @@ REPORT_FIELDS = ['Action', 'PaperID', 'Title', 'PubYear', 'DOI', 'WosID', 'Match
                  'Reason']
 REVIEW_FIELDS = ['PaperID', 'Title', 'DOI', 'PubYear', 'Reason', 'WosYear', 'WosPublicationDate', 'WosEarlyAccess',
                  'CrossrefPrint', 'CrossrefOnline', 'DocumentType', 'WosID']
+MEMBER_FIELDS = ['Issue', 'PaperID', 'Title', 'WosID', 'UserID', 'Member', 'PrintedName', 'MatchedBy', 'Detail']
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +132,12 @@ def fetch_stored_records(cur, tenant_id):
     cur.execute('SELECT "PaperID", "WosID", "IndexNames", "DocumentType", "MemberAddresses", "ExportDate" '
                 'FROM "PaperWosRecord" WHERE "TenantID" = %s', (tenant_id,))
     return {r[0]: r[1:] for r in cur.fetchall()}
+
+
+def fetch_researcher_ids(cur, tenant_id):
+    cur.execute('SELECT "UserID", "WosResearcherID" FROM "Users" WHERE "TenantID" = %s AND "WosResearcherID" IS NOT NULL',
+                (tenant_id,))
+    return dict(cur.fetchall())
 
 
 def match_all(records, papers):
@@ -240,21 +264,80 @@ class CrossrefDates:
 # Decisions (pure)
 # ---------------------------------------------------------------------------
 
-def member_addresses(record, users):
-    """[{"user_id", "printed_name", "addresses"}] for the linked members that match
-    exactly one printed author who has an address. Two possible authors: nothing,
-    unless one of them carries the member's ORCID."""
-    entries = [{'author': {'id': '', 'display_name': name, 'orcid': orcid}, 'raw_author_name': name,
-                'addresses': list(addresses)} for name, orcid, addresses in record.authors]
-    result = []
-    for user in users:
-        hits = [(e, basis) for e in entries for basis in [_match_basis(e, user)] if basis]
-        hits = [h for h in hits if h[1] == 'orcid'] or hits
-        if len(hits) == 1 and hits[0][0]['addresses']:
-            entry = hits[0][0]
-            result.append({'user_id': user['UserID'], 'printed_name': entry['raw_author_name'],
-                           'addresses': entry['addresses']})
-    return result
+def match_members(record, users, linked):
+    """({UserID: (PrintedAuthor, basis)}, issues). `users`: every member of the tenant,
+    `linked`: the UserIDs already linked to the paper. The rules are in the module
+    docstring. Members found by an identifier are returned whether linked or not."""
+    authors, by_id = record.authors, {u['UserID']: u for u in users}
+    claims, owners, issues = {}, {}, []     # UserID -> {author index: basis}, author index -> {UserID}
+    for i, author in enumerate(authors):
+        orcids = {_normalize_orcid(o) for o in author.orcids}
+        for user in users:
+            basis = ('researcher_id' if user.get('WosResearcherID') in author.researcher_ids
+                     else 'orcid' if orcids & user['orcids'] else None)
+            if basis:
+                claims.setdefault(user['UserID'], {})[i] = basis
+                owners.setdefault(i, set()).add(user['UserID'])
+
+    def issue(kind, uid, indexes, basis, detail):
+        issues.append({'Issue': kind, 'UserID': uid, 'MatchedBy': basis, 'Detail': detail,
+                       'PrintedName': '; '.join(authors[i].name for i in indexes)})
+
+    found = {}
+    for uid, hits in sorted(claims.items()):
+        indexes = sorted(hits)
+        basis = ', '.join(sorted({hits[i] for i in indexes}, reverse=True))
+        others = sorted(set().union(*(owners[i] for i in indexes)) - {uid})
+        if others:
+            issue('identifier_conflict', uid, indexes, basis,
+                  f'this author also carries an identifier of UserID {", ".join(map(str, others))}')
+        elif len(indexes) > 1:
+            issue('identifier_conflict', uid, indexes, basis, "the member's identifiers are on several authors")
+        elif not _has_name_of(authors[indexes[0]], by_id[uid]):
+            issue('identifier_name_mismatch', uid, indexes, basis,
+                  "the author carries the member's identifier but has another name")
+        else:
+            found[uid] = (authors[indexes[0]], hits[indexes[0]])
+            if uid not in linked:
+                differs = middle_initial_conflict(authors[indexes[0]].name, by_id[uid])
+                issue('link_candidate', uid, indexes, basis,
+                      'the member is not linked to this paper' + ('; the middle initials differ' if differs else ''))
+
+    for uid in sorted(set(linked) & by_id.keys() - claims.keys()):
+        user = by_id[uid]
+        hits = [i for i, author in enumerate(authors) if _has_name_of(author, user)]
+        if len(hits) != 1:
+            continue                        # nobody, or two possible authors
+        author, own = authors[hits[0]], user.get('WosResearcherID')
+        if hits[0] in owners:
+            issue('identifier_conflict', uid, hits, 'name', 'same name, but this author carries an identifier of '
+                  f'UserID {", ".join(map(str, sorted(owners[hits[0]])))}')
+        elif own and author.researcher_ids:
+            issue('different_researcher_id', uid, hits, 'name',
+                  f'same name, but Web of Science lists ResearcherID {", ".join(author.researcher_ids)} and the member '
+                  f'has {own}. One person can have two ResearcherIDs: please check')
+        else:
+            found[uid] = (author, 'name')
+    return found, issues
+
+
+def _has_name_of(author, user):
+    entry = {'author': {'display_name': author.name}, 'raw_author_name': author.name}
+    return _match_basis(entry, user) == 'name'
+
+
+def merge_addresses(stored, found):
+    """(value to store, issues). `found`: the entries of this run. What is stored for a
+    member always wins; only members without a stored entry are added."""
+    new, issues = {m['user_id']: m for m in found}, []
+    for old in stored:
+        now = new.pop(old['user_id'], None)
+        if now != old:
+            issues.append({
+                'Issue': 'addresses_kept', 'UserID': old['user_id'], 'PrintedName': old['printed_name'],
+                'Detail': 'the stored addresses were kept; this run found ' + (
+                    f'{now["printed_name"]}: {" | ".join(now["addresses"])}' if now else 'no address for this member')})
+    return list(stored) + [new[uid] for uid in sorted(new)], issues
 
 
 def decide_date(paper, record, crossref, has_stored_record):
@@ -306,7 +389,7 @@ def plan(papers, matches, excluded, stored, linked, users, crossref):
     """Everything the run would do, worked out without writing."""
     by_id = {p['PaperID']: p for p in papers}
     owner = {rec[0]: pid for pid, rec in stored.items()}
-    report, review, records, dates = [], [], [], []
+    report, review, records, dates, member_review = [], [], [], [], []
 
     def line(action, record, paper=None, **extra):
         paper = paper or {}
@@ -344,7 +427,14 @@ def plan(papers, matches, excluded, stored, linked, users, crossref):
             elif owner.get(record.wos_id, pid) != pid:
                 action, reason = 'record_conflict', f'the record already belongs to PaperID {owner[record.wos_id]}'
             else:
-                members = member_addresses(record, [users[u] for u in sorted(linked.get(pid, {})) if u in users])
+                on_paper = linked.get(pid, {})
+                found, issues = match_members(record, list(users.values()), on_paper)
+                members, kept = merge_addresses(have[3] if have else [], [
+                    {'user_id': uid, 'printed_name': author.name, 'addresses': list(author.addresses)}
+                    for uid, (author, _) in sorted(found.items()) if uid in on_paper and author.addresses])
+                member_review += [{
+                    'PaperID': pid, 'Title': paper['Title'], 'WosID': record.wos_id, **i,
+                    'Member': users[i['UserID']]['display'] if i['UserID'] in users else ''} for i in issues + kept]
                 row = (record.wos_id, list(record.indexes), record.document_type or None, members, record.export_date)
                 action = 'record_unchanged' if have == row else 'record_update' if have else 'record_add'
                 if have != row:
@@ -373,18 +463,21 @@ def plan(papers, matches, excluded, stored, linked, users, crossref):
                  NewDate=date_text(new[0]) if new else '', Precision=new[0].precision if new else '',
                  DateSource=new[1] if new else '', MembersWithAddress='; '.join(str(x['user_id']) for x in members),
                  Reason='; '.join(filter(None, (reason, review_reason))))
-    return {'report': report, 'review': review, 'records': records, 'dates': dates, 'matched': len(matched)}
+    return {'report': report, 'review': review, 'records': records, 'dates': dates,
+            'member_review': member_review, 'matched': len(matched)}
 
 
 def load_state(conn, tenant_id, records, lock=False):
     with conn.cursor() as cur:
         papers = fetch_papers(cur, tenant_id, lock)
         stored = fetch_stored_records(cur, tenant_id)
+        researcher_ids = fetch_researcher_ids(cur, tenant_id)
     matches, excluded = match_all(records, papers)
     paper_ids = [m.paper_ids[0] for m in matches if m.status == 'matched']
     return {'papers': papers, 'stored': stored, 'matches': matches, 'excluded': excluded,
             'linked': fetch_linked_authors(conn, tenant_id, paper_ids),
-            'users': {u['UserID']: u for u in fetch_users(conn, tenant_id)}}
+            'users': {u['UserID']: {**u, 'WosResearcherID': researcher_ids.get(u['UserID'])}
+                      for u in fetch_users(conn, tenant_id)}}
 
 
 def write(cur, tenant_id, result):
@@ -427,6 +520,8 @@ def print_summary(records, result):
     conflicts = sum('differs from PubYear' in r['Reason'] for r in result['review'])
     print(f'Review CSV: {len(result["review"])} papers ({conflicts} year conflicts, '
           f'{len(result["review"]) - conflicts} without PubYear)')
+    issues = Counter(i['Issue'] for i in result['member_review'])
+    print(f'Member CSV: {len(result["member_review"])} rows' + ''.join(f'\n  {k:<25} {n}' for k, n in issues.most_common()))
 
 
 def write_csv(path, fields, rows):
@@ -495,7 +590,8 @@ def main(argv=None, crossref=None, output_dir='reports'):
     mode = 'apply' if args.apply else 'dryrun'
     report = write_csv(os.path.join(output_dir, f'wos_enrichment_{mode}_{stamp}.csv'), REPORT_FIELDS, result['report'])
     review = write_csv(os.path.join(output_dir, f'wos_date_review_{stamp}.csv'), REVIEW_FIELDS, result['review'])
-    print(f'Report: {report}\nReview: {review}')
+    members = write_csv(os.path.join(output_dir, f'wos_member_review_{stamp}.csv'), MEMBER_FIELDS, result['member_review'])
+    print(f'Report: {report}\nReview: {review}\nMembers: {members}')
     return result
 
 

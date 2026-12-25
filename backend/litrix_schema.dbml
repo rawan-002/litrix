@@ -420,6 +420,10 @@ Table "Users" {
   "LastLoginAt" timestamptz
   "Orcid_ID" varchar(64)
   "Scopus_ID" varchar(64)
+  "WosResearcherID" varchar(20)
+  indexes {
+    ("TenantID", "WosResearcherID") [unique]
+  }
 }
 
 Table "Works_In" {

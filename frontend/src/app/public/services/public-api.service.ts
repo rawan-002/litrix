@@ -62,6 +62,7 @@ export interface PaperSummary {
 export interface ResearcherProfile extends ResearcherSummary {
   scopus_id: string | null;
   orcid_id: string | null;
+  wos_researcher_id: string | null;
   photo_url: string | null;
   research_interests: string[];
   stats: {

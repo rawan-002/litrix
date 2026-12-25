@@ -135,6 +135,9 @@
     <div class="text-[10px] text-ink-300 mt-0.5 flex gap-x-2 flex-wrap">
       @if (u.Scholar_ID) { <span class="min-w-0 break-all">S: {{ u.Scholar_ID }}</span> }
       @if (u.Orcid_ID)   { <span class="min-w-0 break-all">O: {{ u.Orcid_ID }}</span> }
+      @if (u.WosResearcherID) {
+        <span class="min-w-0 break-all" title="Web of Science ResearcherID">W: {{ u.WosResearcherID }}</span>
+      }
     </div>
   </ng-template>
 
@@ -352,6 +355,19 @@
                   <option [ngValue]="r.RoleID">{{ r.Name }}</option>
                 }
               </select>
+            </div>
+
+            <div>
+              <label for="edit-wos-researcher-id" class="block text-xs font-medium text-ink-600 mb-1">
+                Web of Science ResearcherID
+              </label>
+              <input id="edit-wos-researcher-id" type="text" autocomplete="off" spellcheck="false"
+                     placeholder="F-6616-2012 or profile link" aria-describedby="edit-wos-researcher-id-hint"
+                     [ngModel]="f.wos_researcher_id"
+                     (ngModelChange)="patchForm('wos_researcher_id', $event)"
+                     class="w-full px-3 py-2 rounded-lg border border-ink-200 text-sm
+                            focus:border-accent outline-none">
+              <p id="edit-wos-researcher-id-hint" class="mt-1 text-[11px] text-ink-500">Leave empty to remove it.</p>
             </div>
 
             <!-- Active toggle -->

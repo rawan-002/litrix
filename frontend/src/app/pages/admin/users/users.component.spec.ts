@@ -6,7 +6,7 @@ import { UsersComponent } from './users.component';
 const base = {
   Email: 'a@example.com', FullName_Ar: null, ScholarDisplayName: null, FirstName: 'Test', MiddleName: null,
   LastName: 'User', UserType: 'Researcher', AccountStatus: 'Active', IsActive: true, EmailVerified: true,
-  Scholar_ID: null, Orcid_ID: null, Scopus_ID: null, LastLoginAt: null, CreatedAt: '2026-01-01',
+  Scholar_ID: null, Orcid_ID: null, Scopus_ID: null, WosResearcherID: null, LastLoginAt: null, CreatedAt: '2026-01-01',
   RoleID: null, role_name: null, AcademicRank: 'Lecturer',
 };
 
@@ -135,5 +135,72 @@ describe('UsersComponent - actions menu', () => {
       expect(root.querySelector<HTMLButtonElement>('tbody [title^="Edit"]')!.disabled).toBe(true);
       busy.set(null);
     }
+  });
+});
+
+describe('UsersComponent - Web of Science ResearcherID', () => {
+  function setup(id: string | null) {
+    TestBed.configureTestingModule({
+      imports: [UsersComponent],
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const http = TestBed.inject(HttpTestingController);
+    const fixture = TestBed.createComponent(UsersComponent);
+    http.expectOne(r => r.url.endsWith('/users/')).flush({
+      users: [{ ...base, UserID: 1, DepartmentID: null, DepartmentName: null, IsCurrentPosition: null, WosResearcherID: id }],
+    });
+    http.expectOne(r => r.url.endsWith('/roles/')).flush({ roles: [] });
+    http.expectOne(r => r.url.endsWith('/departments/')).flush({ departments: [] });
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    const cmp = fixture.componentInstance;
+    cmp.askEdit(cmp.users()[0]);
+    fixture.detectChanges();
+    const type = (value: string) => {
+      const input = root.querySelector<HTMLInputElement>('#edit-wos-researcher-id')!;
+      input.value = value;
+      input.dispatchEvent(new Event('input'));
+    };
+    return { cmp, http, root, type };
+  }
+
+  it('shows the ID in the table row and the card, and only when there is one', () => {
+    const { root } = setup('F-6616-2012');
+    for (const place of ['tbody tr', 'ul > li']) {
+      expect(root.querySelector(place)!.textContent).toContain('W: F-6616-2012');
+    }
+    TestBed.resetTestingModule();
+    expect(setup(null).root.querySelector('tbody tr')!.textContent).not.toContain('W:');
+  });
+
+  it('sends only the changed ID, trimmed, and an empty value to remove it', () => {
+    for (const [stored, typed, sent] of [[null, ' F-6616-2012 ', 'F-6616-2012'], ['F-6616-2012', '', '']] as const) {
+      const { cmp, http, type } = setup(stored);
+      type(typed);
+      cmp.saveEdit();
+      const req = http.expectOne(r => r.method === 'PATCH' && r.url.endsWith('/users/1/'));
+      expect(req.request.body).toEqual({ wos_researcher_id: sent });
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('sends nothing when the ID did not change', () => {
+    const { cmp, http, type } = setup('F-6616-2012');
+    type('F-6616-2012 ');
+    cmp.saveEdit();
+    http.expectNone(r => r.method === 'PATCH');
+    expect(cmp.editingUser()).toBeNull();
+  });
+
+  it('shows the server message and keeps the form open when the ID is taken', () => {
+    const shown = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const { cmp, http, type } = setup(null);
+    type('F-6616-2012');
+    cmp.saveEdit();
+    const error = 'ResearcherID F-6616-2012 already belongs to another user.';
+    http.expectOne(r => r.method === 'PATCH').flush({ error }, { status: 409, statusText: 'Conflict' });
+    expect(shown).toHaveBeenCalledWith(error);
+    expect(cmp.editForm()?.wos_researcher_id).toBe('F-6616-2012');
+    shown.mockRestore();
   });
 });
