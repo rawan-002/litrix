@@ -1,13 +1,13 @@
 // Phase 3.5, Slice 1 -- the reviewer-facing queue: ResearchPaper rows
 // with AffiliationVerified IS NULL (REVIEWER_DIRECT entry point only --
 // there is no attestation-review UI yet; that's deferred, see
-// docs/deferred_until_gcp.md). Table + year/has-DOI filters + pagination,
+// docs/deferred_until_gcp.md). Table + search + year/has-DOI filters + pagination,
 // and a small decide dialog (Al-Baha / Not Al-Baha, mandatory reason)
 // per row. On a successful decide, the row is removed from the list and
 // the total is decremented -- no refetch needed. On error, the backend's
 // own code/message is shown verbatim (affiliation-review-error.util.ts),
 // never a silent failure.
-import { Component, computed, inject, signal } from '@angular/core';
+import { Component, DestroyRef, computed, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { firstValueFrom } from 'rxjs';
 import { AffiliationReviewApiService } from './affiliation-review-api.service';
@@ -39,6 +39,14 @@ export class QueueListComponent {
   readonly yearFilter = signal<YearFilter>('2024');
   readonly hasDoiFilter = signal<HasDoiFilter>('');
 
+  /** What is typed in the search box; `query` is what the list shows now. */
+  readonly searchText = signal('');
+  readonly query = signal('');
+  private yearBeforeSearch: YearFilter = '2024';
+  private searchTimer?: ReturnType<typeof setTimeout>;
+  /** Only the newest request may change the list. */
+  private latestLoad = 0;
+
   readonly hasPrevPage = computed(() => this.offset() > 0);
   readonly hasNextPage = computed(() => this.offset() + this.papers().length < this.total());
   readonly rangeStart = computed(() => this.total() === 0 ? 0 : this.offset() + 1);
@@ -57,10 +65,12 @@ export class QueueListComponent {
   );
 
   constructor() {
+    inject(DestroyRef).onDestroy(() => clearTimeout(this.searchTimer));
     this.load();
   }
 
   async load(): Promise<void> {
+    const load = ++this.latestLoad;
     this.loading.set(true);
     this.loadFailed.set(false);
     this.loadError.set(null);
@@ -68,18 +78,47 @@ export class QueueListComponent {
       const yearMin = this.yearFilter() === 'all' ? null : 2024;
       const hasDoi = this.hasDoiFilter() === '' ? undefined : this.hasDoiFilter() === 'true';
       const res = await firstValueFrom(
-        this.api.papers({ yearMin, hasDoi, limit: this.pageSize, offset: this.offset() }),
+        this.api.papers({ yearMin, hasDoi, q: this.query(), limit: this.pageSize, offset: this.offset() }),
       );
+      if (load !== this.latestLoad) return;
       this.papers.set(res.papers);
       this.total.set(res.total);
     } catch (err) {
+      if (load !== this.latestLoad) return;
       this.papers.set([]);
       this.total.set(0);
       this.loadFailed.set(true);
       this.loadError.set(affiliationReviewApiError(err));
     } finally {
-      this.loading.set(false);
+      if (load === this.latestLoad) this.loading.set(false);
     }
+  }
+
+  onSearchInput(text: string): void {
+    this.searchText.set(text);
+    clearTimeout(this.searchTimer);
+    this.searchTimer = setTimeout(() => this.applySearch(), 300);
+  }
+
+  clearSearch(): void {
+    this.searchText.set('');
+    this.applySearch();
+  }
+
+  private applySearch(): void {
+    clearTimeout(this.searchTimer);
+    const q = this.searchText().trim();
+    if (q === this.query()) return;
+    // A search covers every year; clearing it brings the earlier choice back.
+    if (!this.query()) {
+      this.yearBeforeSearch = this.yearFilter();
+      this.yearFilter.set('all');
+    } else if (!q) {
+      this.yearFilter.set(this.yearBeforeSearch);
+    }
+    this.query.set(q);
+    this.offset.set(0);
+    this.load();
   }
 
   setYearFilter(v: YearFilter): void {
@@ -134,8 +173,11 @@ export class QueueListComponent {
     try {
       await firstValueFrom(this.api.decide(paper.paperId, { decision, reason }));
       // Success: remove the row and decrement the total -- no refetch.
-      this.papers.update(ps => ps.filter(p => p.paperId !== paper.paperId));
-      this.total.update(t => Math.max(0, t - 1));
+      // A search may have replaced the list meanwhile; then the total is not ours to change.
+      if (this.papers().some(p => p.paperId === paper.paperId)) {
+        this.papers.update(ps => ps.filter(p => p.paperId !== paper.paperId));
+        this.total.update(t => Math.max(0, t - 1));
+      }
       this.decidingPaper.set(null);
       this.decidingValue.set(null);
       this.decideReason.set('');

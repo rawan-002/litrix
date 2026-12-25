@@ -24,7 +24,7 @@ export class AffiliationReviewApiService {
   // `undefined` (the param left out of `opts` entirely) omits it from the
   // query string altogether, letting the backend's 2024 default apply.
   papers(opts: {
-    yearMin?: number | null; hasDoi?: boolean; limit?: number; offset?: number;
+    yearMin?: number | null; hasDoi?: boolean; limit?: number; offset?: number; q?: string;
   } = {}): Observable<QueueResponse> {
     const params = new URLSearchParams();
     if (opts.yearMin === null) {
@@ -33,6 +33,7 @@ export class AffiliationReviewApiService {
       params.set('yearMin', String(opts.yearMin));
     }
     if (opts.hasDoi !== undefined) params.set('hasDoi', String(opts.hasDoi));
+    if (opts.q) params.set('q', opts.q);
     if (opts.limit !== undefined) params.set('limit', String(opts.limit));
     if (opts.offset !== undefined) params.set('offset', String(opts.offset));
     const qs = params.toString() ? `?${params.toString()}` : '';

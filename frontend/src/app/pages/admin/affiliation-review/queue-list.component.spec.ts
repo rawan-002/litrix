@@ -237,4 +237,134 @@ describe('QueueListComponent', () => {
     c.decideReason.set('A real reason.');
     expect(c.canConfirmDecide()).toBe(true);
   });
+
+  describe('search', () => {
+    const url = (q: string, year = '', offset = 0, doi = '') =>
+      `${BASE}/papers/?yearMin=${year}${doi && `&hasDoi=${doi}`}${q && `&q=${q}`}&limit=25&offset=${offset}`;
+    const typingDelay = () => new Promise(r => setTimeout(r, 330));
+
+    async function open(papers = fakePapers(25, 1), total = 60) {
+      const fixture = TestBed.createComponent(QueueListComponent);
+      httpMock.expectOne(url('', '2024')).flush(page(papers, total));
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const el: HTMLElement = fixture.nativeElement;
+      const input = el.querySelector<HTMLInputElement>('#affiliation-review-search')!;
+      const type = (text: string) => {
+        input.value = text;
+        input.dispatchEvent(new Event('input'));
+        fixture.detectChanges();
+      };
+      const answer = async (address: string, papers: unknown[], total = papers.length) => {
+        httpMock.expectOne(address).flush(page(papers, total));
+        await fixture.whenStable();
+        fixture.detectChanges();
+      };
+      return { fixture, c: fixture.componentInstance, el, input, type, answer };
+    }
+
+    it('has a label and a placeholder, and shows the paper ID on the row and the card', async () => {
+      const { el, input } = await open([fakePaper(8078)], 1);
+      expect(input.placeholder).toBe('Search by title, author, DOI or paper ID');
+      expect(el.querySelector('label[for="affiliation-review-search"]')!.textContent).toContain('Search papers');
+      expect(el.querySelector('ul li')!.textContent).toContain('ID 8078');
+      expect(el.querySelector('tbody tr')!.textContent).toContain('ID 8078');
+      expect(el.querySelector('[aria-label="Clear search"]')).toBeNull();
+    });
+
+    it('waits for the typing to stop, then searches all years from the first page', async () => {
+      const { c, type, answer } = await open();
+      c.nextPage();
+      await answer(url('', '2024', 25), fakePapers(25, 26), 60);
+      type('tour');
+      type(' tour guide ');
+      httpMock.expectNone(r => r.url.includes('q='));
+      await typingDelay();
+      expect(c.yearFilter()).toBe('all');
+      expect(c.offset()).toBe(0);
+      await answer(url('tour+guide'), [fakePaper(7)]);
+      expect(c.total()).toBe(1);
+    });
+
+    it('clearing restores the year filter, even when the year was changed during the search', async () => {
+      const { c, el, type, answer, fixture } = await open();
+      type('tour');
+      await typingDelay();
+      await answer(url('tour'), [fakePaper(7)]);
+      c.setYearFilter('2024');
+      await answer(url('tour', '2024'), []);
+      c.setYearFilter('all');
+      await answer(url('tour'), [fakePaper(7)]);
+      type('tour g');                       // a longer search is not a new start
+      await typingDelay();
+      await answer(url('tour+g'), []);
+      el.querySelector<HTMLButtonElement>('[aria-label="Clear search"]')!.click();
+      fixture.detectChanges();
+      expect(c.searchText()).toBe('');
+      await answer(url('', '2024'), fakePapers(25, 1), 60);
+      expect(c.yearFilter()).toBe('2024');
+    });
+
+    it('keeps "All years" after clearing when that was the choice, and keeps the DOI filter', async () => {
+      const { c, type, answer } = await open();
+      c.setYearFilter('all');
+      await answer(url(''), []);
+      c.setHasDoiFilter('true');
+      await answer(url('', '', 0, 'true'), []);
+      type('x');
+      await typingDelay();
+      await answer(url('x', '', 0, 'true'), []);
+      c.clearSearch();
+      await answer(url('', '', 0, 'true'), []);
+      expect(c.yearFilter()).toBe('all');
+    });
+
+    it('ignores an older response that arrives late', async () => {
+      const { c, type, answer, fixture } = await open();
+      type('old');
+      await typingDelay();
+      const older = httpMock.expectOne(url('old'));
+      type('new');
+      await typingDelay();
+      await answer(url('new'), [fakePaper(2)]);
+      older.flush(page(fakePapers(3, 50), 3));
+      await fixture.whenStable();
+      expect(c.papers().map(p => p.paperId)).toEqual([2]);
+      expect(c.total()).toBe(1);
+      expect(c.loading()).toBe(false);
+    });
+
+    it('an older failure that arrives late shows no error and does not end the loading', async () => {
+      const { c, type, answer, fixture } = await open();
+      type('old');
+      await typingDelay();
+      const older = httpMock.expectOne(url('old'));
+      type('new');
+      await typingDelay();
+      older.flush({ error: 'x' }, { status: 500, statusText: 'Server Error' });
+      await fixture.whenStable();
+      expect(c.loadFailed()).toBe(false);
+      expect(c.loading()).toBe(true);
+      await answer(url('new'), [fakePaper(2)]);
+      expect(c.papers().length).toBe(1);
+    });
+
+    it('says when nothing matches, and keeps the other message without a search', async () => {
+      const { el, type, answer } = await open([], 0);
+      expect(el.textContent).toContain('No pending papers match these filters.');
+      type('zzz');
+      await typingDelay();
+      await answer(url('zzz'), []);
+      expect(el.textContent).toContain('No papers match your search');
+      expect(el.textContent).not.toContain('match these filters');
+    });
+
+    it('sends nothing when the page is closed while typing', async () => {
+      const { fixture, type } = await open();
+      type('tour');
+      fixture.destroy();
+      await typingDelay();
+      httpMock.expectNone(r => r.url.includes('q='));
+    });
+  });
 });

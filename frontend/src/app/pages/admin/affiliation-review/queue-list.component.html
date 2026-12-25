@@ -6,6 +6,22 @@
     </p>
   </div>
 
+  <!-- Search -->
+  <div class="relative mb-3 max-w-xl">
+    <label for="affiliation-review-search" class="sr-only">Search papers by title, author, DOI or paper ID</label>
+    <input #searchBox id="affiliation-review-search" type="text" dir="auto" autocomplete="off" maxlength="200"
+           placeholder="Search by title, author, DOI or paper ID"
+           [value]="searchText()" (input)="onSearchInput(searchBox.value)"
+           class="w-full h-10 pl-3 pr-10 rounded-lg border border-ink-200 bg-white text-sm text-ink-900
+                  placeholder:text-ink-400 focus:border-accent outline-none">
+    @if (searchText()) {
+      <button type="button" aria-label="Clear search" (click)="clearSearch(); searchBox.focus()"
+              class="absolute right-0 top-0 h-10 w-10 text-lg leading-none text-ink-400 hover:text-ink-700 transition-colors">
+        ×
+      </button>
+    }
+  </div>
+
   <!-- Filters -->
   <div class="flex flex-wrap items-center gap-3 mb-4">
     <div class="flex rounded-lg border border-ink-200 overflow-hidden text-sm">
@@ -68,7 +84,10 @@
     <ul class="xl:hidden grid md:grid-cols-2 gap-3">
       @for (p of papers(); track p.paperId) {
         <li class="bg-white rounded-2xl border border-ink-100 p-4 min-w-0 flex flex-col gap-3">
-          <div class="text-sm font-medium text-ink-900 break-words" dir="auto">{{ p.title }}</div>
+          <div>
+            <div class="text-sm font-medium text-ink-900 break-words" dir="auto">{{ p.title }}</div>
+            <div class="text-[11px] text-ink-400 mt-1">ID {{ p.paperId }}</div>
+          </div>
           <dl class="grid grid-cols-[1fr_auto] gap-3 text-xs">
             <div class="min-w-0">
               <dt class="text-ink-400">Authors</dt>
@@ -89,7 +108,7 @@
         </li>
       } @empty {
         <li class="md:col-span-2 bg-white rounded-2xl border border-ink-100 px-6 py-10 text-center text-sm text-ink-400">
-          No pending papers match these filters.
+          {{ query() ? 'No papers match your search' : 'No pending papers match these filters.' }}
         </li>
       }
     </ul>
@@ -110,7 +129,10 @@
         <tbody class="divide-y divide-ink-100">
           @for (p of papers(); track p.paperId) {
             <tr class="hover:bg-ink-50 transition-colors">
-              <td class="px-4 py-3 font-medium text-ink-900 break-words">{{ p.title }}</td>
+              <td class="px-4 py-3 font-medium text-ink-900 break-words">
+                {{ p.title }}
+                <div class="text-[11px] font-normal text-ink-400 mt-0.5">ID {{ p.paperId }}</div>
+              </td>
               <td class="px-4 py-3 text-ink-600">{{ p.pubDateDisplay || p.pubYear || '—' }}</td>
               <td class="px-4 py-3 text-ink-600 break-words">{{ authorsText(p) }}</td>
               <td class="px-4 py-3">
@@ -136,7 +158,7 @@
           } @empty {
             <tr>
               <td colspan="6" class="px-6 py-10 text-center text-sm text-ink-400">
-                No pending papers match these filters.
+                {{ query() ? 'No papers match your search' : 'No pending papers match these filters.' }}
               </td>
             </tr>
           }

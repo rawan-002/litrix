@@ -49,6 +49,14 @@ describe('AffiliationReviewApiService', () => {
     httpMock.expectOne(`${BASE}/papers/?hasDoi=false`).flush({ papers: [], total: 0, limit: 50, offset: 0 });
   });
 
+  it('papers({q}) encodes the search text, and an empty one is left out', () => {
+    service.papers({ q: '50% & a/b' }).subscribe();
+    httpMock.expectOne(`${BASE}/papers/?q=50%25+%26+a%2Fb`).flush({ papers: [], total: 0, limit: 50, offset: 0 });
+
+    service.papers({ q: '' }).subscribe();
+    httpMock.expectOne(`${BASE}/papers/`).flush({ papers: [], total: 0, limit: 50, offset: 0 });
+  });
+
   it('decide() posts to the exact per-paper path with the decision/reason body, never a tenant id', () => {
     service.decide(42, { decision: true, reason: 'Confirmed via OpenAlex.' }).subscribe();
     const req = httpMock.expectOne(`${BASE}/papers/42/decide/`);

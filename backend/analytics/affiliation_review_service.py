@@ -24,9 +24,11 @@ credited on that some other tenant happened to import first. This is a
 real, previously-documented footgun in this codebase, not a style choice.
 """
 import json
+import re
 
 from django.utils import timezone
 
+from doi_pipeline.normalize import normalize_doi
 from wos_export import record_url
 
 from .paper_enrichment import fetch_paper_enrichment
@@ -45,7 +47,39 @@ class AffiliationReviewError(Exception):
 # there is nothing attestation-shaped to list yet in Slice 1).
 # ---------------------------------------------------------------------------
 
-def _build_null_affiliation_where(tenant_id, year_min, department_id, has_doi, source):
+MAX_SEARCH_LENGTH = 200
+_DOI_PREFIX_RE = re.compile(r'(?:https?://)?(?:dx\.|www\.)?doi\.org/|\bdoi:\s*', re.IGNORECASE)
+
+
+def _build_search_where(tenant_id, q):
+    """(SQL, params) for the search box, or None when `q` is empty. Every word must
+    be found in the title, the DOI, a printed author name, or the Arabic or English
+    name of a linked member of this tenant; different words may be found in
+    different places. A number also finds the paper with that ID."""
+    q = (q or '').replace('\x00', '').strip()[:MAX_SEARCH_LENGTH].strip()
+    if not q:
+        return None
+    clauses, params = [], []
+    for word in (_DOI_PREFIX_RE.sub('', q) or q).split():
+        # "Alghamdi, Saeed" and a DOI copied with the full stop after it.
+        word = normalize_doi(word) or word.strip(',;') or word
+        pattern = '%' + re.sub(r'([\\%_])', r'\\\1', word) + '%'
+        clauses.append('''(rp."Title" ILIKE %s OR rp."DOI" ILIKE %s OR EXISTS (
+            SELECT 1 FROM "Authors" sa
+            LEFT JOIN "Users" su ON su."UserID" = sa."UserID" AND su."TenantID" = %s
+            WHERE sa."PaperID" = rp."PaperID"
+              AND CONCAT_WS(' ', sa."AuthorNameRaw", su."FullName_Ar", su."ScholarDisplayName",
+                            su."FirstName", su."MiddleName", su."LastName") ILIKE %s
+        ))''')
+        params += [pattern, pattern, tenant_id, pattern]
+    sql = ' AND '.join(clauses)
+    if q.isdecimal():
+        sql = f'({sql} OR rp."PaperID" = %s)'
+        params.append(int(q))
+    return sql, params
+
+
+def _build_null_affiliation_where(tenant_id, year_min, department_id, has_doi, source, q=None):
     """Shared WHERE-clause + params for both the list and count queries
     below, so the two can never silently drift apart. Every ResearchPaper
     row is matched via EXISTS (never a JOIN) specifically so no DISTINCT is
@@ -82,6 +116,11 @@ def _build_null_affiliation_where(tenant_id, year_min, department_id, has_doi, s
             WHERE a2."PaperID" = rp."PaperID" AND wi."DepartmentID" = %s
         )''')
         params.append(department_id)
+
+    search = _build_search_where(tenant_id, q)
+    if search:
+        where.append(search[0])
+        params += search[1]
 
     return ' AND '.join(where), params
 
@@ -140,7 +179,7 @@ def get_wos_evidence(cur, user, paper_id):
 
 
 def list_null_affiliation_papers(cur, user, year_min=2024, department_id=None,
-                                  has_doi=None, source=None, limit=50, offset=0):
+                                  has_doi=None, source=None, limit=50, offset=0, q=None):
     """Tenant-scoped (via Authors -> Users.TenantID, see module docstring),
     default `year_min=2024` per the Phase 3.5 brief's stated priority --
     pass `year_min=None` to see every year including PubYear IS NULL rows
@@ -153,7 +192,7 @@ def list_null_affiliation_papers(cur, user, year_min=2024, department_id=None,
         raise AffiliationReviewError("permission_denied")
 
     where_sql, params = _build_null_affiliation_where(
-        user.tenant_id, year_min, department_id, has_doi, source)
+        user.tenant_id, year_min, department_id, has_doi, source, q)
 
     cur.execute(
         f'''SELECT rp."PaperID", rp."Title", rp."PubYear", rp."DOI", rp."VerificationSource",

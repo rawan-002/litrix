@@ -7,7 +7,8 @@ REVIEWER_DIRECT entry point only.
          tenant-scoped (Authors -> Users.TenantID -- see
          affiliation_review_service.py's own warning), default
          ?year_min=2024, plus optional ?departmentId=&hasDoi=&source=&
-         limit=&offset=.
+         q=&limit=&offset=. `q` searches title, DOI, author and member
+         names, and the paper ID.
     POST /api/affiliation-review/papers/<id>/decide/       -> REVIEWER_DIRECT:
          {"decision": true|false, "reason": "..."} -> writes
          AffiliationVerified on the paper and one AffiliationAttestation
@@ -121,6 +122,7 @@ def null_affiliation_papers(request):
             papers, total = svc.list_null_affiliation_papers(
                 cur, request.user, year_min=year_min, department_id=department_id,
                 has_doi=has_doi, source=source, limit=limit, offset=offset,
+                q=params.get('q'),
             )
     except svc.AffiliationReviewError as exc:
         return _error_response(exc)
