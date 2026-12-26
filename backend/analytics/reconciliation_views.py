@@ -3,7 +3,7 @@ Admin author-reconciliation endpoints — the page where an admin works
 through author matches that were not strong enough to link automatically
 (author_linking.py), one at a time.
 
-    GET  /api/admin/author-review-queue/                        → list items
+    GET  /api/admin/author-review-queue/                        → one page of items
     GET  /api/admin/author-review-queue/stats/                  → counters
     POST /api/admin/author-review-queue/<id>/decide/            → CONFIRM / REJECT / SKIP
     POST /api/admin/author-review-queue/unlinked/<id>/confirm/  → link again a
@@ -17,6 +17,8 @@ reason are not shown and cannot be decided.
 Every check runs before the first write: returning a Response inside
 transaction.atomic() COMMITS, so nothing may be written before a refusal.
 """
+import re
+
 from django.db import connection, transaction
 from rest_framework import status as http
 from rest_framework.decorators import api_view, permission_classes
@@ -95,7 +97,26 @@ def _item(r):
     }
 
 
-# GET /api/admin/author-review-queue/
+_PAGE_SIZE, _MAX_PAGE_SIZE = 20, 200
+
+# Where the next page starts: after this queue row (q) or this unlinked
+# "Authors" row (u). By ID and not by offset, because a decided item leaves the
+# list and an offset would then skip one.
+_CURSOR_RE = re.compile(r'(q|u)-([1-9][0-9]{0,9})')
+_MAX_ID = 2**31 - 1
+
+
+def _parse_cursor(text, has_unlinked):
+    """(part, last ID already sent), or None when it is not a valid cursor."""
+    m = _CURSOR_RE.fullmatch(text)
+    if not m or int(m.group(2)) > _MAX_ID or (m.group(1) == 'u' and not has_unlinked):
+        return None
+    return m.group(1), int(m.group(2))
+
+
+# GET /api/admin/author-review-queue/?status=&cursor=&limit=
+# {"items": [...], "nextCursor": string or null}. Queue rows come first, newest
+# first; REJECTED and ALL continue with the members unlinked by hand.
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def review_queue_list(request):
@@ -106,14 +127,23 @@ def review_queue_list(request):
     if status_filter not in ('PENDING', 'CONFIRMED', 'REJECTED', 'SKIPPED', 'ALL'):
         return Response({'error': 'invalid_status'}, status=http.HTTP_400_BAD_REQUEST)
 
+    has_unlinked = status_filter in ('REJECTED', 'ALL')
+    part, after = 'q', _MAX_ID + 1
+    if 'cursor' in request.GET:
+        cursor = _parse_cursor(request.GET['cursor'], has_unlinked)
+        if not cursor:
+            return Response({'error': 'invalid_cursor'}, status=http.HTTP_400_BAD_REQUEST)
+        part, after = cursor
+
     try:
-        limit = max(1, min(int(request.GET.get('limit', 50)), 200))
+        limit = max(1, min(int(request.GET.get('limit', _PAGE_SIZE)), _MAX_PAGE_SIZE))
     except ValueError:
-        limit = 50
+        limit = _PAGE_SIZE
+    wanted = limit + 1  # the extra row only tells whether there is a next page
 
     tenant_id = request.user.tenant_id
     with connection.cursor() as cur:
-        rows = _rows(cur, f'''
+        rows = [] if part == 'u' else _rows(cur, f'''
             SELECT q."ReviewID" AS review_id, q."PaperID" AS paper_id, rp."Title" AS title, rp."DOI" AS doi,
                    rp."PubYear" AS pub_year, rp."ExcludedReason" AS excluded, q."ScrapedName" AS printed_name,
                    q."ScrapedAffiliation" AS printed_address, u."UserID" AS user_id,
@@ -122,11 +152,11 @@ def review_queue_list(request):
             FROM "AuthorReviewQueue" q
             JOIN "ResearchPaper" rp ON rp."PaperID" = q."PaperID"
             LEFT JOIN "Users" u     ON u."UserID" = q."SuggestedUserID" AND u."TenantID" = rp."TenantID"
-            WHERE {_VISIBLE} AND (%s = 'ALL' OR q."Status" = %s)
-            ORDER BY q."CreatedAt" DESC, q."ReviewID" DESC
+            WHERE {_VISIBLE} AND (%s = 'ALL' OR q."Status" = %s) AND q."ReviewID" < %s
+            ORDER BY q."ReviewID" DESC
             LIMIT %s
-        ''', [tenant_id, status_filter, status_filter, limit])
-        if status_filter in ('REJECTED', 'ALL'):
+        ''', [tenant_id, status_filter, status_filter, after, wanted])
+        if has_unlinked and len(rows) < wanted:
             rows += _rows(cur, f'''
                 SELECT a."AuthorLinkID" AS author_link_id, a."PaperID" AS paper_id, rp."Title" AS title,
                        rp."DOI" AS doi, rp."PubYear" AS pub_year, rp."ExcludedReason" AS excluded,
@@ -136,15 +166,20 @@ def review_queue_list(request):
                 FROM "Authors" a
                 JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
                 JOIN "Users" u ON u."UserID"::text = {_UNLINKED_USER} AND u."TenantID" = rp."TenantID"
-                WHERE {_VISIBLE} AND a."UserID" IS NULL
+                WHERE {_VISIBLE} AND a."UserID" IS NULL AND a."AuthorLinkID" < %s
                   AND NOT EXISTS (SELECT 1 FROM "Authors" l
                                   WHERE l."PaperID" = a."PaperID" AND l."UserID" = u."UserID")
                   AND NOT EXISTS (SELECT 1 FROM "AuthorReviewQueue" q
                                   WHERE q."PaperID" = a."PaperID" AND q."SuggestedUserID" = u."UserID")
                 ORDER BY a."AuthorLinkID" DESC
                 LIMIT %s
-            ''', [tenant_id, limit])
-    return Response([_item(r) for r in rows])
+            ''', [tenant_id, after if part == 'u' else _MAX_ID + 1, wanted - len(rows)])
+
+    page, next_cursor = rows[:limit], None
+    if len(rows) > limit:
+        last = page[-1]
+        next_cursor = f"q-{last['review_id']}" if last.get('review_id') else f"u-{last['author_link_id']}"
+    return Response({'items': [_item(r) for r in page], 'nextCursor': next_cursor})
 
 
 # ---------------------------------------------------------------------------

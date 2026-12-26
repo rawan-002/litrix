@@ -1,4 +1,4 @@
-import { Component, HostListener, computed, inject, signal } from '@angular/core';
+import { Component, ElementRef, HostListener, computed, effect, inject, signal, viewChild } from '@angular/core';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
 import { environment } from '../../../environments/environment';
@@ -22,6 +22,11 @@ export interface ReviewItem {
   status: 'PENDING' | 'CONFIRMED' | 'REJECTED' | 'SKIPPED' | 'UNLINKED';
 }
 
+interface ReviewPage {
+  items: ReviewItem[];
+  nextCursor: string | null;
+}
+
 type Tab = 'PENDING' | 'REJECTED' | 'SKIPPED';
 type Decision = 'CONFIRMED' | 'REJECTED' | 'SKIPPED';
 
@@ -29,6 +34,9 @@ interface DecisionResult {
   verification: 'will_verify' | 'needs_manual_review' | 'unchanged' | null;
   paperExcluded: boolean;
 }
+
+/** Fetch the next page on its own when decisions leave fewer items than this. */
+const MIN_ITEMS = 5;
 
 const ERRORS: Record<string, string> = {
   no_suggested_user: 'This suggestion has no member to link. Nothing was changed.',
@@ -50,6 +58,9 @@ export class AuthorReconciliationComponent {
   private readonly http = inject(HttpClient);
   private readonly base = `${environment.apiBaseUrl}/admin/author-review-queue`;
   private loadSeq = 0;
+  /** Every item received in this tab, decided ones too, so none is shown twice. */
+  private seen = new Set<string>();
+  private readonly listEnd = viewChild<ElementRef<HTMLElement>>('listEnd');
 
   readonly tabs: { key: Tab; label: string }[] = [
     { key: 'PENDING', label: 'Pending' },
@@ -60,6 +71,11 @@ export class AuthorReconciliationComponent {
   readonly tab = signal<Tab>('PENDING');
   readonly items = signal<ReviewItem[]>([]);
   readonly loading = signal(true);
+  readonly nextCursor = signal<string | null>(null);
+  readonly loadingMore = signal(false);
+  readonly moreError = signal('');
+  /** A further page was loaded and it was the last one. */
+  readonly endReached = signal(false);
   readonly submitting = signal(false);
   readonly loadError = signal('');
   readonly error = signal('');
@@ -70,6 +86,21 @@ export class AuthorReconciliationComponent {
 
   constructor() {
     void this.load();
+
+    // Load the next page shortly before the end of the list is on screen. A new
+    // observer always reports once, so a page too short to push the end away is
+    // followed by the next one. After a failure nothing is observed: only
+    // "Try again" asks again.
+    effect((onCleanup) => {
+      const end = this.listEnd()?.nativeElement;
+      if (!end || !this.nextCursor() || this.loadingMore() || this.moreError()) return;
+      if (typeof IntersectionObserver === 'undefined') return;
+      const observer = new IntersectionObserver((entries) => {
+        if (entries.some((e) => e.isIntersecting)) void this.loadMore();
+      }, { rootMargin: '0px 0px 400px 0px' });
+      observer.observe(end);
+      onCleanup(() => observer.disconnect());
+    });
   }
 
   selectTab(tab: Tab): void {
@@ -84,10 +115,16 @@ export class AuthorReconciliationComponent {
     const seq = ++this.loadSeq;
     this.loading.set(true);
     this.loadError.set('');
+    this.nextCursor.set(null);
+    this.loadingMore.set(false);
+    this.moreError.set('');
+    this.endReached.set(false);
     try {
-      const items = await firstValueFrom(
-        this.http.get<ReviewItem[]>(`${this.base}/`, { params: { status: this.tab(), limit: 200 } }));
-      if (seq === this.loadSeq) this.items.set(items);
+      const page = await this.fetchPage();
+      if (seq !== this.loadSeq) return;
+      this.seen.clear();
+      this.items.set(this.unseen(page.items));
+      this.nextCursor.set(page.nextCursor);
     } catch (err) {
       if (seq === this.loadSeq) {
         this.items.set([]);
@@ -96,6 +133,48 @@ export class AuthorReconciliationComponent {
     } finally {
       if (seq === this.loadSeq) this.loading.set(false);
     }
+  }
+
+  async loadMore(): Promise<void> {
+    const cursor = this.nextCursor();
+    if (!cursor || this.loading() || this.loadingMore()) return;
+    const seq = this.loadSeq;
+    this.loadingMore.set(true);
+    this.moreError.set('');
+    try {
+      const page = await this.fetchPage(cursor);
+      if (seq !== this.loadSeq) return; // the tab changed meanwhile
+      this.items.update((all) => [...all, ...this.unseen(page.items)]);
+      this.nextCursor.set(page.nextCursor);
+      this.endReached.set(!page.nextCursor);
+    } catch (err) {
+      if (seq === this.loadSeq) this.moreError.set(this.message(err, 'More papers could not be loaded.'));
+    } finally {
+      if (seq === this.loadSeq) this.loadingMore.set(false);
+    }
+    if (seq === this.loadSeq) this.fillUp();
+  }
+
+  /** Not after a failure: that waits for "Try again". */
+  private fillUp(): void {
+    if (this.items().length < MIN_ITEMS && !this.moreError()) void this.loadMore();
+  }
+
+  private fetchPage(cursor?: string): Promise<ReviewPage> {
+    return firstValueFrom(this.http.get<ReviewPage>(`${this.base}/`, {
+      params: { status: this.tab(), ...(cursor ? { cursor } : {}) },
+    }));
+  }
+
+  itemKey(item: ReviewItem): string {
+    return item.reviewId !== null ? `q-${item.reviewId}` : `u-${item.authorLinkId}`;
+  }
+
+  private unseen(items: ReviewItem[]): ReviewItem[] {
+    return items.filter((i) => {
+      const key = this.itemKey(i);
+      return !this.seen.has(key) && this.seen.add(key);
+    });
   }
 
   async decide(item: ReviewItem, decision: Decision): Promise<void> {
@@ -110,8 +189,7 @@ export class AuthorReconciliationComponent {
       const result = await firstValueFrom(this.http.post<DecisionResult>(url, { decision }));
       this.items.update((all) => all.filter((i) => i !== item));
       this.notice.set(this.outcome(item, decision, result));
-      // The list holds at most 200 items; fetch the next ones when it runs out.
-      if (!this.items().length) void this.load();
+      this.fillUp();
     } catch (err) {
       this.error.set(this.message(err, 'The decision was not saved. Please try again.'));
     } finally {

@@ -408,7 +408,7 @@ class EndpointTests(DbTest):
     def items(self, paper, status='PENDING', **kw):
         code, data = self.call(views.review_queue_list, data={'status': status, 'limit': 200}, **kw)
         self.assertEqual(code, 200)
-        return [i for i in data if i['paperId'] == paper]
+        return [i for i in data['items'] if i['paperId'] == paper]
 
     def snapshot(self, paper):
         return (self.one('SELECT q::text FROM "AuthorReviewQueue" q WHERE "PaperID" = %s', paper),
@@ -510,6 +510,95 @@ class EndpointTests(DbTest):
         before = self.snapshot(paper)
         self.assertEqual(self.decide(review, 'CONFIRMED', tenant=self.tenant2)[0], 404)
         self.assertEqual(self.snapshot(paper), before)
+
+    # -- paging ---------------------------------------------------------------
+
+    def page(self, status, cursor=None, tenant=None, **data):
+        if cursor is not None:
+            data['cursor'] = cursor
+        code, body = self.call(views.review_queue_list, data={'status': status, **data}, tenant=tenant)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(set(body), {'items', 'nextCursor'})
+        return [('q', i['reviewId']) if i['reviewId'] else ('u', i['authorLinkId']) for i in body['items']], body['nextCursor']
+
+    def pages(self, status, between=None, **kw):
+        """Every page until nextCursor is null. between(page) runs after each one."""
+        out, cursor = [], None
+        while True:
+            got, cursor = self.page(status, cursor, **kw)
+            out.append(got)
+            if not cursor:
+                return out
+            self.assertLess(len(out), 20)
+            if between:
+                between(got)
+
+    def fill(self, queued, status='PENDING', unlinked=0):
+        """An otherwise empty tenant's lists, newest first."""
+        self.cur.execute('DELETE FROM "AuthorReviewQueue"')
+        rows = [('q', self.queue(self.paper(), self.uid, status)) for _ in range(queued)]
+        links = [('u', self.author(self.paper(), None, f'unlinked_20261225_was_user_{self.uid}')) for _ in range(unlinked)]
+        return rows[::-1] + links[::-1]
+
+    def test_pages_of_20_without_a_gap_or_a_repeat(self):
+        expected = self.fill(45)
+        pages = self.pages('PENDING')
+        self.assertEqual([len(p) for p in pages], [20, 20, 5])
+        self.assertEqual(sum(pages, []), expected)
+
+    def test_deciding_items_between_pages_skips_nothing(self):
+        expected = self.fill(45)
+
+        def decide_some(page):
+            for (_, review), decision in zip(page[::2] + page[-1:], ['CONFIRMED', 'REJECTED', 'SKIPPED'] * 7):
+                self.assertEqual(self.decide(review, decision)[0], 200)
+        # 11 decisions per page, the item the cursor points at included.
+        self.assertEqual(sum(self.pages('PENDING', decide_some), []), expected)
+
+    def test_new_items_do_not_disturb_the_next_page(self):
+        expected = self.fill(25)
+        got = self.pages('PENDING', lambda _: self.queue(self.paper(), self.uid))
+        self.assertEqual(sum(got, []), expected)
+
+    def test_one_page_crosses_from_queue_rows_to_unlinked_rows(self):
+        for status in ('REJECTED', 'ALL'):
+            expected = self.fill(25, 'REJECTED', unlinked=40) if status == 'REJECTED' else expected
+            pages = self.pages(status)
+            self.assertEqual([len(p) for p in pages], [20, 20, 20, 5])
+            self.assertEqual([kind for kind, _ in pages[1]], ['q'] * 5 + ['u'] * 15)
+            self.assertEqual(sum(pages, []), expected)
+
+    def test_linking_unlinked_members_again_between_pages_skips_nothing(self):
+        expected = self.fill(5, 'REJECTED', unlinked=40)
+
+        def relink(page):
+            for kind, link in page[-3:]:
+                self.assertEqual((kind, self.call(views.review_unlinked_confirm, 'post', author_link_id=link)[0]), ('u', 200))
+        self.assertEqual(sum(self.pages('REJECTED', relink), []), expected)
+
+    def test_exact_multiples_of_20_have_no_empty_last_page(self):
+        self.fill(40)
+        self.assertEqual([len(p) for p in self.pages('PENDING')], [20, 20])
+        expected = self.fill(20, 'REJECTED', unlinked=20)  # the first part ends exactly with the page
+        first, cursor = self.page('REJECTED')
+        self.assertEqual((len(first), cursor), (20, f'q-{first[-1][1]}'))
+        self.assertEqual(sum(self.pages('REJECTED'), []), expected)
+        self.assertEqual([len(p) for p in self.pages('PENDING')], [0])
+
+    def test_invalid_cursor_is_refused(self):
+        for status, cursor in [('REJECTED', c) for c in ('', 'x', '5', 'q-', 'q-0', 'q--1', 'q-1 ', 'q-1\n', 'z-1', 'q-٣',
+                                                         'q-2147483648', "q-1' OR 1=1", 'Q-1')] + [('PENDING', 'u-1')]:
+            with self.subTest(status=status, cursor=cursor):
+                code, body = self.call(views.review_queue_list, data={'status': status, 'cursor': cursor})
+                self.assertEqual((code, body), (400, {'error': 'invalid_cursor'}))
+
+    def test_a_cursor_never_opens_another_tenant_or_a_non_admin(self):
+        self.fill(25, 'REJECTED', unlinked=5)
+        _, cursor = self.page('REJECTED')
+        for c in (None, cursor, 'q-2147483647', 'u-2147483647'):
+            self.assertEqual(self.page('REJECTED', c, tenant=self.tenant2), ([], None))
+            data = {'status': 'REJECTED', **({'cursor': c} if c else {})}
+            self.assertEqual(self.call(views.review_queue_list, data=data, user_type='Dean')[0], 403)
 
     def test_stats_count_wrong_author_items(self):
         before = self.call(views.review_queue_stats)[1]['pending']

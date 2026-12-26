@@ -39,7 +39,7 @@
     <div class="text-center py-16 text-sm text-ink-400">Loading…</div>
   } @else if (!loadError()) {
     <ul class="flex flex-col gap-4">
-      @for (item of items(); track item.reviewId ?? 'link-' + item.authorLinkId) {
+      @for (item of items(); track itemKey(item)) {
         <li class="bg-white rounded-2xl border border-ink-100 p-5 min-w-0">
           <h2 class="text-sm font-medium text-ink-900 break-words" dir="auto">{{ item.paperTitle }}</h2>
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-xs text-ink-500">
@@ -109,11 +109,28 @@
             }
           </div>
         </li>
-      } @empty {
+      }
+      @if (!items().length && !nextCursor()) {
         <li class="bg-white rounded-2xl border border-ink-100 px-6 py-10 text-center text-sm text-ink-400">
           {{ tab() === 'PENDING' ? 'Nothing to review.' : 'Nothing here.' }}
         </li>
       }
     </ul>
+
+    <!-- Outside scroll anchoring, so a new page never moves what is being read. The button
+         stays in place through every state, so keyboard focus is not lost. -->
+    @if (nextCursor() || (endReached() && items().length)) {
+      <div #listEnd class="text-center mt-4 [overflow-anchor:none]">
+        @if (moreError()) {
+          <p role="alert" class="mb-2 text-sm text-red-800">{{ moreError() }}</p>
+        }
+        <button type="button" (click)="loadMore()" [attr.aria-disabled]="loadingMore() || !nextCursor() || null"
+                [class.border-transparent]="!nextCursor()" [class.border-ink-200]="nextCursor()"
+                [class.hover:bg-ink-50]="nextCursor()" [class.cursor-default]="!nextCursor()"
+                class="px-4 py-1.5 rounded-lg border text-ink-600 text-sm font-medium transition-colors">
+          {{ loadingMore() ? 'Loading…' : moreError() ? 'Try again' : nextCursor() ? 'Load more' : 'End of list' }}
+        </button>
+      </div>
+    }
   }
 </div>
