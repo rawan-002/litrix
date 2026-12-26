@@ -11,8 +11,10 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -42,6 +44,7 @@ _streams += [sys.stdout, sys.stderr]
 sys.modules['author_affiliation'].ensure_albaha_detector()
 import orcid  # noqa: E402
 import scholar  # noqa: E402
+import openalex_new_papers  # noqa: E402
 import scholar_new_papers  # noqa: E402
 import scrape_via_serpapi  # noqa: E402
 from analytics import paper_submission_service, reconciliation_views as views  # noqa: E402
@@ -634,6 +637,124 @@ class SharedConnection:
     rollback = close = commit
 
 
+def everything(test):
+    """Row count and content of every table an importer writes to."""
+    return [test.one(f'SELECT count(*), md5(string_agg(t::text, \'|\' ORDER BY t::text)) FROM "{t}" t')
+            for t in ('ResearchPaper', 'Authors', 'AuthorReviewQueue', 'ImportRun', 'PaperImportRecord', 'Researcher',
+                      'PaperFieldProvenance', 'Journals')]
+
+
+NON_PAPERS = ('software', 'dataset', 'paratext', 'supplementary-materials', 'peer-review', 'erratum', 'retraction')
+
+
+class NonPaperTests(DbTest):
+    """Works whose OpenAlex type says they are not a paper."""
+
+    def typed(self, kind, *ships, doi=None, **kw):
+        work = {**self.work(*(ships or [ship('Sami Harbi', **STRONG)]), **kw), 'type': kind}
+        if doi:
+            work['doi'] = f'https://doi.org/{doi}'
+        if kind is None:
+            del work['type']
+        return work
+
+    def stored_row(self, work):
+        return self.one('SELECT rp::text FROM "ResearchPaper" rp WHERE LOWER("DOI") = %s', orcid.work_doi(work))
+
+    def test_each_type_is_not_stored(self):
+        before = everything(self)
+        for kind in NON_PAPERS:
+            with self.subTest(type=kind):
+                work = self.typed(kind, doi=f'10.5281/zenodo.{kind}')
+                for apply in (False, True):
+                    r = self.sync(work, apply=apply)
+                    self.assertEqual((r['action'], r['reason'], r['paper_id'], r['was_new']),
+                                     ('skipped', 'openalex_type', None, False))
+                self.assertEqual(orcid.upsert_work(self.cur, work, self.uid), (None, False))
+        self.assertEqual(everything(self), before)
+
+    def test_zenodo_article_and_missing_type_are_stored_as_before(self):
+        for n, kind in enumerate(('article', None, 'something-new')):
+            with self.subTest(type=kind):
+                work = self.typed(kind, doi=f'10.5281/zenodo.99{n}')
+                r = self.sync(work)
+                self.assertEqual((r['action'], r['was_new'], self.linked(r['paper_id'])), ('linked', True, [self.uid]))
+                self.assertIsNone(self.lock(r['paper_id'])[2])
+                paper, new = orcid.upsert_work(self.cur, self.typed(kind), self.uid)
+                self.assertTrue(paper and new)
+
+    def test_a_stored_paper_stays_as_it_is(self):
+        for kind in NON_PAPERS:
+            with self.subTest(type=kind):
+                paper = self.paper()  # no abstract, journal or OpenAlex ID: a sync would fill them
+                work = {**self.typed(kind, paper=paper), 'cited_by_count': 7, 'abstract_inverted_index': {'Text': [0]}}
+                before = everything(self)
+                r = self.sync(work)
+                self.assertEqual((r['action'], r['paper_id']), ('skipped', paper))
+                self.assertEqual(orcid.upsert_work(self.cur, work, self.uid), (paper, False))
+                self.assertEqual(everything(self), before)
+                self.assertEqual(self.sync({**work, 'type': 'article'})['action'], 'linked')  # the same work as a paper
+                self.assertNotEqual(everything(self), before)
+
+    def test_same_title_never_gives_a_stored_paper_the_software_doi(self):
+        paper = self.paper()
+        title = self.one('UPDATE "ResearchPaper" SET "DOI" = NULL WHERE "PaperID" = %s RETURNING "Title"', paper)
+        self.assertEqual(self.sync({**self.typed('software'), 'title': title})['paper_id'], paper)
+        self.assertIsNone(self.one('SELECT "DOI" FROM "ResearchPaper" WHERE "PaperID" = %s', paper))
+
+    def run_openalex(self, works, *mode):
+        shared, out = SharedConnection(), io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(out), \
+                patch.multiple(openalex_new_papers, db=lambda: shared, REPORTS_DIR=Path(folder),
+                               openalex_get=lambda *a, **k: {'works_count': len(works)},
+                               openalex_works_with_status=lambda a: (works, openalex_new_papers.PAGINATION_COMPLETE)), \
+                patch.object(openalex_new_papers.import_provenance, 'create_and_commit_import_run_psycopg2',
+                             lambda *a, **k: self.import_run('OPENALEX')), \
+                patch.object(openalex_new_papers.import_provenance, 'close_import_run_with_aggregate_counts_psycopg2'), \
+                patch.object(sys, 'argv', ['x', *mode, '--user', str(self.uid)]):
+            openalex_new_papers.main()
+            report, = Path(folder).glob('*.json')
+            return json.loads(report.read_text(encoding='utf-8'))['runs'][0], out.getvalue()
+
+    def test_openalex_run_lists_skipped_and_new_works(self):
+        stored = self.paper()
+        works = [self.typed('article', doi='10.5281/zenodo.1'),
+                 self.typed('article', ship('Sami Harbi', OURS)), self.typed(None, ship('Sami Harbi', CAIRO)),
+                 self.typed('software', doi='10.5281/zenodo.2'), {**self.typed('article'), 'title': 'Table of Contents'},
+                 self.typed('dataset', paper=stored), self.typed('article', paper=self.paper())]
+        expected = [('linked', 'article'), ('review', 'article'), ('report_only', None), ('skipped', 'software'),
+                    ('skipped', 'article')]
+        before = everything(self)
+        dry, printed = self.run_openalex(works, '--dry-run')
+        self.assertEqual(everything(self), before)
+
+        self.assertEqual([(n['decision'], n['type']) for n in dry['new_works']], expected)
+        self.assertEqual(dry['new_works'][0], {'title': works[0]['title'], 'doi': '10.5281/zenodo.1', 'year': 2026,
+                                               'type': 'article', 'decision': 'linked', 'reason': None})
+        self.assertEqual((dry['papers_new'], dry['papers_updated'], dry['papers_skipped']), (2, 1, 3))
+        self.assertEqual([(s['title'], s['doi'], s['type'], s['reason'], s['paper_id']) for s in dry['skipped_works']], [
+            (works[3]['title'], '10.5281/zenodo.2', 'software', 'openalex_type', None),
+            ('Table of Contents', orcid.work_doi(works[4]), 'article', 'title_pattern', None),
+            (works[5]['title'], orcid.work_doi(works[5]), 'dataset', 'openalex_type', stored)])
+        for text in ('New works: 5', 'Skipped works: 3', '10.5281/zenodo.2 | type software', f'PaperID {stored} is stored'):
+            self.assertIn(text, printed)
+
+        applied, printed = self.run_openalex(works, '--apply')
+        self.assertEqual((applied['papers_new'], applied['papers_skipped'], applied['papers_failed'],
+                          applied['skipped_works']), (2, 3, 0, dry['skipped_works']))
+        self.assertIn('Skipped works: 3', printed)
+        self.assertEqual([bool(self.stored_row(w)) for w in works], [True, True, False, False, False, True, True])
+
+    def test_orcid_sync_lists_skipped_works(self):
+        shared, out = SharedConnection(), io.StringIO()
+        works = [self.typed('software', doi='10.5281/zenodo.3'), self.typed('article')]
+        with patch.object(orcid, 'db', lambda: shared), redirect_stdout(out):
+            orcid.mode_sync(works, self.uid, 'orcid_lookup', orcid=MINE)
+        self.assertIn('10.5281/zenodo.3 | type software', out.getvalue())
+        self.assertIn('new=1 existing=0 linked=1 failed=0 duplicate_in_run=0 skipped_non_paper=1', out.getvalue())
+        self.assertEqual([bool(self.stored_row(w)) for w in works], [False, True])
+
+
 SCHOLAR_ID = 'scholar-test-id'
 
 
@@ -721,6 +842,46 @@ class ScholarTests(DbTest):
         return found
 
     LINKED = ('scholar_id_verified', 'Sami Harbi', 1)
+
+    def test_openalex_knows_the_new_article_only_as_a_non_paper(self):
+        n = 0
+        for script in ('scholar', 'new_papers'):
+            self.older_paper()
+            for kind in NON_PAPERS:
+                with self.subTest(script=script, type=kind):
+                    n += 1
+                    art = self.article(n)
+                    self.known(art, ship('Sami Harbi', **STRONG), doi=f'10.5281/zenodo.{n}', wid=f'W{n}')['type'] = kind
+                    counts = [r[0] for r in everything(self)[:3]]
+                    printed = self.run_script(script, art)
+                    self.assertEqual([r[0] for r in everything(self)[:3]], counts)
+                    self.assertIsNone(self.one('SELECT "PaperID" FROM "ResearchPaper" WHERE "Title" = %s', art['title']))
+                    self.assertIn(f'10.5281/zenodo.{n} | type {kind}', printed)
+                    self.assertRegex(printed, r'Skipped \((non-paper|not a paper)\): 1\b')
+
+    def test_a_paper_wins_over_its_own_software_record(self):
+        for n, script in enumerate(('scholar', 'new_papers'), 1):
+            with self.subTest(script=script):
+                self.older_paper()
+                art, mine = self.article(n), ship('Sami Harbi', **STRONG)
+                self.known(art, mine, doi=f'10.5281/zenodo.{n}', wid=f'W{n}')['type'] = 'software'
+                self.known(art, mine, doi=f'10.9999/sch-{n}', wid=f'W1{n}')['type'] = 'article'
+                self.assertNotIn('Skipped works', self.run_script(script, art))
+                paper, links, _, _ = self.state(art)
+                self.assertEqual(len(links), 1)
+                self.assertEqual(self.one('SELECT "DOI" FROM "ResearchPaper" WHERE "PaperID" = %s', paper),
+                                 f'10.9999/sch-{n}')
+
+    def test_stored_article_or_another_year_is_not_skipped(self):
+        stored, later = self.article(1), self.article(2)
+        self.known(stored, ship('Sami Harbi', **STRONG), doi='10.5281/zenodo.1', wid='W1')['type'] = 'software'
+        self.known(later, ship('Sami Harbi', **STRONG), doi='10.5281/zenodo.2', wid='W2', year=2025)['type'] = 'erratum'
+        paper = self.stored(stored)
+        self.assertNotIn('Skipped works', self.run_script('scholar', stored, later))
+        for art in (stored, later):
+            self.assertEqual(self.one('SELECT "DOI", "ExcludedReason" FROM "ResearchPaper" WHERE "Title" = %s',
+                                      art['title']), (None, None))
+        self.assertEqual(self.state(stored)[0], paper)
 
     def test_strong_link_in_every_script(self):
         for n, script in enumerate(('scholar', 'new_papers', 'serpapi'), 1):

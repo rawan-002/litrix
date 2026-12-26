@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
 import author_linking
-from non_paper_filter import classify_non_paper_title
+from non_paper_filter import classify_non_paper_title, non_paper_type, print_skipped, skipped_line
 from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
@@ -131,7 +131,38 @@ def fetch_scholar_profile(scholar_id):
 
 # The last title search. author_linking.py needs the same works to see who wrote
 # the paper, and a second search would be paid again.
-_last_search = (None, [])
+# (title, works that are papers, works that are not)
+_last_search = (None, [], [])
+
+
+def _same_work(w, title, lastnames):
+    """Same title, and a shared surname."""
+    if normalize_title(w.get("title") or "") != normalize_title(title):
+        return False
+    oa_authors = ' '.join(
+        (ship.get("author", {}).get("display_name") or '').lower()
+        for ship in (w.get("authorships") or [])
+    )
+    oa_authors = ''.join(c if c.isalpha() else ' ' for c in oa_authors)
+    return any(ln in oa_authors for ln in lastnames)
+
+
+def matched_non_paper(title, scholar_authors_str, year):
+    """The OpenAlex record of this Scholar article when openalex_enrich() just
+    found it only as something that is not a paper (non_paper_type()), else
+    None. A real paper can share its title with its own dataset or erratum, so
+    a paper among the results wins, and a different year is another work."""
+    if _last_search[0] != title:
+        return None
+    _, papers, others = _last_search
+    lastnames = extract_lastnames(scholar_authors_str)
+    if any(_same_work(w, title, lastnames) for w in papers):
+        return None
+    for w in others:
+        found_year = w.get("publication_year")
+        if _same_work(w, title, lastnames) and (not year or not found_year or year == found_year):
+            return w
+    return None
 
 
 def searched_works(title):
@@ -141,7 +172,7 @@ def searched_works(title):
 
 def openalex_enrich(title, scholar_authors_str):
     global _last_search
-    _last_search = (None, [])
+    _last_search = (None, [], [])
     n_target = normalize_title(title)
     if len(n_target) < 15:
         return None, None, None
@@ -152,16 +183,10 @@ def openalex_enrich(title, scholar_authors_str):
     if not data:
         return None, None, None
     results = data.get("results", []) or []
-    _last_search = (title, results)
-    for w in results:
-        if normalize_title(w.get("title") or "") != n_target:
-            continue
-        oa_authors = ' '.join(
-            (ship.get("author", {}).get("display_name") or '').lower()
-            for ship in (w.get("authorships") or [])
-        )
-        oa_authors = ''.join(c if c.isalpha() else ' ' for c in oa_authors)
-        if not any(ln in oa_authors for ln in lastnames):
+    papers = [w for w in results if not non_paper_type(w)]
+    _last_search = (title, papers, [w for w in results if non_paper_type(w)])
+    for w in papers:
+        if not _same_work(w, title, lastnames):
             continue
         doi = (w.get("doi") or "").replace("https://doi.org/", "").lower() or None
         primary_loc = w.get("primary_location") or {}
@@ -352,6 +377,7 @@ def main():
         n_inserted = n_existing = n_linked_new = n_link_blocked = n_to_review = n_report_only = 0
         n_enriched = n_journal_linked = 0
         n_skipped_non_paper = 0
+        skipped_works = []
         n_auto_excluded_preprint = 0
         n_preprint_needs_review = 0
         n_duplicate_in_run = 0
@@ -509,6 +535,14 @@ def main():
                 if not existing_doi or not existing_journal:
                     time.sleep(0.15)
                     doi, journal_name, issn = openalex_enrich(title, scholar_authors_str)
+                    non_paper = operation_type == 'CREATED' and matched_non_paper(title, scholar_authors_str, year)
+                    if non_paper:
+                        # The type is known only now; undo the INSERT above.
+                        cur.execute('ROLLBACK TO SAVEPOINT sp_article')
+                        n_inserted -= 1
+                        n_skipped_non_paper += 1
+                        skipped_works.append(skipped_line(non_paper, 'openalex_type'))
+                        continue
                     if doi or journal_name:
                         final_doi = doi
                         if final_doi:
@@ -643,6 +677,7 @@ def main():
         ''', (user_id, Json(cby_dict) if cby_dict else None))
 
         conn.commit()
+        print_skipped(skipped_works)
         print(f"\nDone")
         print(f"  Articles:        {len(articles)}")
         print(f"  Inserted:        {n_inserted}")

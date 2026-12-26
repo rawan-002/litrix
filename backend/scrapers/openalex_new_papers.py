@@ -59,6 +59,7 @@ from orcid import (  # noqa: E402
 # does -- Phase 3.2, Slice 5.
 from analytics import import_provenance  # noqa: E402
 import author_linking  # noqa: E402
+from non_paper_filter import print_skipped, skipped_line  # noqa: E402
 
 INTER_RESEARCHER_SLEEP = 0.6  # be gentle with OpenAlex's free/polite pool
 
@@ -164,7 +165,11 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
         'pagination_status': None,
         # Works that were not linked, and why (author_linking.report_line()).
         'papers_to_review': 0, 'papers_report_only': 0, 'papers_blocked': 0, 'link_report': [],
+        # Works that are not papers (non_paper_filter.skipped_line()).
+        'papers_skipped': 0, 'skipped_works': [],
     }
+    if not apply_mode:
+        record['new_works'] = []  # every work that is not stored yet, with its decision
     try:
         author = openalex_get(f'authors/{openalex_id}')
         expected_count = (author or {}).get('works_count')
@@ -212,8 +217,17 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
 
         member = author_linking.load_member(cur.connection, user_id, openalex_id=openalex_id)
 
-        def count(result):
-            if result['action'] == 'skipped':
+        def count(result, w):
+            skipped = result['action'] == 'skipped'
+            if not apply_mode and (result['was_new'] or skipped and not result['paper_id']):
+                line = skipped_line(w, result.get('reason'))
+                record['new_works'].append({
+                    'title': line['title'], 'doi': line['doi'], 'year': w.get('publication_year'),
+                    'type': line['type'], 'decision': result['action'],
+                    'reason': line['reason'] or (result['report'] or {}).get('reason')})
+            if skipped:
+                record['papers_skipped'] += 1
+                record['skipped_works'].append(skipped_line(w, result['reason'], result['paper_id']))
                 return
             stored = result['was_new'] and result['action'] != author_linking.REPORT
             if stored or not result['was_new']:
@@ -226,7 +240,7 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
         for w in works:
             if not apply_mode:
                 # The same decision as --apply, so the preview is honest. Reads only.
-                count(sync_work(cur, w, member, 'openalex_author_id', apply=False))
+                count(sync_work(cur, w, member, 'openalex_author_id', apply=False), w)
                 continue
             title = (w.get('title') or '').strip()
             norm = normalize_title(title) if title else ''
@@ -244,9 +258,9 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
                 )
                 if result['action'] == 'skipped':
                     cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
-                    continue
-                cur.execute('RELEASE SAVEPOINT sp_researcher_paper')
-                count(result)
+                else:
+                    cur.execute('RELEASE SAVEPOINT sp_researcher_paper')
+                count(result, w)
             except Exception as e:
                 cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
                 record['papers_failed'] += 1
@@ -270,6 +284,15 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
 
     record['finished_at'] = datetime.now(timezone.utc).isoformat()
     return record
+
+
+def print_new_works(lines):
+    """Dry run: every work that is not stored yet and what --apply would do."""
+    if lines:
+        print(f"\nNew works: {len(lines)}")
+    for n in lines or []:
+        print(f"  [{n['decision']}] {(n['title'] or '-')[:90]!r} | DOI {n['doi'] or '-'} | "
+              f"{n['year'] or '-'} | type {n['type'] or '-'} | {n['reason'] or 'strong evidence'}")
 
 
 def main():
@@ -360,9 +383,11 @@ def main():
                   f"found={record['papers_found']} new={record['papers_new']} "
                   f"updated={record['papers_updated']} failed={record['papers_failed']} "
                   f"to_review={record['papers_to_review']} report_only={record['papers_report_only']} "
-                  f"blocked={record['papers_blocked']}"
+                  f"blocked={record['papers_blocked']} skipped={record['papers_skipped']}"
                   + (f" -- {record['error']}" if record['error'] else ''))
+            print_new_works(record.get('new_works'))
             print_link_report(record['link_report'])
+            print_skipped(record['skipped_works'])
 
         today = date.today().isoformat()
         out_path = REPORTS_DIR / (
@@ -382,7 +407,8 @@ def main():
         print(f"\nWrote {out_path}")
         print(f"{n_ok} ok, {n_suspect} suspected fetch failures (not retried automatically "
               f"until next run), {n_err} errored")
-        print(f"Papers: {total_new} new, {total_updated} enriched, {total_failed_papers} failed")
+        print(f"Papers: {total_new} new, {total_updated} enriched, {total_failed_papers} failed, "
+              f"{sum(r['papers_skipped'] for r in run_log)} skipped (not papers)")
         if not args.apply:
             print('This was a DRY RUN - no database writes happened. Pass --apply to write.')
 

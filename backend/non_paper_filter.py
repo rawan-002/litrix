@@ -83,6 +83,46 @@ def is_dataset_doi(doi):
     return doi.strip().lower().startswith(DATASET_DOI_PREFIXES)
 
 
+# 2026-12-26: OpenAlex's own "type" of a work, for records that describe or
+# accompany a paper but are not one. Safe at ingestion: it is a statement about
+# this record, not a guess from its title or DOI prefix. A Zenodo DOI alone
+# says nothing (real papers have one too), so is_dataset_doi() is not used.
+NON_PAPER_OPENALEX_TYPES = frozenset({
+    'software', 'dataset', 'paratext', 'supplementary-materials', 'peer-review', 'erratum', 'retraction'})
+
+
+def non_paper_type(work):
+    """The OpenAlex type of `work` when it is not a paper, else None. A
+    missing or unknown type is None: the work is treated as a paper."""
+    kind = str(work.get('type') or '').strip().lower()
+    return kind if kind in NON_PAPER_OPENALEX_TYPES else None
+
+
+SKIP_REASONS = {
+    'openalex_type': 'not a paper (OpenAlex type)',
+    'title_pattern': 'not a paper (title)',
+    'no_title': 'no title',
+}
+
+
+def skipped_line(work, reason, paper_id=None):
+    """One skipped OpenAlex work for a run report. paper_id: the stored paper
+    it matches, which is left as it is."""
+    doi = (work.get('doi') or '').replace('https://doi.org/', '').lower() or None
+    return {'title': (work.get('title') or '').strip() or None, 'doi': doi, 'type': work.get('type'),
+            'reason': reason, 'paper_id': paper_id}
+
+
+def print_skipped(lines):
+    """The skipped works, for the run's output."""
+    if lines:
+        print(f"\nSkipped works: {len(lines)}")
+    for s in lines:
+        stored = f" | PaperID {s['paper_id']} is stored and was not changed" if s['paper_id'] else ''
+        print(f"  {(s['title'] or '-')[:90]!r} | DOI {s['doi'] or '-'} | type {s['type'] or '-'} | "
+              f"{SKIP_REASONS[s['reason']]}{stored}")
+
+
 def matches_title_pattern(title):
     """Signal (a) -- returns True if `title` (trimmed) matches the
     committee/editorial/front-matter/tightened-index pattern."""

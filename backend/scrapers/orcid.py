@@ -25,7 +25,7 @@ from litrix_db import db
 from analytics import import_provenance
 import author_linking
 from author_affiliation import OPENALEX_LIST_AUTHOR_CAP
-from non_paper_filter import classify_non_paper_title
+from non_paper_filter import classify_non_paper_title, non_paper_type, print_skipped, skipped_line
 from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
@@ -506,6 +506,11 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
 
     row = find_existing_paper(cur, w)
 
+    # Software, a dataset, an erratum, ...: never a new paper, and its DOI,
+    # abstract and citations are not those of a stored paper either.
+    if non_paper_type(w):
+        return row and row[0], False
+
     raw_log = {
         "title": title, "authors": authors_str,
         "publication": journal_name, "year": pub_year,
@@ -695,7 +700,9 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
 
     Returns {'paper_id', 'was_new', 'action', 'report'}. `action` is one of
     author_linking's (linked / already_linked / review / report_only /
-    blocked), or 'skipped' for a work that is not a paper. `report` is the
+    blocked), or 'skipped' for a work that is not a paper; then `reason` is a
+    key of non_paper_filter.SKIP_REASONS, and paper_id is set when the work
+    matches a stored paper, which is left as it is. `report` is the
     line for the run report, None when there is nothing to tell. was_new is
     True for a new paper that is not stored too, so read it with `action`.
     apply=False decides the same way and writes nothing. `link` is the
@@ -705,12 +712,17 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
     PaperImportRecord. That row is a record for people: nothing reads it to
     skip the work, so the next run judges the work again."""
     title = (w.get("title") or "").strip()
-    skipped = {'paper_id': None, 'was_new': False, 'action': 'skipped', 'report': None}
+
+    def skipped(reason, paper_id=None):
+        return {'paper_id': paper_id, 'was_new': False, 'action': 'skipped', 'report': None, 'reason': reason}
+
     if not title:
-        return skipped
+        return skipped('no_title')
     existing = find_existing_paper(cur, w)
+    if non_paper_type(w):
+        return skipped('openalex_type', existing and existing[0])
     if not existing and classify_non_paper_title(title, known_venue_names):
-        return skipped
+        return skipped('title_pattern')
 
     ships, doi = None, work_doi(w)
 
@@ -735,7 +747,7 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
             cur, w, member['UserID'], tenant_id=tenant_id, import_run_id=import_run_id,
             source_record_id=source_record_id, known_venue_names=known_venue_names, link_review=lock)
         if not paper_id:
-            return skipped
+            return skipped('title_pattern')
         if was_new and not created:  # stored by someone else since we looked
             decision, was_new = decide(paper_id), False
         author_linking.apply_decision(cur, paper_id, member['UserID'], decision, criteria, link or link_author)
@@ -831,7 +843,7 @@ def mode_sync(works, user_id, criteria, orcid=None, openalex_author_id=None,
         member = author_linking.load_member(conn, user_id, orcid=orcid, openalex_id=openalex_author_id)
         n_new = n_existing = n_linked = n_failed = n_duplicate_in_run = 0
         n_skipped_non_paper = 0
-        report = []
+        report, skipped_works = [], []
         # In-run dedup (Phase 3.2, Slice 5 -- same reasoning as scholar.py's
         # own seen_source_record_ids): a duplicate work within one fetch
         # must be skipped BEFORE any write, so a second PaperImportRecord
@@ -856,9 +868,8 @@ def mode_sync(works, user_id, criteria, orcid=None, openalex_author_id=None,
                 )
                 if result['action'] == 'skipped':
                     cur.execute('ROLLBACK TO SAVEPOINT outer_sp')
-                    if classify_non_paper_title(title, known_venue_names):
-                        n_skipped_non_paper += 1
-                        print(f"  skipped (non-paper record): {title[:80]!r}")
+                    n_skipped_non_paper += result['reason'] != 'no_title'
+                    skipped_works.append(skipped_line(w, result['reason'], result['paper_id']))
                     continue
                 cur.execute('RELEASE SAVEPOINT outer_sp')
                 if result['report']:
@@ -889,6 +900,7 @@ def mode_sync(works, user_id, criteria, orcid=None, openalex_author_id=None,
 
         conn.commit()
         print_link_report(report)
+        print_skipped(skipped_works)
         count = {a: sum(r['action'] == a for r in report)
                  for a in (author_linking.REVIEW, author_linking.REPORT, author_linking.BLOCKED)}
         print(f"\nDone — new={n_new} existing={n_existing} linked={n_linked} "

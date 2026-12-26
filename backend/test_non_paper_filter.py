@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from non_paper_filter import (  # noqa: E402
     classify_non_paper_title, matches_ieee_footer, matches_title_pattern,
-    is_known_venue_title, is_dataset_doi,
+    is_known_venue_title, is_dataset_doi, non_paper_type,
 )
 
 
@@ -188,6 +188,23 @@ class ClassifyNonPaperTitleTests(unittest.TestCase):
 
     def test_h_index_returns_none(self):
         self.assertIsNone(classify_non_paper_title('H-Index', set()))
+
+
+class OpenAlexTypeTests(unittest.TestCase):
+    def test_each_non_paper_type(self):
+        for kind in ('software', 'dataset', 'paratext', 'supplementary-materials', 'peer-review', 'erratum',
+                     'retraction'):
+            self.assertEqual(non_paper_type({'type': kind}), kind)
+        self.assertEqual(non_paper_type({'type': ' Software '}), 'software')
+
+    def test_papers_unknown_and_missing_types_are_let_through(self):
+        for kind in ('article', 'preprint', 'review', 'book-chapter', 'other', 'something-new', '', None):
+            self.assertIsNone(non_paper_type({'type': kind}))
+        self.assertIsNone(non_paper_type({}))
+
+    def test_doi_prefix_alone_never_counts(self):
+        self.assertIsNone(non_paper_type({'type': 'article', 'doi': 'https://doi.org/10.5281/zenodo.1'}))
+        self.assertIsNone(non_paper_type({'doi': 'https://doi.org/10.5281/zenodo.1'}))
 
 
 if __name__ == '__main__':

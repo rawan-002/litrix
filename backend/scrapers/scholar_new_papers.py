@@ -50,6 +50,7 @@ from psycopg2.extras import Json
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scholar import (  # noqa: E402
     db, normalize_title, serp_page, openalex_enrich, find_journal_id, searched_works,
+    matched_non_paper,
 )
 # scholar's own import above already put backend/ on sys.path (its
 # sys.path.insert runs as a module-level side effect), so this resolves
@@ -57,6 +58,7 @@ from scholar import (  # noqa: E402
 # does -- Phase 3.2, Slice 3.
 from analytics import import_provenance  # noqa: E402
 import author_linking  # noqa: E402
+from non_paper_filter import print_skipped, skipped_line  # noqa: E402
 
 MAX_PAGES_PER_RESEARCHER = 3   # 300 newest articles — plenty for "new only"
 
@@ -108,6 +110,15 @@ def fetch_new_articles(scholar_id, cutoff_year, budget_left):
     return new_articles, calls, True
 
 
+class NotAPaper(Exception):
+    """OpenAlex knows this new article only as software, a dataset, ... The
+    caller rolls back, which undoes the INSERT. `work` is that record."""
+
+    def __init__(self, work):
+        super().__init__(work.get('type'))
+        self.work = work
+
+
 def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, source_record_id, member=None):
     """Insert-or-link one Scholar article (ported from scholar.py main loop;
     Phase 3.2 Slice 3 -- now TenantID-aware on INSERT and provenance-wired).
@@ -117,7 +128,8 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
     Returns 'inserted' (new and linked) | 'inserted_review' (new, waits for a
     person) | 'linked_existing' | 'already_linked' | 'review' | 'report_only'
     (another tenant's paper) | 'blocked' (a person already decided against this
-    link), see author_linking.py, for the human-readable totals/print output. Raises on a genuine failure (e.g.
+    link), see author_linking.py, for the human-readable totals/print output. Raises
+    NotAPaper for a new article that must not be stored, and on a genuine failure (e.g.
     a UniqueViolation whose fallback lookup finds nothing) -- the CALLER's
     SAVEPOINT/except wrapper (main()) is what rolls back, records it
     FAILED, and continues, same pattern as scholar.py. The caller has
@@ -196,6 +208,9 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
     if not existing_doi or not existing_journal:
         time.sleep(0.15)
         doi, journal_name, issn = openalex_enrich(title, scholar_authors_str)
+        non_paper = was_new and matched_non_paper(title, scholar_authors_str, year)
+        if non_paper:
+            raise NotAPaper(non_paper)
         if doi or journal_name:
             final_doi = doi
             if final_doi:
@@ -274,12 +289,13 @@ def main():
           f"SerpAPI budget: {args.budget}\n")
 
     totals = {'inserted': 0, 'inserted_review': 0, 'review': 0, 'report_only': 0, 'linked_existing': 0, 'already_linked': 0, 'blocked': 0,
-              'skipped': 0, 'no_papers_skipped': 0, 'failed': 0,
+              'skipped': 0, 'not_a_paper': 0, 'no_papers_skipped': 0, 'failed': 0,
               'duplicate_in_run': 0, 'calls': 0}
     # In-memory, run-level error list (NULL-tenant skips, budget
     # exhaustion) -- joined into ImportRun.ErrorSummary at close. Separate
     # from per-article FAILED PaperImportRecord rows.
     errors = []
+    skipped_works = []
     import_run_id = None
     # Phase 3.2 Slice 3 fix: SourceRecordIDs already attempted THIS run,
     # across ALL researchers (the scholar_id namespace prefix already
@@ -391,6 +407,11 @@ def main():
                     cur.execute('RELEASE SAVEPOINT sp_article')
                     totals[status] += 1
                     print(f"        {status:<16} [{a.get('year')}] {title[:70]}")
+                except NotAPaper as e:
+                    cur.execute('ROLLBACK TO SAVEPOINT sp_article')
+                    totals['not_a_paper'] += 1
+                    skipped_works.append(skipped_line(e.work, 'openalex_type'))
+                    print(f"        {'not a paper':<16} [{a.get('year')}] {title[:70]}")
                 except Exception as e:
                     try:
                         cur.execute('ROLLBACK TO SAVEPOINT sp_article')
@@ -414,6 +435,7 @@ def main():
             if args.apply:
                 conn.commit()
 
+        print_skipped(skipped_works)
         print(f"\n{'=' * 70}")
         print(f"  SerpAPI calls used   : {totals['calls']}/{args.budget}")
         if args.apply:
@@ -425,6 +447,7 @@ def main():
             print(f"  Other tenant's paper : {totals['report_only']} (not linked)")
             print(f"  Not linked (decided) : {totals['blocked']}")
             print(f"  Skipped (no title)   : {totals['skipped']}")
+            print(f"  Skipped (not a paper): {totals['not_a_paper']}")
             print(f"  Duplicate in run     : {totals['duplicate_in_run']}")
             print(f"  Failed (recorded)    : {totals['failed']}")
         print(f"  Researchers w/o papers: {totals['no_papers_skipped']} "
