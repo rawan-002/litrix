@@ -88,7 +88,8 @@ def is_dataset_doi(doi):
 # this record, not a guess from its title or DOI prefix. A Zenodo DOI alone
 # says nothing (real papers have one too), so is_dataset_doi() is not used.
 NON_PAPER_OPENALEX_TYPES = frozenset({
-    'software', 'dataset', 'paratext', 'supplementary-materials', 'peer-review', 'erratum', 'retraction'})
+    'software', 'dataset', 'paratext', 'supplementary-materials', 'peer-review', 'erratum', 'retraction',
+    'study-registration'})
 
 
 def non_paper_type(work):

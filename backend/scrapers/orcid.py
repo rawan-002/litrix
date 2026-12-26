@@ -4,6 +4,7 @@ import sys
 import time
 import io
 import argparse
+from collections import namedtuple
 from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import Json
@@ -26,7 +27,8 @@ from analytics import import_provenance
 import author_linking
 from author_affiliation import OPENALEX_LIST_AUTHOR_CAP
 from non_paper_filter import classify_non_paper_title, non_paper_type, print_skipped, skipped_line
-from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
+from preprint_filter import (
+    is_preprint_doi, is_review_only_preprint_doi, should_auto_exclude_preprint, preprint_doi_needs_review)
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
@@ -418,9 +420,12 @@ def work_doi(w):
     return (w.get("doi") or "").replace("https://doi.org/", "").lower() or None
 
 
-def find_existing_paper(cur, w):
-    """(PaperID, DOI, JournalID, Abstract, OpenAlexWorkID) of the stored paper
-    this work is, or None.
+StoredPaper = namedtuple('StoredPaper', 'paper_id doi journal_id abstract work_id title year')
+
+
+def find_existing_paper(cur, w, preview=None):
+    """The StoredPaper this work is, or None. `preview` (a dry run's
+    openalex_new_papers.RunPapers) also knows what the run would have stored.
 
     Dedup priority: DOI (globally unique) -> OpenAlex Work ID (equally
     unique, covers works OpenAlex hasn't DOI-matched yet) -> title as a
@@ -432,23 +437,55 @@ def find_existing_paper(cur, w):
     title = (w.get("title") or "").strip()
     doi = work_doi(w)
     openalex_work_id = (w.get("id") or "").replace("https://openalex.org/", "") or None
-    for value, where, params in (
-            (doi, 'LOWER("DOI") = %s', (doi,)),
-            (openalex_work_id, '"OpenAlexWorkID" = %s', (openalex_work_id,)),
-            (title, '"NormalizedTitle" = %s OR LOWER("Title") = LOWER(%s)', (normalize_title(title), title))):
+    for kind, value, where, params in (
+            ('doi', doi, 'LOWER("DOI") = %s', (doi,)),
+            ('work_id', openalex_work_id, '"OpenAlexWorkID" = %s', (openalex_work_id,)),
+            ('title', title, '"NormalizedTitle" = %s OR LOWER("Title") = LOWER(%s)', (normalize_title(title), title))):
         if not value:
             continue
-        cur.execute('SELECT "PaperID", "DOI", "JournalID", "Abstract", "OpenAlexWorkID" '
+        cur.execute('SELECT "PaperID", "DOI", "JournalID", "Abstract", "OpenAlexWorkID", "Title", "PubYear" '
                     f'FROM "ResearchPaper" WHERE {where} LIMIT 1', params)
         row = cur.fetchone()
         if row:
-            return row
+            row = StoredPaper(*row)
+            return preview.current(row) if preview else row
+        if preview and preview.match(kind, value):
+            return preview.match(kind, value)
     return None
 
 
+def is_preprint_record(w):
+    """A preprint or repository record: it has the title of the published paper,
+    but its DOI, journal and OpenAlex ID are not those of that paper."""
+    doi = work_doi(w)
+    return (is_preprint_doi(doi) or is_review_only_preprint_doi(doi)
+            or str(w.get('type') or '').strip().lower() == 'preprint')
+
+
+def doi_to_fill(stored, w):
+    """The DOI that this work may give a stored paper without one, else None.
+
+    A paper without a DOI is matched by its title, and a preprint has the same
+    title as the published paper. So never the DOI of a preprint server, Zenodo
+    or an OpenAlex preprint, and never when the years are more than 1 apart.
+    The year is checked for a match by OpenAlex ID too: that ID may itself come
+    from an earlier match by title."""
+    doi = work_doi(w)
+    if stored.doi is not None or not doi or is_preprint_record(w):
+        return None
+    year = w.get('publication_year')
+    if stored.year and year and abs(int(stored.year) - int(year)) > 1:
+        return None
+    return doi
+
+
 def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
-                 source_record_id=None, known_venue_names=None, link_review=None):
+                 source_record_id=None, known_venue_names=None, link_review=None,
+                 update_citations=True):
     """Insert-or-enrich one OpenAlex-shaped work dict into ResearchPaper.
+
+    A stored paper gets a DOI only when doi_to_fill() allows it, no journal and
+    no OpenAlex ID from an is_preprint_record(), and keeps its cited_by_count when update_citations is False.
 
     link_review: the criteria of a link that needs a person. A NEW paper is
     then stored with the link-review lock (author_linking.py); a stored one is
@@ -524,8 +561,12 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
     }
 
     if row:
-        paper_id, existing_doi, existing_journal, existing_abstract, existing_oaid = row
-        jid = existing_journal or find_journal_id(cur, issn, journal_name)
+        paper_id, existing_doi, existing_journal, existing_abstract, existing_oaid = row[:5]
+        doi = doi_to_fill(row, w)
+        if is_preprint_record(w):
+            openalex_work_id, jid = None, existing_journal
+        else:
+            jid = existing_journal or find_journal_id(cur, issn, journal_name)
         # COALESCE so we only backfill DOI/journal/abstract when the row was
         # missing them — never overwrite data that's already there.
         cur.execute('''
@@ -536,12 +577,12 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
                 "OpenAlexWorkID" = COALESCE("OpenAlexWorkID", %s),
                 "AbstractSource" = CASE WHEN "Abstract" IS NULL AND %s IS NOT NULL
                                         THEN 'openalex' ELSE "AbstractSource" END,
-                "RawData_Log" = jsonb_set(
+                "RawData_Log" = CASE WHEN %s THEN jsonb_set(
                     COALESCE("RawData_Log", '{}'::jsonb),
                     '{cited_by_count}', to_jsonb(%s::int)
-                )
+                ) ELSE "RawData_Log" END
             WHERE "PaperID" = %s
-        ''', (doi, jid, abstract, openalex_work_id, abstract, cited, paper_id))
+        ''', (doi, jid, abstract, openalex_work_id, abstract, update_citations, cited, paper_id))
 
         # Phase 3.2, Slice 5: "actually filled" rule -- UPDATED only when a
         # field was empty BEFORE and a real value is supplied NOW (the
@@ -693,12 +734,19 @@ def _authorships(w):
 
 
 def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_run_id=None,
-              source_record_id=None, known_venue_names=frozenset(), link=None):
+              source_record_id=None, known_venue_names=frozenset(), link=None,
+              update_citations=True, hold=None, preview=None):
     """Store one fetched work and link `member` (author_linking.load_member())
     to it when the evidence allows. Used by every importer that starts from
     an ORCID, OpenAlex or Scopus author ID.
 
-    Returns {'paper_id', 'was_new', 'action', 'report'}. `action` is one of
+    hold: a function that says why a NEW work must wait for a person: (reason,
+    the stored papers it may be a duplicate of), or None. Such a work is not
+    stored: action 'held', with 'reason' and 'similar'. preview: see find_existing_paper(), used only with
+    apply=False.
+
+    Returns {'paper_id', 'was_new', 'action', 'report'}, and 'doi_fill' for a
+    stored paper that gets this DOI. `action` is one of
     author_linking's (linked / already_linked / review / report_only /
     blocked), or 'skipped' for a work that is not a paper; then `reason` is a
     key of non_paper_filter.SKIP_REASONS, and paper_id is set when the work
@@ -718,7 +766,9 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
 
     if not title:
         return skipped('no_title')
-    existing = find_existing_paper(cur, w)
+    if apply:
+        preview = None
+    existing = find_existing_paper(cur, w, preview)
     if non_paper_type(w):
         return skipped('openalex_type', existing and existing[0])
     if not existing and classify_non_paper_title(title, known_venue_names):
@@ -728,7 +778,9 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
 
     def decide(paper_id):
         nonlocal ships
-        state = author_linking.paper_state(cur, paper_id) if paper_id else None
+        state = preview and preview.states.get(paper_id)
+        if paper_id and not state:
+            state = author_linking.paper_state(cur, paper_id)
         done = author_linking.settled(state, member['UserID']) if state else None
         if done:
             return done
@@ -739,30 +791,53 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
 
     decision = decide(existing and existing[0])
     paper_id, was_new = existing and existing[0], not existing
+
+    def record(operation, details):
+        """What happened to a work that is not stored, for people to read."""
+        if apply and import_run_id is not None:
+            cur.execute('''
+                INSERT INTO "PaperImportRecord"
+                    ("ImportRunID", "TenantID", "ResearcherID", "SourceRecordID", "OperationType", "ErrorDetails")
+                VALUES (%s, %s, %s, %s, %s, %s)
+            ''', (import_run_id, tenant_id, member['UserID'], source_record_id, operation,
+                  json.dumps(details, ensure_ascii=False)))
+
+    if was_new and hold and decision.action in (author_linking.LINK, author_linking.REVIEW):
+        held = hold(w)
+        if held:
+            reason, similar = held
+            record('DUPLICATE_CANDIDATE' if similar else 'REJECTED', {
+                **author_linking.report_line(title, doi, decision), 'action': 'held', 'held_reason': reason,
+                'similar': similar})
+            return {'paper_id': None, 'was_new': True, 'action': 'held', 'report': None, 'reason': reason,
+                    'similar': similar}
+
+    doi_fill = existing and doi_to_fill(existing, w)
     stored = existing or decision.action != author_linking.REPORT
 
     if apply and stored:
         lock = criteria if was_new and decision.action == author_linking.REVIEW else None
         paper_id, created = upsert_work(
             cur, w, member['UserID'], tenant_id=tenant_id, import_run_id=import_run_id,
-            source_record_id=source_record_id, known_venue_names=known_venue_names, link_review=lock)
+            source_record_id=source_record_id, known_venue_names=known_venue_names, link_review=lock,
+            update_citations=update_citations)
         if not paper_id:
             return skipped('title_pattern')
         if was_new and not created:  # stored by someone else since we looked
             decision, was_new = decide(paper_id), False
         author_linking.apply_decision(cur, paper_id, member['UserID'], decision, criteria, link or link_author)
-    elif apply and import_run_id is not None:
-        cur.execute('''
-            INSERT INTO "PaperImportRecord"
-                ("ImportRunID", "TenantID", "ResearcherID", "SourceRecordID", "OperationType", "ErrorDetails")
-            VALUES (%s, %s, %s, %s, 'REJECTED', %s)
-        ''', (import_run_id, tenant_id, member['UserID'], source_record_id,
-              json.dumps(author_linking.report_line(title, doi, decision), ensure_ascii=False)))
+    elif apply:
+        record('REJECTED', author_linking.report_line(title, doi, decision))
+    elif preview and stored:
+        paper_id = preview.store(cur, w, existing, doi_fill, decision, member)
 
     told = decision.action in (author_linking.REVIEW, author_linking.REPORT, author_linking.BLOCKED)
     report = {'paper_id': paper_id, 'stored': bool(stored),
               **author_linking.report_line(title, doi, decision)} if told else None
-    return {'paper_id': paper_id, 'was_new': was_new, 'action': decision.action, 'report': report}
+    return {'paper_id': paper_id, 'was_new': was_new, 'action': decision.action, 'report': report,
+            'doi_fill': doi_fill and {'paper_id': paper_id, 'stored_title': existing.title,
+                                      'stored_year': existing.year, 'new_doi': doi_fill, 'type': w.get('type'),
+                                      'year': w.get('publication_year')}}
 
 
 def print_link_report(lines):

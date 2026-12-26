@@ -193,7 +193,7 @@ class ClassifyNonPaperTitleTests(unittest.TestCase):
 class OpenAlexTypeTests(unittest.TestCase):
     def test_each_non_paper_type(self):
         for kind in ('software', 'dataset', 'paratext', 'supplementary-materials', 'peer-review', 'erratum',
-                     'retraction'):
+                     'retraction', 'study-registration'):
             self.assertEqual(non_paper_type({'type': kind}), kind)
         self.assertEqual(non_paper_type({'type': ' Software '}), 'software')
 

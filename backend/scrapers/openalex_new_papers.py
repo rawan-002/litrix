@@ -18,6 +18,21 @@ never scraped twice. No identifier is ever guessed, searched for, or
 created in this script - only identifiers already confirmed in the DB
 (by the separate discovery/staging/merge pipeline) are used.
 
+--include-scholar-members (2026-12-26) lifts that rule for one run, for when
+the paid SerpAPI searches have run out: every active researcher
+("IsActive" = TRUE) with an OpenAlex_AuthorID, with or without a Scholar_ID.
+The papers and links still go through sync_work(), which looks for the work
+among ALL stored papers (DOI, OpenAlex ID, normalized title), excluded ones and
+ones unlinked by hand too, before it counts as new. Such a run changes neither
+the citation counts of stored papers (the citation refresh does that) nor
+LastSyncedAt of a member with a Scholar_ID (their Scholar sync did not run, and
+it would start the 7-day wait).
+
+A new work whose title is very similar to a stored paper of the same member is
+HELD: not stored, only listed (RunPapers.hold()). So is every new work with a
+repository DOI (Zenodo): anybody can deposit anything there, also as an
+"article". With or without the flag.
+
 Unlike scholar_new_papers.py, this does NOT do a "stop at the first known
 paper" cutoff - that optimization exists purely to save PAID SerpAPI
 credits, and OpenAlex is free. Instead it fetches the researcher's full
@@ -40,18 +55,23 @@ USAGE:
     python scrapers/openalex_new_papers.py --dry-run            # report only
     python scrapers/openalex_new_papers.py --apply              # all eligible
     python scrapers/openalex_new_papers.py --apply --user 106   # one researcher
+    python scrapers/openalex_new_papers.py --dry-run --include-scholar-members
 """
+import re
 import sys
 import time
 import json
 import argparse
+from difflib import SequenceMatcher
+from functools import partial
 from pathlib import Path
 from datetime import date, datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from orcid import (  # noqa: E402
     db, openalex_get, normalize_title,
-    link_author, print_link_report, source_record_id_for_work, sync_work,
+    StoredPaper, link_author, print_link_report, is_preprint_record, source_record_id_for_work, sync_work,
+    work_doi,
 )
 # orcid's own import above already put backend/ on sys.path (its
 # sys.path.insert runs as a module-level side effect), so this resolves
@@ -60,6 +80,7 @@ from orcid import (  # noqa: E402
 from analytics import import_provenance  # noqa: E402
 import author_linking  # noqa: E402
 from non_paper_filter import print_skipped, skipped_line  # noqa: E402
+from preprint_filter import is_review_only_preprint_doi, should_auto_exclude_preprint  # noqa: E402
 
 INTER_RESEARCHER_SLEEP = 0.6  # be gentle with OpenAlex's free/polite pool
 
@@ -126,17 +147,19 @@ def openalex_works_with_status(author_id, max_pages=10):
     return works, PAGINATION_INCOMPLETE
 
 
-def _eligible_researchers(cur, only_user=None):
-    where = (
-        'r."OpenAlex_AuthorID" IS NOT NULL AND r."OpenAlex_AuthorID" != \'\' '
-        'AND (u."Scholar_ID" IS NULL OR u."Scholar_ID" = \'\')'
-    )
+def _eligible_researchers(cur, only_user=None, include_scholar_members=False):
+    where = 'r."OpenAlex_AuthorID" IS NOT NULL AND r."OpenAlex_AuthorID" != \'\' '
+    if include_scholar_members:
+        where += 'AND u."IsActive" = TRUE'
+    else:
+        where += 'AND (u."Scholar_ID" IS NULL OR u."Scholar_ID" = \'\')'
     params = []
     if only_user:
         where += ' AND u."UserID" = %s'
         params.append(only_user)
     cur.execute(f'''
-        SELECT u."UserID", u."FullName_Ar", r."OpenAlex_AuthorID", u."TenantID"
+        SELECT u."UserID", u."FullName_Ar", r."OpenAlex_AuthorID", u."TenantID",
+               COALESCE(u."Scholar_ID", '') <> '' AS has_scholar_id
         FROM "Users" u JOIN "Researcher" r ON r."UserID" = u."UserID"
         WHERE u."UserType" = 'Researcher' AND {where}
         ORDER BY u."UserID"
@@ -145,20 +168,26 @@ def _eligible_researchers(cur, only_user=None):
 
 
 def process_researcher(cur, user_id, name, openalex_id, apply_mode,
-                        tenant_id=None, import_run_id=None, seen_source_record_ids=None):
+                        tenant_id=None, import_run_id=None, seen_source_record_ids=None,
+                        papers=None, update_citations=True, update_last_synced=True):
     """Returns a run-report dict for this one researcher. Never raises -
     any failure is captured into the dict's error/status fields instead.
 
     Phase 3.2, Slice 5: tenant_id/import_run_id wire this into ImportRun/
     PaperImportRecord/PaperFieldProvenance, same batch pattern as
-    scholar_new_papers.py (Slice 3). seen_source_record_ids is the WHOLE
-    RUN's in-run dedup set (shared across every researcher this
-    invocation processes), not just this one researcher's."""
+    scholar_new_papers.py (Slice 3). seen_source_record_ids has every
+    SourceRecordID this RUN used, for all researchers. A work repeated for the
+    same researcher is skipped; the same work of another researcher is judged
+    for them too, under a SourceRecordID of its own, because a run may have
+    each ID only once (uq_paperimportrecord_run_source; see scholar.py for the
+    deadlock a second one causes).
+
+    papers: the RUN's RunPapers."""
     if seen_source_record_ids is None:
         seen_source_record_ids = set()
     started_at = datetime.now(timezone.utc).isoformat()
     record = {
-        'researcher_id': user_id, 'name': name, 'identifier_used': openalex_id,
+        'researcher_id': user_id, 'name': name, 'member': name, 'identifier_used': openalex_id,
         'source': 'openalex', 'started_at': started_at, 'finished_at': None,
         'papers_found': 0, 'papers_new': 0, 'papers_updated': 0,
         'papers_failed': 0, 'status': None, 'error': None,
@@ -167,6 +196,9 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
         'papers_to_review': 0, 'papers_report_only': 0, 'papers_blocked': 0, 'link_report': [],
         # Works that are not papers (non_paper_filter.skipped_line()).
         'papers_skipped': 0, 'skipped_works': [],
+        # New works that a person must look at first (HELD_REASONS): not stored.
+        'papers_held': 0, 'held_works': [],
+        'doi_fills': [],  # stored papers without a DOI that get one
     }
     if not apply_mode:
         record['new_works'] = []  # every work that is not stored yet, with its decision
@@ -216,19 +248,40 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
             return record
 
         member = author_linking.load_member(cur.connection, user_id, openalex_id=openalex_id)
+        record['member'] = member.get('display') or name  # in English
+
+        if papers:
+            sync = partial(sync_work, hold=partial(papers.hold, cur, user_id), preview=papers)
+        else:
+            sync = sync_work
 
         def count(result, w):
-            skipped = result['action'] == 'skipped'
-            if not apply_mode and (result['was_new'] or skipped and not result['paper_id']):
+            skipped, held = result['action'] == 'skipped', result['action'] == 'held'
+            # A paper this dry run would have stored for another member is
+            # still a new work for this one.
+            shared = is_planned(result['paper_id']) and result['action'] != author_linking.ALREADY and not skipped
+            if not apply_mode and (result['was_new'] or shared or skipped and not result['paper_id']):
                 line = skipped_line(w, result.get('reason'))
                 record['new_works'].append({
                     'title': line['title'], 'doi': line['doi'], 'year': w.get('publication_year'),
                     'type': line['type'], 'decision': result['action'],
                     'reason': line['reason'] or (result['report'] or {}).get('reason')})
+            if is_planned(result['paper_id']):  # not a PaperID
+                for part in (result, result['report'], result.get('doi_fill')):
+                    if part:
+                        part['paper_id'] = None
             if skipped:
                 record['papers_skipped'] += 1
                 record['skipped_works'].append(skipped_line(w, result['reason'], result['paper_id']))
                 return
+            if held:
+                record['papers_held'] += 1
+                record['held_works'].append({
+                    'title': (w.get('title') or '').strip(), 'doi': work_doi(w), 'year': w.get('publication_year'),
+                    'type': w.get('type'), 'reason': result['reason'], 'similar': result['similar']})
+                return
+            if result.get('doi_fill'):
+                record['doi_fills'].append(result['doi_fill'])
             stored = result['was_new'] and result['action'] != author_linking.REPORT
             if stored or not result['was_new']:
                 record['papers_new' if stored else 'papers_updated'] += 1
@@ -237,25 +290,35 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
                 record[{author_linking.REVIEW: 'papers_to_review', author_linking.REPORT: 'papers_report_only',
                         author_linking.BLOCKED: 'papers_blocked'}[result['action']]] += 1
 
+        mine = set()
         for w in works:
-            if not apply_mode:
-                # The same decision as --apply, so the preview is honest. Reads only.
-                count(sync_work(cur, w, member, 'openalex_author_id', apply=False), w)
-                continue
             title = (w.get('title') or '').strip()
             norm = normalize_title(title) if title else ''
             source_record_id = source_record_id_for_work(w, norm)
-            if source_record_id in seen_source_record_ids:
+            if source_record_id in mine:
                 print(f'    duplicate in run, skipped (no record): {source_record_id}')
                 continue
+            mine.add(source_record_id)
+            if not apply_mode:
+                # The same decision as --apply, so the preview is honest. Reads only.
+                result = sync(cur, w, member, 'openalex_author_id', apply=False)
+                if papers:
+                    papers.note(cur, user_id, result)
+                count(result, w)
+                continue
+            if source_record_id in seen_source_record_ids:  # another member's paper too
+                source_record_id += f'|user:{user_id}'
             seen_source_record_ids.add(source_record_id)
 
             try:
                 cur.execute('SAVEPOINT sp_researcher_paper')
-                result = sync_work(
+                result = sync(
                     cur, w, member, 'openalex_author_id', tenant_id=tenant_id,
                     import_run_id=import_run_id, source_record_id=source_record_id, link=link_author,
+                    update_citations=update_citations,
                 )
+                if papers:
+                    papers.note(cur, user_id, result)
                 if result['action'] == 'skipped':
                     cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
                 else:
@@ -275,7 +338,7 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
                         print(f'    WARNING: failed to record FAILED for {source_record_id}: '
                               f'{type(record_exc).__name__}: {record_exc}', file=sys.stderr)
 
-        if apply_mode:
+        if apply_mode and update_last_synced:
             cur.execute('UPDATE "Researcher" SET "LastSyncedAt" = NOW() WHERE "UserID" = %s', [user_id])
         record['status'] = 'applied' if apply_mode else 'dry_run'
     except Exception as e:
@@ -284,6 +347,183 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
 
     record['finished_at'] = datetime.now(timezone.utc).isoformat()
     return record
+
+
+HELD_REASONS = {
+    'similar_title': 'very similar to a stored paper, check for a duplicate',
+    'repository': 'repository record (Zenodo), check that it is a paper',
+}
+SIMILAR_TITLE = 0.90   # SequenceMatcher ratio of two titles, words only
+MIN_TITLE_START = 25   # a shorter title is not compared as the start of a longer one
+
+
+def _title_words(title):
+    return ' '.join(re.findall(r'[^\W_]+', re.sub(r'<[^>]+>', '', title or '').casefold()))
+
+
+def title_similarity(a, b):
+    """0..1 for two _title_words() titles, 0 when they are not very similar.
+    A title that starts with the whole other one counts too: Google Scholar
+    cuts long titles, and one source may leave out the subtitle."""
+    if not a or not b:
+        return 0
+    short, long = sorted((a, b), key=len)
+    matcher = SequenceMatcher(None, a, b, autojunk=False)
+    near = matcher.real_quick_ratio() >= SIMILAR_TITLE and matcher.quick_ratio() >= SIMILAR_TITLE
+    ratio = matcher.ratio() if near else 0
+    if ratio >= SIMILAR_TITLE:
+        return round(ratio, 3)
+    if len(short) >= MIN_TITLE_START and long.startswith(short):
+        return round(matcher.ratio(), 3)
+    return 0
+
+
+def is_planned(paper_id):
+    """A dry run's stand-in for the PaperID of a paper it would have stored."""
+    return isinstance(paper_id, str)
+
+
+class RunPapers:
+    """What one run needs to remember, for all its members.
+
+    find_similar_titles() and note(): each member's papers, with the ones that
+    this run added. --apply and the dry run use them the same way.
+    The rest is only for the dry run (sync_work(preview=...)): the papers
+    --apply would have stored or changed by now, so that the next member or
+    work is judged as it would be there."""
+
+    def __init__(self):
+        self._members, self._papers = None, {}
+        self.rows, self.states, self._index = {}, {}, {}
+
+    # -- very similar titles --------------------------------------------------
+
+    def _papers_of(self, cur, user_id):
+        """{PaperID: (title words, title, DOI, ExcludedReason)} of the papers
+        linked to a member, unlinked from them by hand, or suggested to them on
+        the review page, excluded or not."""
+        if user_id not in self._papers:
+            cur.execute('''
+                SELECT rp."PaperID", rp."Title", rp."DOI", rp."ExcludedReason" FROM "ResearchPaper" rp
+                WHERE rp."PaperID" IN (
+                    SELECT a."PaperID" FROM "Authors" a
+                    WHERE a."UserID" = %(user)s
+                       OR (a."UserID" IS NULL AND a."MappingCriteria" ~ ('^unlinked_.*_was_user_' || %(user)s || '$'))
+                    UNION SELECT q."PaperID" FROM "AuthorReviewQueue" q WHERE q."SuggestedUserID" = %(user)s)
+                ORDER BY rp."PaperID"
+            ''', {'user': user_id})
+            self._papers[user_id] = {i: (_title_words(title), title, doi, why) for i, title, doi, why in cur.fetchall()}
+        return self._papers[user_id]
+
+    def _members_on(self, cur, w):
+        """Members whose OpenAlex author ID is on the work."""
+        if self._members is None:
+            cur.execute('SELECT "OpenAlex_AuthorID", "UserID" FROM "Researcher" WHERE "OpenAlex_AuthorID" <> \'\'')
+            self._members = {}
+            for author_id, user_id in cur.fetchall():
+                self._members.setdefault(author_id.strip().rsplit('/', 1)[-1], []).append(user_id)
+        ids = {((s.get('author') or {}).get('id') or '').rsplit('/', 1)[-1] for s in w.get('authorships') or []}
+        return [u for i in sorted(ids) for u in self._members.get(i, ())]
+
+    def find_similar_titles(self, cur, user_id, w):
+        """The stored papers this new work may be a duplicate of, for a person
+        to check. Reads only. Compared with the papers of the member and of the
+        other members on the work: otherwise it would be stored whenever the
+        one without the similar paper comes first."""
+        words, found = _title_words(w.get('title')), {}
+        for member_id in [user_id, *self._members_on(cur, w)]:
+            for paper_id, (other, title, doi, excluded) in self._papers_of(cur, member_id).items():
+                similarity = title_similarity(words, other)
+                if similarity:
+                    found[paper_id] = {'paper_id': None if is_planned(paper_id) else paper_id, 'title': title,
+                                       'doi': doi, 'excluded_reason': excluded, 'similarity': similarity}
+        return list(found.values())
+
+    def hold(self, cur, user_id, w):
+        """(a key of HELD_REASONS, similar papers) when a new work must not be
+        stored without a person, else None."""
+        similar = self.find_similar_titles(cur, user_id, w)
+        if is_review_only_preprint_doi(work_doi(w)):
+            return 'repository', similar
+        return ('similar_title', similar) if similar else None
+
+    def note(self, cur, user_id, result):
+        """Remember a paper that was just linked or suggested to the member."""
+        paper_id = result['paper_id']
+        if not paper_id or result['action'] not in (author_linking.LINK, author_linking.REVIEW):
+            return
+        if is_planned(paper_id):
+            title, doi, excluded = self.rows[paper_id].title, self.rows[paper_id].doi, self.states[paper_id].excluded_reason
+        else:
+            cur.execute('SELECT "Title", "DOI", "ExcludedReason" FROM "ResearchPaper" WHERE "PaperID" = %s', [paper_id])
+            title, doi, excluded = cur.fetchone()
+        self._papers_of(cur, user_id)[paper_id] = (_title_words(title), title, doi, excluded)
+
+    # -- dry run: what --apply would have stored by now -------------------------
+
+    @staticmethod
+    def _keys(kind, value):
+        if not value:
+            return []
+        if kind == 'title':
+            return [(kind, normalize_title(value)), ('lower_title', value.lower())]
+        return [(kind, value.lower() if kind == 'doi' else value)]
+
+    def current(self, row):
+        return self.rows.get(row.paper_id, row)
+
+    def match(self, kind, value):
+        return next((self.rows[self._index[k]] for k in self._keys(kind, value) if k in self._index), None)
+
+    def store(self, cur, w, existing, doi_fill, decision, member):
+        """Remember what upsert_work() and apply_decision() would write.
+        Returns the PaperID, or a stand-in for a new paper."""
+        work_id = (w.get('id') or '').replace('https://openalex.org/', '') or None
+        if existing:
+            row = existing._replace(doi=existing.doi or doi_fill,
+                                    work_id=existing.work_id or (None if is_preprint_record(w) else work_id))
+        else:
+            row = StoredPaper(f'new-{len(self.rows) + 1}', work_doi(w), None, None, work_id, w['title'].strip(),
+                              w.get('publication_year'))
+            venue = ((w.get('primary_location') or {}).get('source') or {}).get('display_name')
+            excluded = 'preprint' if should_auto_exclude_preprint(row.doi, venue) else None
+            self.states[row.paper_id] = author_linking.PaperState(
+                row.paper_id, member['TenantID'], excluded, set(), set(), False, set())
+        self.rows[row.paper_id] = row
+        for kind, value in (('doi', row.doi), ('work_id', row.work_id), ('title', row.title)):
+            for key in self._keys(kind, value):
+                self._index.setdefault(key, row.paper_id)
+        if decision.action == author_linking.LINK:
+            if row.paper_id not in self.states:
+                self.states[row.paper_id] = author_linking.paper_state(cur, row.paper_id)
+            self.states[row.paper_id].linked.add(member['UserID'])
+        return row.paper_id
+
+
+def print_end_lists(new_works, held, doi_fills, dry_run):
+    """The end of the output: all members in one list."""
+    if dry_run:
+        print(f"\n=== All new works, one line per member: {len(new_works)} ===")
+        print('UserID | member | title | DOI | year | type | decision | reason')
+        for n in new_works:
+            print(f"{n['user_id']} | {n['member']} | {n['title'] or '-'} | {n['doi'] or '-'} | {n['year'] or '-'} | "
+                  f"{n['type'] or '-'} | {n['decision']} | {n['reason'] or 'strong evidence'}")
+    print(f"\n=== Held, not stored, for a person to check: {len(held)} ===")
+    for h in held:
+        print(f"{h['user_id']} | {h['member']} | {h['title']} | DOI {h['doi'] or '-'} | {h['year'] or '-'} | "
+              f"type {h['type'] or '-'} | {h['reason']}: {HELD_REASONS[h['reason']]}")
+        for s in h['similar']:
+            print(f"    {_paper(s)} ({s['similarity']:.0%}) | {s['title']} | DOI {s['doi'] or '-'}"
+                  + (f" | excluded: {s['excluded_reason']}" if s['excluded_reason'] else ''))
+    if dry_run:
+        print(f"\n=== Stored papers without a DOI that would get one: {len(doi_fills)} ===")
+        for d in doi_fills:
+            print(f"{_paper(d)} | {d['stored_title']} | {d['stored_year'] or '-'} -> DOI {d['new_doi']} | "
+                  f"OpenAlex type {d['type'] or '-'} | {d['year'] or '-'}")
+
+
+def _paper(line):
+    return f"PaperID {line['paper_id']}" if line['paper_id'] else 'New in this run'
 
 
 def print_new_works(lines):
@@ -304,13 +544,16 @@ def main():
     mode.add_argument('--apply', action='store_true',
                       help='Insert new papers + author links, update LastSyncedAt.')
     ap.add_argument('--user', type=int, default=None, help='One researcher only (UserID).')
+    ap.add_argument('--include-scholar-members', action='store_true',
+                    help='Every active researcher with an OpenAlex author ID, also those with a Scholar_ID.')
     args = ap.parse_args()
 
     conn = db()
     cur = conn.cursor()
-    researchers = _eligible_researchers(cur, only_user=args.user)
+    researchers = _eligible_researchers(cur, args.user, args.include_scholar_members)
     print(f"Mode: {'APPLY' if args.apply else 'DRY-RUN'} | "
-          f"OpenAlex-only eligible researchers: {len(researchers)}\n")
+          f"{'Active researchers with an OpenAlex ID' if args.include_scholar_members else 'OpenAlex-only eligible researchers'}"
+          f": {len(researchers)}\n")
 
     # Phase 3.2, Slice 5: --user mode targets exactly ONE researcher -- a
     # NULL tenant for THAT researcher means this run could never do
@@ -334,7 +577,8 @@ def main():
             conn.close()
             sys.exit(1)
 
-    run_log = []
+    run_log, new_works, held, doi_fills = [], [], [], []  # the last three: all members
+    papers = RunPapers()
     # Run-level error list (NULL-tenant skips) -- joined into
     # ImportRun.ErrorSummary at close. Separate from per-paper FAILED
     # PaperImportRecord rows.
@@ -353,12 +597,13 @@ def main():
                 "script": "openalex_new_papers",
                 "mode": "batch",
                 "user": args.user,
+                "include_scholar_members": args.include_scholar_members,
             }
             import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
                 db, tenant_id=run_tenant_id, initiated_by_user_id=None,
                 import_type='OPENALEX', config_snapshot=config_snapshot)
 
-        for i, (user_id, name, openalex_id, tenant_id) in enumerate(researchers):
+        for i, (user_id, name, openalex_id, tenant_id, has_scholar_id) in enumerate(researchers):
             if i:
                 time.sleep(INTER_RESEARCHER_SLEEP)
 
@@ -372,18 +617,25 @@ def main():
             record = process_researcher(
                 cur, user_id, name, openalex_id, args.apply,
                 tenant_id=tenant_id, import_run_id=import_run_id,
-                seen_source_record_ids=seen_source_record_ids,
+                seen_source_record_ids=seen_source_record_ids, papers=papers,
+                update_citations=not args.include_scholar_members,
+                update_last_synced=not (args.include_scholar_members and has_scholar_id),
             )
             if args.apply:
                 conn.commit()  # per-researcher commit -> safe to interrupt/resume
             run_log.append(record)
+            who = {'user_id': user_id, 'member': record['member']}
+            new_works += [{**who, **n} for n in record.get('new_works', [])]
+            held += [{**who, **h} for h in record['held_works']]
+            doi_fills += record['doi_fills']
 
             label = record['status']
             print(f"[{label}] {name} (UID {user_id}, {openalex_id}): "
                   f"found={record['papers_found']} new={record['papers_new']} "
                   f"updated={record['papers_updated']} failed={record['papers_failed']} "
                   f"to_review={record['papers_to_review']} report_only={record['papers_report_only']} "
-                  f"blocked={record['papers_blocked']} skipped={record['papers_skipped']}"
+                  f"blocked={record['papers_blocked']} skipped={record['papers_skipped']} "
+                  f"held={record['papers_held']}"
                   + (f" -- {record['error']}" if record['error'] else ''))
             print_new_works(record.get('new_works'))
             print_link_report(record['link_report'])
@@ -395,8 +647,12 @@ def main():
         )
         out_path.parent.mkdir(exist_ok=True)
         with open(out_path, 'w', encoding='utf-8') as f:
-            json.dump({'mode': 'apply' if args.apply else 'dry_run', 'runs': run_log}, f,
-                       ensure_ascii=False, indent=2)
+            report = {'mode': 'apply' if args.apply else 'dry_run', 'runs': run_log, 'held_works': held}
+            if not args.apply:
+                report.update(new_works=new_works, doi_fills=doi_fills)
+            json.dump(report, f, ensure_ascii=False, indent=2)
+
+        print_end_lists(new_works, held, doi_fills, dry_run=not args.apply)
 
         n_ok = sum(1 for r in run_log if r['status'] in ('dry_run', 'applied'))
         n_suspect = sum(1 for r in run_log if r['status'] == 'suspected_fetch_failure')
@@ -408,7 +664,8 @@ def main():
         print(f"{n_ok} ok, {n_suspect} suspected fetch failures (not retried automatically "
               f"until next run), {n_err} errored")
         print(f"Papers: {total_new} new, {total_updated} enriched, {total_failed_papers} failed, "
-              f"{sum(r['papers_skipped'] for r in run_log)} skipped (not papers)")
+              f"{sum(r['papers_skipped'] for r in run_log)} skipped (not papers), "
+              f"{sum(r['papers_held'] for r in run_log)} held (for a person to check)")
         if not args.apply:
             print('This was a DRY RUN - no database writes happened. Pass --apply to write.')
 

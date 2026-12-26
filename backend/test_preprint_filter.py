@@ -48,6 +48,10 @@ class IsPreprintDoiTests(unittest.TestCase):
     def test_researchgate(self):
         self.assertTrue(is_preprint_doi('10.13140/RG.2.2.12345.67890'))
 
+    def test_peerj_preprints_but_not_the_journal(self):
+        self.assertTrue(is_preprint_doi('10.7287/peerj.preprints.3344v1'))
+        self.assertFalse(is_preprint_doi('10.7717/peerj.3344'))
+
     def test_zenodo_is_review_only_not_auto_stampable(self):
         self.assertFalse(is_preprint_doi('10.5281/zenodo.1234567'))
         self.assertTrue(is_review_only_preprint_doi('10.5281/zenodo.1234567'))
@@ -80,6 +84,11 @@ class ShouldAutoExcludePreprintTests(unittest.TestCase):
     def test_preprint_doi_preprint_venue_name_auto_excludes(self):
         self.assertTrue(should_auto_exclude_preprint('10.48550/arXiv.2101.00001', 'arXiv'))
         self.assertTrue(should_auto_exclude_preprint('10.13140/RG.2.2.1', 'ResearchGate'))
+
+    def test_peerj_preprints_auto_excludes_with_any_spelling_of_its_name(self):
+        for venue in (None, '', 'PeerJ Preprints', 'PeerJ PrePrints'):
+            self.assertTrue(should_auto_exclude_preprint('10.7287/peerj.preprints.3344v1', venue), venue)
+        self.assertFalse(should_auto_exclude_preprint('10.7287/peerj.preprints.3344v1', 'PeerJ'))
 
     def test_paper_4742_shape_preprint_doi_real_journal_venue_not_excluded(self):
         # Real-world shape: PaperID 4742 -- a 10.48550 (arXiv) DOI on a

@@ -644,7 +644,7 @@ def everything(test):
                       'PaperFieldProvenance', 'Journals')]
 
 
-NON_PAPERS = ('software', 'dataset', 'paratext', 'supplementary-materials', 'peer-review', 'erratum', 'retraction')
+NON_PAPERS = ('software', 'dataset', 'paratext', 'supplementary-materials', 'peer-review', 'erratum', 'retraction', 'study-registration')
 
 
 class NonPaperTests(DbTest):
@@ -718,10 +718,12 @@ class NonPaperTests(DbTest):
 
     def test_openalex_run_lists_skipped_and_new_works(self):
         stored = self.paper()
-        works = [self.typed('article', doi='10.5281/zenodo.1'),
+        works = [self.typed('article', doi='10.9999/first'),
                  self.typed('article', ship('Sami Harbi', OURS)), self.typed(None, ship('Sami Harbi', CAIRO)),
                  self.typed('software', doi='10.5281/zenodo.2'), {**self.typed('article'), 'title': 'Table of Contents'},
                  self.typed('dataset', paper=stored), self.typed('article', paper=self.paper())]
+        for work, title in zip(works, ('Honey of the south', 'Rain over mountains', 'A bridge in Cairo')):
+            work['title'] = title  # very similar titles would be held
         expected = [('linked', 'article'), ('review', 'article'), ('report_only', None), ('skipped', 'software'),
                     ('skipped', 'article')]
         before = everything(self)
@@ -729,7 +731,7 @@ class NonPaperTests(DbTest):
         self.assertEqual(everything(self), before)
 
         self.assertEqual([(n['decision'], n['type']) for n in dry['new_works']], expected)
-        self.assertEqual(dry['new_works'][0], {'title': works[0]['title'], 'doi': '10.5281/zenodo.1', 'year': 2026,
+        self.assertEqual(dry['new_works'][0], {'title': works[0]['title'], 'doi': '10.9999/first', 'year': 2026,
                                                'type': 'article', 'decision': 'linked', 'reason': None})
         self.assertEqual((dry['papers_new'], dry['papers_updated'], dry['papers_skipped']), (2, 1, 3))
         self.assertEqual([(s['title'], s['doi'], s['type'], s['reason'], s['paper_id']) for s in dry['skipped_works']], [
@@ -753,6 +755,418 @@ class NonPaperTests(DbTest):
         self.assertIn('10.5281/zenodo.3 | type software', out.getvalue())
         self.assertIn('new=1 existing=0 linked=1 failed=0 duplicate_in_run=0 skipped_non_paper=1', out.getvalue())
         self.assertEqual([bool(self.stored_row(w)) for w in works], [False, True])
+
+
+class ScholarMemberTests(DbTest):
+    """openalex_new_papers.py --include-scholar-members. OpenAlex is a dict of
+    works per author ID; only the members made here are in the run."""
+
+    def setUp(self):
+        super().setUp()
+        self.cur.execute('UPDATE "Users" SET "Scholar_ID" = %s, "IsActive" = TRUE WHERE "UserID" = %s',
+                         ['both-ids', self.uid])
+        self.only_openalex = self.user('Omar Zahrani', OTHER, 'A5000000002')
+        self.inactive = self.user('Laila Ghamdi', None, 'A5000000003')
+        self.no_openalex = self.user('Huda Omari')
+        self.cur.execute('UPDATE "Users" SET "IsActive" = ("UserID" <> %s) WHERE "UserID" IN (%s, %s, %s)',
+                         [self.inactive, self.only_openalex, self.inactive, self.no_openalex])
+        self.mine = {self.uid, self.only_openalex, self.inactive, self.no_openalex}
+        self.works = {}
+
+    def eligible(self, *args):
+        return {r[0] for r in openalex_new_papers._eligible_researchers(self.cur, *args)} & self.mine
+
+    def article(self, title, *ships, doi=None):
+        work = {**self.work(*(ships or [ship('Sami Harbi', **STRONG)])), 'title': title, 'type': 'article'}
+        work['doi'] = doi and f'https://doi.org/{doi}'
+        return work
+
+    def scholar_paper(self, title, link=True, excluded=None):
+        """As the Scholar importer stores one: no DOI, no OpenAlex ID."""
+        paper = self.paper(excluded=excluded)
+        self.cur.execute('UPDATE "ResearchPaper" SET "Title" = %s, "NormalizedTitle" = %s, "DOI" = NULL, '
+                         '"Source" = \'Scholar\' WHERE "PaperID" = %s', [title, orcid.normalize_title(title), paper])
+        if link:
+            self.author(paper, self.uid, al.SCHOLAR)
+        return paper
+
+    def run_script(self, *mode):
+        """(the whole JSON report, output). Other rows of the test database are left out."""
+        shared, out, real = SharedConnection(), io.StringIO(), openalex_new_papers._eligible_researchers
+        op = openalex_new_papers
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(out), \
+                patch.multiple(op, db=lambda: shared, REPORTS_DIR=Path(folder), INTER_RESEARCHER_SLEEP=0,
+                               _eligible_researchers=lambda *a: [r for r in real(*a) if r[0] in self.mine],
+                               openalex_get=lambda path, *a, **k: {'works_count': len(self.works.get(path[8:], []))},
+                               openalex_works_with_status=lambda a: (self.works.get(a, []), op.PAGINATION_COMPLETE)), \
+                patch.object(op.import_provenance, 'create_and_commit_import_run_psycopg2',
+                             lambda *a, **k: self.import_run('OPENALEX')), \
+                patch.object(op.import_provenance, 'close_import_run_with_aggregate_counts_psycopg2'), \
+                patch.object(sys, 'argv', ['x', *mode]):
+            op.main()
+            report, = Path(folder).glob('*.json')
+            return json.loads(report.read_text(encoding='utf-8')), out.getvalue()
+
+    FLAG = '--include-scholar-members'
+
+    def test_a_member_with_both_ids_is_covered_only_with_the_flag(self):
+        self.assertEqual(self.eligible(), {self.only_openalex, self.inactive})  # as before the flag
+        self.assertEqual(self.eligible(None, True), {self.uid, self.only_openalex})
+        self.assertEqual((self.eligible(self.uid), self.eligible(self.uid, True)), (set(), {self.uid}))
+        self.assertEqual(self.eligible(self.inactive, True), set())
+
+        self.works = {'A5000000001': [self.article('A paper only OpenAlex knows', doi='10.9999/both-1')]}
+        user = ('--user', str(self.uid))
+        for mode in ('--dry-run', '--apply'):
+            self.assertEqual(self.run_script(mode)[0]['runs'][0]['researcher_id'], self.only_openalex)
+            self.assertEqual(self.run_script(mode, *user)[0]['runs'], [])
+        self.assertIsNone(orcid.find_existing_paper(self.cur, self.works['A5000000001'][0]))
+        report, _ = self.run_script('--apply', self.FLAG, *user)
+        self.assertEqual([(r['researcher_id'], r['papers_new']) for r in report['runs']], [(self.uid, 1)])
+        paper = orcid.find_existing_paper(self.cur, self.works['A5000000001'][0])[0]
+        self.assertEqual(self.linked(paper), [self.uid])
+
+    def test_a_scholar_paper_without_a_doi_is_matched_by_title(self):
+        paper = self.scholar_paper('Deep Learning for Crop Yields: A Review')
+        self.works = {'A5000000001': [self.article('Deep learning for crop yields - a review', doi='10.9999/crop'),
+                                      self.article('DEEP LEARNING FOR CROP YIELDS: A REVIEW', doi='10.9999/crop')]}
+        # The first differs in punctuation that leaves two spaces, so only a person can say it is the same.
+        dry, _ = self.run_script('--dry-run', self.FLAG)
+        self.assertEqual([n['title'] for n in dry['new_works']], ['Deep learning for crop yields - a review'])
+        self.assertEqual([(s['paper_id'], s['similarity']) for h in dry['held_works'] for s in h['similar']],
+                         [(paper, 1.0)])
+        self.works['A5000000001'].pop(0)
+        self.assertEqual(self.run_script('--dry-run', self.FLAG)[0]['new_works'], [])
+        applied, _ = self.run_script('--apply', self.FLAG)
+        mine, = [r for r in applied['runs'] if r['researcher_id'] == self.uid]
+        self.assertEqual((mine['papers_new'], mine['papers_updated']), (0, 1))
+        self.assertEqual(orcid.find_existing_paper(self.cur, self.works['A5000000001'][0])[0], paper)
+        self.assertEqual(self.linked(paper), [self.uid])
+
+    def test_excluded_and_unlinked_papers_stay_as_they_are(self):
+        excluded = self.scholar_paper('An excluded paper about water', excluded='not_a_paper')
+        wrong = self.scholar_paper('Somebody else wrote this one', link=False, excluded='wrong_author')
+        unlinked = self.scholar_paper('A paper unlinked by hand', link=False)
+        self.author(unlinked, None, f'unlinked_20261225_was_user_{self.uid}')
+        papers = [excluded, wrong, unlinked]
+        self.works = {'A5000000001': [self.article(t) for t in (
+            'An excluded paper about water', 'Somebody else wrote this one', 'A paper unlinked by hand')]}
+
+        def state():
+            self.cur.execute('SELECT "PaperID", "ExcludedReason" FROM "ResearchPaper" WHERE "PaperID" = ANY(%s) '
+                             'ORDER BY 1', [papers])
+            return self.cur.fetchall(), [self.linked(p) for p in papers], self.one('SELECT count(*) FROM "ResearchPaper"')
+
+        before = state()
+        for mode in ('--dry-run', '--apply', '--apply'):
+            report, _ = self.run_script(mode, self.FLAG)
+            mine, = [r for r in report['runs'] if r['researcher_id'] == self.uid]
+            self.assertEqual((mine['papers_new'], mine['papers_blocked'], mine['papers_failed']), (0, 1, 0))
+            self.assertEqual(state(), before)
+        self.assertEqual(self.queued(unlinked), [])
+
+    def test_similar_new_works_are_held_and_listed_with_the_paper_id(self):
+        near = self.scholar_paper('Machine learning methods for predicting water quality in arid region')
+        cut = self.scholar_paper('A comprehensive survey of blockchain', excluded='preprint')
+        by_hand = self.scholar_paper('Effects of altitude on honey production in Al-Baha', link=False)
+        self.author(by_hand, None, f'unlinked_20261225_was_user_{self.uid}')
+        waiting = self.scholar_paper('Smart irrigation using low cost sensors', link=False)
+        self.queue(waiting, self.uid)
+        elsewhere = self.scholar_paper('Security of wireless body area networks', link=False)
+        self.author(elsewhere, self.only_openalex)
+        titles = ['Machine-learning methods for predicting water quality in arid regions',
+                  'A comprehensive survey of blockchain: consensus, privacy and applications',
+                  'Effect of altitude on honey production in Al-Baha', 'Smart irrigation using low-cost sensors',
+                  'Security of wireless body area network', 'Something else entirely']
+        self.works = {'A5000000001': [self.article(t) for t in titles]}
+        count = self.one('SELECT count(*) FROM "ResearchPaper"')
+        dry, printed = self.run_script('--dry-run', self.FLAG)
+        self.assertEqual([n['decision'] for n in dry['new_works']], ['held'] * 4 + ['linked'] * 2)
+        applied, applied_printed = self.run_script('--apply', self.FLAG)
+        for report, text in ((dry, printed), (applied, applied_printed)):
+            self.assertEqual([(h['title'], [s['paper_id'] for s in h['similar']]) for h in report['held_works']],
+                             list(zip(titles, [[near], [cut], [by_hand], [waiting]])))
+            self.assertEqual({(h['user_id'], h['member']) for h in report['held_works']}, {(self.uid, 'Sami Harbi')})
+            self.assertEqual(report['held_works'][1]['similar'][0]['excluded_reason'], 'preprint')
+            mine = report['runs'][0]
+            self.assertEqual((mine['papers_new'], mine['papers_held'], mine['papers_failed']), (2, 4, 0))
+            for paper in (near, cut, by_hand, waiting):
+                self.assertIn(f'PaperID {paper} (', text)
+            self.assertNotIn(f'PaperID {elsewhere} (', text)
+        self.assertEqual(self.one('SELECT count(*) FROM "ResearchPaper"'), count + 2)
+        self.assertEqual(self.records(), {'CREATED': 2, 'DUPLICATE_CANDIDATE': 4})
+
+    def records(self):
+        """{OperationType: rows} of the last run."""
+        self.cur.execute('SELECT "OperationType", count(*) FROM "PaperImportRecord" WHERE "ImportRunID" = '
+                         '(SELECT max("ImportRunID") FROM "ImportRun") GROUP BY 1')
+        return dict(self.cur.fetchall())
+
+    def both_modes(self, *mode):
+        """The dry run and then --apply, after checking that they say the same."""
+        dry, _ = self.run_script('--dry-run', *mode)
+        applied, _ = self.run_script('--apply', *mode)
+        for a, b in zip(dry['runs'], applied['runs'], strict=True):
+            for key in ('researcher_id', 'papers_new', 'papers_updated', 'papers_to_review', 'papers_report_only',
+                        'papers_blocked', 'papers_skipped', 'papers_held', 'papers_failed'):
+                self.assertEqual(a[key], b[key], (a['researcher_id'], key))
+            self.assertEqual([h['title'] for h in a['held_works']], [h['title'] for h in b['held_works']])
+            self.assertEqual([(f['new_doi'], f['stored_title']) for f in a['doi_fills']],
+                             [(f['new_doi'], f['stored_title']) for f in b['doi_fills']])
+        return dry, applied
+
+    def shared_paper(self, title, omar=None, sami=None, **kw):
+        return self.article(title, sami or ship('Sami Harbi', OURS, printed=MINE, oa_id='A5000000001'),
+                            omar or ship('Omar Zahrani', OURS, printed=OTHER, oa_id='A5000000002'), **kw)
+
+    def test_two_members_on_one_new_paper_are_both_judged(self):
+        for n, (mode, topic) in enumerate((((self.FLAG,), 'desert plants'), ((), 'network security'))):  # flag on, off
+            with self.subTest(mode=mode):
+                if not mode:
+                    self.cur.execute('UPDATE "Users" SET "Scholar_ID" = NULL WHERE "UserID" = %s', [self.uid])
+                strong = self.shared_paper(f'Alpha study of {topic}', doi=f'10.9999/two-{n}')
+                review = self.shared_paper(f'Beta survey, {topic} revisited', ship('Omar Zahrani', OURS))
+                second_only = self.shared_paper(f'Gamma report about {topic} in Cairo',
+                                                sami=ship('Sami Harbi', CAIRO))
+                works = [strong, review, second_only]
+                # A repeat in one member's own list is still skipped.
+                self.works = {'A5000000001': works + [strong], 'A5000000002': works}
+                before = everything(self)
+                self.run_script('--dry-run', *mode)
+                self.assertEqual(everything(self), before)
+                dry, applied = self.both_modes(*mode)
+                s, o = self.uid, self.only_openalex
+                self.assertEqual([(x['user_id'], x['title'][:4], x['decision']) for x in dry['new_works']], [
+                    (s, 'Alph', 'linked'), (s, 'Beta', 'linked'), (s, 'Gamm', 'report_only'),
+                    (o, 'Alph', 'linked'), (o, 'Beta', 'review'), (o, 'Gamm', 'linked')])
+                papers = [orcid.find_existing_paper(self.cur, w)[0] for w in works]
+                self.assertEqual([self.linked(p) for p in papers], [[s, o], [s], [o]])
+                self.assertEqual(self.queued(papers[1]), [(o, 'PENDING', 'name_only')])
+                self.assertEqual([(r['papers_new'], r['papers_updated'], r['papers_failed']) for r in applied['runs']
+                                  if r['researcher_id'] in (s, o)], [(2, 0, 0), (1, 2, 0)])
+                # One record per member and work, every SourceRecordID once.
+                self.assertEqual(self.records(), {'CREATED': 3, 'REJECTED': 1, 'SKIPPED': 2})
+                self.assertEqual(self.one('SELECT count(*) FROM "PaperImportRecord" WHERE "SourceRecordID" = %s',
+                                          f'doi:10.9999/two-{n}|user:{o}'), 1)
+
+    def test_a_failure_for_the_second_member_does_not_hang(self):
+        """The failure is recorded on a connection of its own; under the first
+        member's SourceRecordID it would wait for ever."""
+        work = self.shared_paper('A shared paper that fails once', doi='10.9999/fails')
+        self.works = {'A5000000001': [work], 'A5000000002': [work]}
+        failed, real = [], orcid.link_author
+
+        def link(cur, user_id, *args, **kw):
+            if user_id == self.only_openalex:
+                raise RuntimeError('injected')
+            return real(cur, user_id, *args, **kw)
+
+        with patch.object(openalex_new_papers, 'link_author', link), \
+                patch.object(openalex_new_papers.import_provenance, 'record_failure_independently_psycopg2',
+                             lambda db, run, tenant, user, source, *a: failed.append((user, source))):
+            report, _ = self.run_script('--apply', self.FLAG)
+        self.assertEqual(failed, [(self.only_openalex, f'doi:10.9999/fails|user:{self.only_openalex}')])
+        self.assertEqual([r['papers_failed'] for r in report['runs']], [0, 1])
+        self.assertEqual(self.linked(orcid.find_existing_paper(self.cur, work)[0]), [self.uid])
+
+    def test_two_similar_new_works_in_one_run(self):
+        first = self.shared_paper('Predicting rainfall in the south west of the Kingdom', doi='10.9999/rain-1')
+        again = self.shared_paper('Predicting rainfall in the south-west of the Kingdom', doi='10.9999/rain-2')
+        # The second one is only in the other member's list, and only the first member's paper is like it.
+        self.works = {'A5000000001': [first, again], 'A5000000002': [again]}
+        dry, applied = self.both_modes(self.FLAG)
+        self.assertEqual([(n['user_id'], n['decision']) for n in dry['new_works']],
+                         [(self.uid, 'linked'), (self.uid, 'held'), (self.only_openalex, 'held')])
+        paper = orcid.find_existing_paper(self.cur, first)[0]
+        self.assertIsNone(orcid.find_existing_paper(self.cur, again))
+        self.assertEqual([h['similar'][0]['paper_id'] for h in applied['held_works']], [paper, paper])
+        self.assertEqual([h['similar'][0]['paper_id'] for h in dry['held_works']], [None, None])
+        self.assertEqual({h['similar'][0]['title'] for h in dry['held_works']}, {first['title']})
+
+    def test_the_order_of_the_members_does_not_matter_for_a_duplicate(self):
+        """The similar paper is linked only to the member who comes second."""
+        paper = self.scholar_paper('Honey bees and mountain flowers of Al-Baha', link=False)
+        self.author(paper, self.only_openalex, al.SCHOLAR)
+        work = self.shared_paper('Honey-bees and mountain flowers of Al-Baha', doi='10.9999/bees')
+        self.works = {'A5000000001': [work], 'A5000000002': [work]}
+        _, applied = self.both_modes(self.FLAG)
+        self.assertEqual([(h['user_id'], h['similar'][0]['paper_id']) for h in applied['held_works']],
+                         [(self.uid, paper), (self.only_openalex, paper)])
+        self.assertIsNone(orcid.find_existing_paper(self.cur, work))
+
+    def doi(self, paper):
+        return self.one('SELECT "DOI" FROM "ResearchPaper" WHERE "PaperID" = %s', paper)
+
+    def test_a_preprint_never_gives_a_published_paper_its_doi(self):
+        cases = [('10.48550/arxiv.2601.1', 'article', 2026), ('10.5281/zenodo.77', 'article', 2026),
+                 ('10.9999/repository', 'preprint', 2026), ('10.9999/too-early', 'article', 2024),
+                 ('10.9999/too-late', 'article', 2028), ('10.9999/year-before', 'article', 2025),
+                 ('10.9999/no-year', 'article', None), ('10.9999/same-year', None, 2026)]
+        works, papers = [], []
+        for n, (doi, kind, year) in enumerate(cases):
+            papers.append(self.scholar_paper(f'{"abcdefgh"[n] * 9} published paper'))
+            self.cur.execute('UPDATE "ResearchPaper" SET "PubYear" = 2026 WHERE "PaperID" = %s', [papers[-1]])
+            works.append({**self.article(f'{"abcdefgh"[n] * 9} published paper', doi=doi), 'type': kind,
+                          'publication_year': year})
+        self.works = {'A5000000001': works}
+        filled = [p if n > 4 else None for n, p in enumerate(papers)]
+        dry, _ = self.both_modes(self.FLAG)
+        self.assertEqual(dry['doi_fills'][0], {
+            'paper_id': papers[5], 'stored_title': 'fffffffff published paper', 'stored_year': 2026,
+            'new_doi': '10.9999/year-before', 'type': 'article', 'year': 2025})
+        self.assertEqual([f['paper_id'] for f in dry['doi_fills']], papers[5:])
+        for _ in range(2):  # the next run matches by OpenAlex ID, with the same result
+            self.assertEqual([self.doi(p) for p in papers], [c[0] if f else None for c, f in zip(cases, filled)])
+            self.assertEqual(self.run_script('--apply', self.FLAG)[0]['runs'][0]['doi_fills'], [])
+        # Every caller of upsert_work(): the other importers have no RunPapers.
+        paper = self.scholar_paper('Called by another importer')
+        work = self.article('Called by another importer', doi='10.21203/rs.3.rs-1')
+        self.assertEqual((orcid.upsert_work(self.cur, work, self.uid), self.doi(paper)), ((paper, False), None))
+        self.sync(work)
+        self.assertIsNone(self.doi(paper))
+        orcid.upsert_work(self.cur, {**work, 'doi': 'https://doi.org/10.9999/journal'}, self.uid)
+        self.assertEqual(self.doi(paper), '10.9999/journal')
+
+    def test_new_repository_records_are_held(self):
+        for mode in ((self.FLAG,), ()):
+            with self.subTest(mode=mode):
+                if not mode:
+                    self.cur.execute('UPDATE "Users" SET "Scholar_ID" = NULL WHERE "UserID" = %s', [self.uid])
+                stored = self.scholar_paper(f'A stored deposit {len(mode)}', link=False)
+                self.cur.execute('UPDATE "ResearchPaper" SET "DOI" = %s WHERE "PaperID" = %s',
+                                 [f'10.5281/zenodo.{len(mode)}', stored])
+                before = self.one('SELECT to_jsonb(rp) - \'RawData_Log\' - \'OpenAlexWorkID\' FROM "ResearchPaper" rp '
+                                  'WHERE "PaperID" = %s', stored)
+                works = [self.article('A self-deposited report', doi=f'10.5281/zenodo.88{len(mode)}'),
+                         {**self.article('Handbook of nothing', doi=f'10.5281/zenodo.99{len(mode)}'), 'type': 'book'},
+                         self.article('Known by its DOI', doi=f'10.5281/zenodo.{len(mode)}'),
+                         self.article('Deposit from Cairo', ship('Sami Harbi', CAIRO), doi='10.5281/zenodo.5')]
+                self.works = {'A5000000001': works}
+                dry, applied = self.both_modes(*mode)
+                self.assertEqual([(n['decision'], n['reason']) for n in dry['new_works']],
+                                 [('held', 'repository')] * 2 + [('report_only', 'name_only')])
+                self.assertEqual([(h['title'], h['reason'], h['similar']) for h in applied['held_works']],
+                                 [(w['title'], 'repository', []) for w in works[:2]])
+                self.assertEqual(self.records(), {'REJECTED': 3, 'SKIPPED': 1})
+                self.assertEqual([bool(orcid.find_existing_paper(self.cur, w)) for w in works], [False, False, True, False])
+                self.assertEqual(self.linked(stored), [self.uid])
+                self.assertEqual(before, self.one(
+                    'SELECT to_jsonb(rp) - \'RawData_Log\' - \'OpenAlexWorkID\' FROM "ResearchPaper" rp '
+                    'WHERE "PaperID" = %s', stored))
+        # The other importers store it as before.
+        self.assertEqual(self.sync(works[0])['action'], 'linked')
+
+    def test_a_peerj_preprint_is_stored_excluded(self):
+        work = {**self.article('Microbes of the desert', doi='10.7287/peerj.preprints.3344v1'), 'type': 'preprint',
+                'primary_location': {'source': {'display_name': 'PeerJ Preprints'}}}
+        self.works = {'A5000000001': [work]}
+        self.both_modes(self.FLAG)
+        paper = orcid.find_existing_paper(self.cur, work)[0]
+        self.assertEqual((self.lock(paper)[2], self.linked(paper)), ('preprint', [self.uid]))
+
+    def test_a_preprint_fills_only_the_abstract(self):
+        journal = self.one('INSERT INTO "Journals" ("JournalName") VALUES (\'Journal or server\') RETURNING "JournalID"')
+
+        def row(paper):
+            return self.one('SELECT "DOI", "JournalID", "OpenAlexWorkID", "Abstract" FROM "ResearchPaper" '
+                            'WHERE "PaperID" = %s', paper)
+
+        cases = (('10.48550/arxiv.1', 'article'), ('10.5281/zenodo.2', 'article'), ('10.7287/peerj.3', 'article'),
+                 ('10.9999/repo', 'preprint'), (None, 'preprint'))
+        works = []
+        for n, (doi, kind) in enumerate(cases):
+            title = f'{"abcde"[n] * 9} matched by title'
+            self.scholar_paper(title)
+            works.append({**self.article(title, doi=doi), 'type': kind, 'abstract_inverted_index': {'Text': [0]},
+                          'primary_location': {'source': {'display_name': 'Journal or server'}}})
+        # The ID of a preprint does not lead to the stored paper later in the run, in either mode.
+        same_id = {**works[4], 'title': 'Another name for it', 'authorships': [ship('Omar Zahrani', OURS, printed=OTHER)]}
+        self.works = {'A5000000001': works, 'A5000000002': [same_id]}
+        dry, _ = self.both_modes(self.FLAG)
+        self.assertEqual([(n['title'], n['decision']) for n in dry['new_works']], [('Another name for it', 'linked')])
+        papers = [orcid.find_existing_paper(self.cur, {'title': w['title']})[0] for w in works]
+        self.assertEqual([row(p) for p in papers], [(None, None, None, 'Text')] * 5)
+        self.assertEqual(self.one('SELECT count(*) FROM "PaperFieldProvenance" WHERE "PaperID" = ANY(%s) '
+                                  'AND "FieldName" <> \'Abstract\'', papers), 0)
+        # The published record fills them later, for any importer.
+        published = {**works[0], 'doi': 'https://doi.org/10.9999/published'}
+        orcid.upsert_work(self.cur, published, self.uid)
+        self.assertEqual(row(papers[0]), ('10.9999/published', journal, published['id'].rsplit('/', 1)[-1], 'Text'))
+
+    def test_the_dry_run_lists_each_doi_once(self):
+        paper = self.scholar_paper('A paper that two records match')
+        works = [self.article('A paper that two records match', doi='10.9999/one'),
+                 self.article('A paper that two records match', doi='10.9999/two')]
+        self.works = {'A5000000001': works, 'A5000000002': works}
+        dry, _ = self.both_modes(self.FLAG)
+        self.assertEqual([(f['paper_id'], f['new_doi']) for f in dry['doi_fills']], [(paper, '10.9999/one')])
+        self.assertEqual(self.doi(paper), '10.9999/one')
+        self.assertIn('=== Stored papers without a DOI that would get one: 0 ===',
+                      self.run_script('--dry-run', self.FLAG)[1])
+
+    def test_citations_and_last_synced(self):
+        """With the flag stored citations stay, and so does LastSyncedAt of a member with a Scholar ID."""
+        members = [self.uid, self.only_openalex]
+
+        def state(paper):
+            self.cur.execute('SELECT "LastSyncedAt" IS NOT NULL FROM "Researcher" WHERE "UserID" = ANY(%s) '
+                             'ORDER BY "UserID"', [members])
+            return [r[0] for r in self.cur.fetchall()], self.one(
+                'SELECT "RawData_Log"::text FROM "ResearchPaper" WHERE "PaperID" = %s', paper)
+
+        stored = self.paper()
+        self.cur.execute('UPDATE "ResearchPaper" SET "RawData_Log" = %s WHERE "PaperID" = %s',
+                         ['{"cited_by_count": 40}', stored])
+        no_log = self.paper()
+        new = {**self.article('A new paper with citations', doi='10.9999/cited'), 'cited_by_count': 9}
+        works = [{**self.work(ship('Omar Zahrani', OURS, printed=OTHER), paper=p), 'cited_by_count': 7}
+                 for p in (stored, no_log)] + [new]
+        self.works = {'A5000000001': works, 'A5000000002': works}
+        self.cur.execute('UPDATE "Researcher" SET "LastSyncedAt" = NULL WHERE "UserID" = ANY(%s)', [members])
+        self.run_script('--apply', self.FLAG)
+        self.assertEqual(state(stored), ([False, True], '{"cited_by_count": 40}'))
+        self.assertIsNone(state(no_log)[1])
+        self.assertEqual(json.loads(state(orcid.find_existing_paper(self.cur, new)[0])[1])['cited_by_count'], 9)
+        self.run_script('--apply')  # as before the flag
+        self.assertEqual(state(stored), ([False, True], '{"cited_by_count": 7}'))
+
+    def test_different_titles_are_not_similar(self):
+        similar = lambda a, b: openalex_new_papers.title_similarity(*map(openalex_new_papers._title_words, (a, b)))
+        for a, b in (('Introduction', 'Introduction to algebra'), ('', ''), ('Water quality', 'Air quality'),
+                     ('Machine learning for water quality', 'Deep learning for soil quality in farms')):
+            self.assertEqual(similar(a, b), 0, (a, b))
+        self.assertEqual(similar('<i>In vitro</i> study of honey', 'In Vitro Study of Honey'), 1)
+
+    def test_one_list_of_all_new_works_and_the_dry_run_writes_nothing(self):
+        self.scholar_paper('A stored paper about sensors and farms')
+        self.works = {
+            'A5000000001': [self.article('First new paper', doi='10.9999/all-1'),
+                            self.article('A stored paper about sensor and farms'),
+                            self.article('Weak evidence only', ship('Sami Harbi', OURS)),
+                            self.article('Written in Cairo', ship('Sami Harbi', CAIRO)),
+                            {**self.article('Code of the first paper'), 'type': 'software'}],
+            'A5000000002': [self.article('A paper by Omar', ship('Omar Zahrani', OURS, printed=OTHER))]}
+        before = everything(self)
+        dry, printed = self.run_script('--dry-run', self.FLAG)
+        self.assertEqual(everything(self), before)
+        self.assertEqual(dry['new_works'][0], {
+            'user_id': self.uid, 'member': 'Sami Harbi', 'title': 'First new paper', 'doi': '10.9999/all-1',
+            'year': 2026, 'type': 'article', 'decision': 'linked', 'reason': None})
+        self.assertEqual([(n['user_id'], n['title'], n['decision'], n['reason']) for n in dry['new_works'][1:]], [
+            (self.uid, 'A stored paper about sensor and farms', 'held', 'similar_title'),
+            (self.uid, 'Weak evidence only', 'review', 'name_only'),
+            (self.uid, 'Written in Cairo', 'report_only', 'name_only'),
+            (self.uid, 'Code of the first paper', 'skipped', 'openalex_type'),
+            (self.only_openalex, 'A paper by Omar', 'linked', None)])
+        self.assertIn('=== All new works, one line per member: 6 ===', printed)
+        self.assertIn(f'{self.uid} | Sami Harbi | First new paper | 10.9999/all-1 | 2026 | article | linked | '
+                      'strong evidence', printed)
+        self.assertGreater(printed.index('=== All new works'), printed.index(f'(UID {self.only_openalex}'))
+
+        applied, printed = self.run_script('--apply', self.FLAG)  # the preview was right
+        self.assertEqual([r['papers_new'] for r in applied['runs']], [2, 1])
+        self.assertNotIn('new_works', applied)
+        self.assertNotIn('All new works', printed)
 
 
 SCHOLAR_ID = 'scholar-test-id'

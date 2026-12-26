@@ -58,6 +58,7 @@ PREPRINT_DOI_PREFIXES = (
     '10.36227',  # TechRxiv
     '10.22541',  # Authorea
     '10.13140',  # ResearchGate
+    '10.7287',   # PeerJ Preprints (the journal PeerJ is 10.7717)
 )
 _PREPRINT_DOI_PREFIX_SLASH = tuple(p + '/' for p in PREPRINT_DOI_PREFIXES)
 
@@ -77,7 +78,7 @@ _REVIEW_ONLY_DOI_PREFIX_SLASH = tuple(p + '/' for p in REVIEW_ONLY_DOI_PREFIXES)
 # shape).
 _PREPRINT_VENUE_NAME_RE = re.compile(
     r'arxiv|biorxiv|medrxiv|ssrn|research\s+square|preprints\.org|'
-    r'techrxiv|authorea|researchgate|zenodo',
+    r'techrxiv|authorea|researchgate|zenodo|peerj\s+preprints',
     re.IGNORECASE,
 )
 
