@@ -96,6 +96,12 @@ def main():
     # scholar.py's code opens, anywhere, goes through the guarded factory.
     scholar.db = test_db_connect
 
+    # The authorship lookups of author_linking.py: never the network.
+    author_linking = scholar.author_linking
+    author_linking.fetch_openalex = lambda key: {}
+    author_linking.fetch_crossref = lambda doi: ()
+    author_linking.search_crossref = lambda title: []
+
     conn = test_db_connect()
     cur = conn.cursor()
 
@@ -458,7 +464,8 @@ def main():
     # the existing (tenant_b) paper is reused, its own TenantID is
     # unchanged, the new PaperImportRecord.TenantID is the IMPORTING
     # tenant (tenant_a), and the Authors link is created for the acting
-    # user regardless of which tenant owns the paper.
+    # user regardless of which tenant owns the paper. A Scholar profile alone
+    # no longer links (author_linking.py), so the evidence here is strong.
     # ------------------------------------------------------------------
     t8_title = f"{MARKER_TITLE} T8 cross-tenant collision"
     t8_norm = scholar.normalize_title(t8_title)
@@ -474,7 +481,11 @@ def main():
         fetch=lambda sid: ([fake_article(t8_title, cites_id="t8")], []),
         enrich=lambda title, authors: ("10.9999/test-scholar-t8-cross-tenant", "Some Journal Name", None),
     )
+    original_judge = author_linking.judge
+    author_linking.judge = lambda ships, doi, member: (
+        {'status': 'strong', 'reason': 'printed_orcid', 'address': None, 'hints': [], 'author': None}, False)
     run_main("fake-scholar-8", user_a)  # user_a belongs to tenant_a, paper belongs to tenant_b
+    author_linking.judge = original_judge
     unpatch()
 
     run8_id = latest_run_id(cur, tenant_a)

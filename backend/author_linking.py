@@ -22,6 +22,12 @@ A person's decision always wins over the evidence:
 
 Existing links are never changed or removed.
 
+A Google Scholar profile is not evidence: Google adds the papers of people
+with the same name to it. link_from_scholar() asks OpenAlex and Crossref who
+wrote the paper and uses the rule above, with one difference: a printed
+address outside Al-Baha goes to REVIEW, not REPORT, because a member's earlier
+work is often there. Only another tenant's paper is REPORT.
+
 A new paper stored for review has no linked member, so it must not become
 official: it gets VerificationSource='manual-review', which the affiliation
 verifier skips, plus LINK_REVIEW_MARK in "VerificationDetails". 'manual-review'
@@ -36,6 +42,7 @@ Scholar scrapers and the API.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import urllib.parse
@@ -46,6 +53,7 @@ from functools import lru_cache
 LINK, REVIEW, REPORT, BLOCKED, ALREADY = 'linked', 'review', 'report_only', 'blocked', 'already_linked'
 
 LINK_REVIEW_MARK = 'link_review'
+SCHOLAR = 'scholar_id_verified'  # "MappingCriteria" of a link that started from a Scholar profile
 WRONG_AUTHOR = 'wrong_author'
 _WAS_USER_RE = re.compile(r'_was_user_(\d+)$')
 
@@ -61,6 +69,8 @@ REASONS = {
     'name_only': 'Only the name agrees: neither the printed nor the profile identifiers are the member\'s',
     'nobody_with_this_name': 'Nobody on the paper has this name or identifier',
     'no_address': 'No printed address to compare',
+    'scholar_profile_only': "Listed on the member's Google Scholar profile, but the paper does not prove it is "
+                            "the same person",
     'no_author_list': 'No source has an author list',
     'member_has_no_name': 'The member has no usable name in Litrix',
     'lookup_failed': 'A source did not answer',
@@ -109,8 +119,7 @@ def settled(state, user_id):
 
 
 def link_blocked(cur, paper_id, user_id):
-    """For sources that link without this rule (Google Scholar profiles, the
-    Scopus file, manual.py): why this link may not be created, or None. An
+    """For sources that link without this rule (the Scopus file, manual.py): why this link may not be created, or None. An
     existing link is not blocked, so nothing changes for it."""
     state = paper_state(cur, paper_id)
     decision = settled(state, user_id)
@@ -144,25 +153,50 @@ def load_member(conn, user_id, orcid=None, openalex_id=None):
 
 
 class LookupFailed(Exception):
-    """Crossref did not answer; the paper may still have authors there."""
+    """The source did not answer; the paper may still have authors there."""
 
 
-@lru_cache(maxsize=512)  # members of one paper share the answer; failures are not kept
-def fetch_crossref(doi):
-    """Crossref's author[] for a DOI, () when it does not know the DOI."""
+def _get(url, **params):
+    """Parsed JSON, {} when the source has no such work."""
     import requests
-    contact = os.environ.get('CONTACT_EMAIL') or os.environ.get('LITRIX_CONTACT_EMAIL')
+    params['mailto'] = os.environ.get('CONTACT_EMAIL') or os.environ.get('LITRIX_CONTACT_EMAIL')
     try:
-        r = requests.get(f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='/')}",
-                         params={'mailto': contact} if contact else {}, timeout=15,
+        r = requests.get(url, params={k: v for k, v in params.items() if v}, timeout=15,
                          headers={'User-Agent': 'author-linking/1.0'})
         if r.status_code in (400, 404, 410, 422):
-            return ()
+            return {}
         if r.status_code != 200:
             raise LookupFailed(f'HTTP {r.status_code}')
-        return tuple(((r.json() or {}).get('message') or {}).get('author') or ())
+        return r.json() or {}
     except (requests.RequestException, ValueError) as e:
         raise LookupFailed(type(e).__name__) from None
+
+
+# Members of one paper share the answers; failures are not kept. All three
+# lookups are free: OpenAlex charges for a search, not for one work by its ID.
+
+@lru_cache(maxsize=512)
+def fetch_crossref(doi):
+    """Crossref's author[] for a DOI, () when it does not know the DOI."""
+    answer = _get(f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='/')}")
+    return tuple((answer.get('message') or {}).get('author') or ())
+
+
+@lru_cache(maxsize=512)
+def fetch_openalex(key):
+    """One OpenAlex work by 'doi:<DOI>' or its OpenAlex ID, {} when unknown."""
+    return _get(f"https://api.openalex.org/works/{urllib.parse.quote(key, safe='/:')}",
+                api_key=os.environ.get('OPENALEX_API_KEY'))
+
+
+@lru_cache(maxsize=512)
+def search_crossref(title):
+    """Crossref's best matches for a title: [{'title', 'year', 'doi'}]."""
+    answer = _get('https://api.crossref.org/works', **{'query.bibliographic': title, 'rows': 5,
+                                                       'select': 'DOI,title,issued'})
+    return [{'title': (i.get('title') or [''])[0], 'doi': i.get('DOI'),
+             'year': (((i.get('issued') or {}).get('date-parts') or [[None]])[0] or [None])[0]}
+            for i in (answer.get('message') or {}).get('items') or []]
 
 
 def judge(authorships, doi, member, source='openalex', only_strong=False):
@@ -208,6 +242,106 @@ def decide(state, member, found, lookup_failed=False):
     if state and state.tenant_id != member['TenantID']:
         return Decision(REPORT, found['reason'], author)
     return Decision(REVIEW, found['reason'], author)
+
+
+# ---------------------------------------------------------------------------
+# Google Scholar profiles
+# ---------------------------------------------------------------------------
+
+_MIN_TITLE = 15  # shorter titles ("Introduction") are shared by unrelated papers
+# These say more than "only the profile lists it".
+_KEEP_REASON = {'no_author_list', 'member_has_no_name', 'printed_orcid_other_name', 'printed_orcid_conflict',
+                'printed_orcid_differs'}
+
+
+def _title_key(title):
+    return ''.join(c for c in re.sub(r'<[^>]+>', '', title or '').casefold() if c.isalnum())
+
+
+def _scholar_authorships(paper, works):
+    """(OpenAlex authorships, DOI, a source did not answer, a work was found
+    but its title or year is different)."""
+    from doi_pipeline.normalize import normalize_doi
+    title, year, doi, source = paper
+    failed = different = False
+
+    def openalex(key):
+        nonlocal failed
+        try:
+            return fetch_openalex(key)
+        except LookupFailed as e:
+            print(f'  OpenAlex did not answer for {key}: {e}')
+            failed = True
+            return {}
+
+    def same(other_title, other_year):
+        key = _title_key(title)
+        return len(key) >= _MIN_TITLE and key == _title_key(other_title) and bool(year) and year == other_year
+
+    doi = normalize_doi(doi)
+    if doi:
+        work = openalex(f'doi:{doi}')
+        # The Scholar scripts find a DOI by its title alone, so on a paper they
+        # created the DOI is a title match too.
+        if source != 'Scholar' or same(work.get('title'), work.get('publication_year')):
+            return work.get('authorships'), doi, failed, False
+        different = bool(work)
+    for found in works:
+        if found.get('id') and _title_key(found.get('title')) == _title_key(title):
+            work = openalex(found['id'].rsplit('/', 1)[-1])
+            if same(work.get('title'), work.get('publication_year')):
+                return work.get('authorships'), normalize_doi(work.get('doi')), failed, False
+            different = different or bool(work)
+    if year and len(_title_key(title)) >= _MIN_TITLE:
+        try:
+            matches = search_crossref(title)
+        except LookupFailed as e:
+            print(f'  Crossref did not answer for a title: {e}')
+            matches, failed = [], True
+        for m in matches:
+            match_doi = normalize_doi(m['doi'])
+            if match_doi and same(m['title'], m['year']):
+                return openalex(f'doi:{match_doi}').get('authorships'), match_doi, failed, False
+    return None, None, failed, different
+
+
+def decide_from_scholar(cur, paper_id, member, works=()):
+    """The Decision for a stored paper on the member's Scholar profile. Reads
+    only. `works`: OpenAlex title search results the caller already has."""
+    from author_evidence import NO_DATA, STRONG
+    state = paper_state(cur, paper_id)
+    done = settled(state, member['UserID'])
+    if done:
+        return done
+    paper, = _run(cur, 'SELECT "Title", "PubYear", "DOI", "Source" FROM "ResearchPaper" WHERE "PaperID" = %s', [paper_id])
+    authorships, doi, failed, different = _scholar_authorships(paper, works)
+    found, crossref_failed = judge(authorships, doi, member)
+    failed = failed or crossref_failed
+    decision = decide(state, member, found, failed)
+    if decision.action == LINK:
+        return decision
+    reason = found['reason']
+    if failed and found['status'] in (STRONG, NO_DATA) and reason != 'printed_orcid':
+        reason = 'lookup_failed'
+    elif different or (found['status'] != STRONG and reason not in _KEEP_REASON):
+        reason = 'scholar_profile_only'
+    # The review page belongs to the paper's tenant, see decide().
+    return Decision(REVIEW if state.tenant_id == member['TenantID'] else REPORT, reason, found['author'])
+
+
+def link_from_scholar(cur, paper_id, member, works=(), was_new=False):
+    """Decide and carry it out. was_new: this run created the paper, so it is
+    locked until a person decides."""
+    decision = decide_from_scholar(cur, paper_id, member, works)
+    if was_new and decision.action != LINK:
+        _run(cur, '''
+            UPDATE "ResearchPaper"
+            SET "VerificationSource" = 'manual-review',
+                "VerificationDetails" = COALESCE("VerificationDetails", '{}'::jsonb) || %s::jsonb
+            WHERE "PaperID" = %s AND "VerificationSource" IS NULL AND "AffiliationVerified" IS NULL
+        ''', [json.dumps(link_review_details(SCHOLAR)), paper_id])
+    apply_decision(cur, paper_id, member['UserID'], decision, SCHOLAR)
+    return decision
 
 
 # ---------------------------------------------------------------------------

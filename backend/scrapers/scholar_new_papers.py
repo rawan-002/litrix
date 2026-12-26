@@ -16,7 +16,10 @@ keeping profiles fresh. This script does the opposite:
          pages and no further SerpAPI credits.
       4. Insert only the genuinely-new papers (same dedup + enrichment +
          author-link logic as scholar.py, so nothing existing is duplicated
-         and a paper a co-author already has just gets LINKED, not re-added).
+         and a paper a co-author already has is not re-added). The profile
+         does not prove who wrote a paper: author_linking.py links the member
+         on strong evidence only, everything else goes to Author
+         Reconciliation.
 
 WHAT IT NEVER DOES
     • Never re-downloads or rewrites existing papers (dedup check first;
@@ -46,14 +49,14 @@ from psycopg2.extras import Json
 # normalization, SerpAPI paging, OpenAlex enrichment, journal matching).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scholar import (  # noqa: E402
-    db, normalize_title, serp_page, openalex_enrich, find_journal_id,
+    db, normalize_title, serp_page, openalex_enrich, find_journal_id, searched_works,
 )
 # scholar's own import above already put backend/ on sys.path (its
 # sys.path.insert runs as a module-level side effect), so this resolves
 # the same way scholar.py's own `from analytics import import_provenance`
 # does -- Phase 3.2, Slice 3.
 from analytics import import_provenance  # noqa: E402
-from author_linking import link_blocked  # noqa: E402
+import author_linking  # noqa: E402
 
 MAX_PAGES_PER_RESEARCHER = 3   # 300 newest articles — plenty for "new only"
 
@@ -105,13 +108,16 @@ def fetch_new_articles(scholar_id, cutoff_year, budget_left):
     return new_articles, calls, True
 
 
-def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, source_record_id):
+def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, source_record_id, member=None):
     """Insert-or-link one Scholar article (ported from scholar.py main loop;
     Phase 3.2 Slice 3 -- now TenantID-aware on INSERT and provenance-wired).
 
-    Returns 'inserted' | 'linked_existing' | 'already_linked' | 'blocked'
-    (a person already decided against this link, see author_linking.py) for the
-    human-readable totals/print output. Raises on a genuine failure (e.g.
+    `member`: author_linking.load_member(), read here when not given.
+
+    Returns 'inserted' (new and linked) | 'inserted_review' (new, waits for a
+    person) | 'linked_existing' | 'already_linked' | 'review' | 'report_only'
+    (another tenant's paper) | 'blocked' (a person already decided against this
+    link), see author_linking.py, for the human-readable totals/print output. Raises on a genuine failure (e.g.
     a UniqueViolation whose fallback lookup finds nothing) -- the CALLER's
     SAVEPOINT/except wrapper (main()) is what rolls back, records it
     FAILED, and continues, same pattern as scholar.py. The caller has
@@ -216,21 +222,11 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
                 if operation_type != 'CREATED':
                     operation_type = 'UPDATED'
 
-    blocked = link_blocked(cur, paper_id, user_id)
-    linked_now = False
-    if blocked:
-        print(f'    not linked ({blocked}): PaperID {paper_id}')
-    else:
-        cur.execute('''
-            INSERT INTO "Authors" (
-                "UserID", "PaperID", "AuthorOrder",
-                "IsCorrespondingAuthor", "MappingConfidence", "MappingCriteria",
-                "AuthorNameRaw", "Is_Verified"
-            )
-            VALUES (%s, %s, NULL, FALSE, 1.0, 'scholar_id_verified', %s, TRUE)
-            ON CONFLICT ("UserID", "PaperID") DO NOTHING
-        ''', (user_id, paper_id, scholar_authors_str))
-        linked_now = cur.rowcount > 0
+    member = member or author_linking.load_member(cur.connection, user_id)
+    decision = author_linking.link_from_scholar(cur, paper_id, member, searched_works(title), was_new)
+    linked = decision.action == author_linking.LINK
+    if not linked and decision.action != author_linking.ALREADY:
+        print(f'    not linked, {decision.action} ({decision.reason}): PaperID {paper_id}')
 
     import_provenance.record_outcome_psycopg2(
         cur, import_run_id, tenant_id, user_id, paper_id,
@@ -238,10 +234,8 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
     )
 
     if was_new:
-        return 'inserted'
-    if blocked:
-        return 'blocked'
-    return 'linked_existing' if linked_now else 'already_linked'
+        return 'inserted' if linked else 'inserted_review'
+    return 'linked_existing' if linked else decision.action
 
 
 def main():
@@ -279,7 +273,7 @@ def main():
           f"researchers with Scholar_ID: {len(researchers)} | "
           f"SerpAPI budget: {args.budget}\n")
 
-    totals = {'inserted': 0, 'linked_existing': 0, 'already_linked': 0, 'blocked': 0,
+    totals = {'inserted': 0, 'inserted_review': 0, 'review': 0, 'report_only': 0, 'linked_existing': 0, 'already_linked': 0, 'blocked': 0,
               'skipped': 0, 'no_papers_skipped': 0, 'failed': 0,
               'duplicate_in_run': 0, 'calls': 0}
     # In-memory, run-level error list (NULL-tenant skips, budget
@@ -365,6 +359,7 @@ def main():
                       f"(latest stored year {cutoff}, {calls} call)")
                 continue
 
+            member = author_linking.load_member(conn, user_id) if args.apply else None
             print(f"[new]  {name} (UID {user_id}) — {len(articles)} candidate(s) "
                   f"with year >= {cutoff}:")
             for a in articles:
@@ -392,7 +387,7 @@ def main():
                 try:
                     status = process_article(
                         cur, a, title, norm, user_id, tenant_id,
-                        import_run_id, source_record_id)
+                        import_run_id, source_record_id, member)
                     cur.execute('RELEASE SAVEPOINT sp_article')
                     totals[status] += 1
                     print(f"        {status:<16} [{a.get('year')}] {title[:70]}")
@@ -422,9 +417,12 @@ def main():
         print(f"\n{'=' * 70}")
         print(f"  SerpAPI calls used   : {totals['calls']}/{args.budget}")
         if args.apply:
-            print(f"  New papers inserted  : {totals['inserted']}")
+            print(f"  New papers inserted  : {totals['inserted'] + totals['inserted_review']}")
             print(f"  Linked to existing   : {totals['linked_existing']}")
             print(f"  Already linked       : {totals['already_linked']}")
+            print(f"  To review            : {totals['inserted_review'] + totals['review']} "
+                  f"({totals['inserted_review']} new, Author Reconciliation)")
+            print(f"  Other tenant's paper : {totals['report_only']} (not linked)")
             print(f"  Not linked (decided) : {totals['blocked']}")
             print(f"  Skipped (no title)   : {totals['skipped']}")
             print(f"  Duplicate in run     : {totals['duplicate_in_run']}")

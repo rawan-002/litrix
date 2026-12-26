@@ -94,6 +94,12 @@ def fake_article(title, year, cites_id=None):
 def main():
     scholar_new_papers.db = test_db_connect
 
+    # The authorship lookups of author_linking.py: never the network.
+    author_linking = scholar_new_papers.author_linking
+    author_linking.fetch_openalex = lambda key: {}
+    author_linking.fetch_crossref = lambda doi: ()
+    author_linking.search_crossref = lambda title: []
+
     conn = test_db_connect()
     cur = conn.cursor()
 

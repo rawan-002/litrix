@@ -10,7 +10,8 @@ call. Nothing is unlinked and "AffiliationVerified" is never changed: the
 lists are for a person to read.
 
 Links checked: "Authors" rows of the tenant's members whose MappingCriteria is
-one of CRITERIA, on papers that are not excluded.
+one of CRITERIA, on papers that are not excluded. With --scholar, the links
+that came from a Google Scholar profile (SCHOLAR_CRITERIA) are checked instead.
 
 Author data is asked for fresh, one free lookup per paper from OpenAlex and,
 when the paper has a DOI, one from Crossref. The lookup uses the DOI, or the
@@ -26,7 +27,8 @@ command again later and it continues where it stopped. Delete the cache folder
 to ask for everything again.
 
 Output, in reports/identifier_links_<date>/ (a run with --user or --limit gets
-its own folder, so it never replaces the full list):
+its own folder, so it never replaces the full list; --scholar adds _scholar at
+the end of the name):
     links.csv    one row per link. Official papers first; in each group weak
                  links to the paper's last member, other weak links, links
                  without data, then strong ones.
@@ -44,9 +46,14 @@ its own folder, so it never replaces the full list):
                  OpenAlex ID belongs to someone else.
     summary.json the counts
 
+With --scholar, weak does not mean wrong: a member's earlier papers carry
+another address, and a member without a stored ORCID or OpenAlex ID can never
+be strong. links.csv then has the journal or venue (Venue), which shows a paper
+from another field at a glance, and leaves out NoMemberLeftIfWeakRemoved.
+
 Usage (run from backend/):
     python tools/audit_identifier_links.py --tenant-slug <slug>
-        [--user <UserID>] [--limit <papers>] [--accept-missing] [--local]
+        [--user <UserID>] [--limit <papers>] [--accept-missing] [--local] [--scholar]
 OPENALEX_API_KEY and CONTACT_EMAIL (or LITRIX_CONTACT_EMAIL) are used when they
 are set in the environment. --local is required whenever DATABASE_URL is empty
 (litrix_db.require_explicit_local()). A non-local DATABASE_URL is refused
@@ -79,7 +86,7 @@ from author_affiliation import (  # noqa: E402
 from author_evidence import (  # noqa: E402
     EVIDENCE_VERSION, NO_DATA, STRONG, WEAK, assess, crossref_authors, member_orcid, merge_authors, openalex_authors,
 )
-from author_linking import REASONS  # noqa: E402
+from author_linking import REASONS, SCHOLAR  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from kpi_report import fetch_tenant_id  # noqa: E402
 
@@ -87,6 +94,7 @@ setup_utf8_stdout()
 
 CACHE_DIR = os.path.join('reports', 'identifier_links_cache_v2')
 CRITERIA = ['orcid_lookup', 'openalex_author_id', 'scopus_lookup', 'orcid_match', 'openalex_match']
+SCHOLAR_CRITERIA = [SCHOLAR]
 LINK_FIELDS = [
     'PaperID', 'Title', 'DOI', 'PubYear', 'Verdict', 'UserID', 'Member', 'Evidence', 'Reason', 'ReasonText',
     'LastMember', 'NoMemberLeftIfWeakRemoved', 'OtherMembers', 'PrintedName', 'PrintedAddress', 'AddressStatus',
@@ -94,6 +102,8 @@ LINK_FIELDS = [
     'Source', 'ScholarImport', 'WosPrintedName', 'WosAddresses', 'LinkCriteria', 'LinkedName', 'PaperSource',
     'VerificationSource',
 ]
+SCHOLAR_LINK_FIELDS = [f for f in LINK_FIELDS if f != 'NoMemberLeftIfWeakRemoved']
+SCHOLAR_LINK_FIELDS.insert(SCHOLAR_LINK_FIELDS.index('PubYear') + 1, 'Venue')
 MEMBER_FIELDS = [
     'UserID', 'Member', 'MemberORCID', 'OtherStoredORCIDs', 'MemberOpenAlexID', 'Links', 'OfficialWeak',
     'OfficialWeakLastMember', 'Weak', 'NoData', 'Strong', 'WeakOtherName', 'WeakNotAlBaha', 'WeakOtherUnit',
@@ -110,9 +120,9 @@ _WEAK_COLUMNS = {
 # DB reads (read-only)
 # ---------------------------------------------------------------------------
 
-def fetch_links(conn, tenant_id, user_id=None, limit=None):
-    """Every identifier link on the selected papers. --user and --limit pick
-    PAPERS, so all identifier links of a picked paper are always judged
+def fetch_links(conn, tenant_id, user_id=None, limit=None, criteria=CRITERIA):
+    """Every link of these criteria on the selected papers. --user and --limit pick
+    PAPERS, so all such links of a picked paper are always judged
     together and NoMemberLeftIfWeakRemoved stays right."""
     return _rows(conn, '''
         WITH link AS (
@@ -129,6 +139,7 @@ def fetch_links(conn, tenant_id, user_id=None, limit=None):
         )
         SELECT l.*, rp."Title", rp."DOI", rp."PubYear", rp."OpenAlexWorkID", rp."AffiliationVerified",
                rp."VerificationSource", rp."Source", rp."RawData_Log"->'authorships' AS authorships,
+               COALESCE(NULLIF(j."JournalName", ''), rp."RawData_Log"->>'publication') AS venue,
                ARRAY(SELECT DISTINCT o."UserID" FROM "Authors" o JOIN "Users" ou ON ou."UserID" = o."UserID"
                      WHERE o."PaperID" = rp."PaperID" AND ou."TenantID" = %(tenant)s
                        AND o."UserID" <> l."UserID") AS other_members,
@@ -139,8 +150,9 @@ def fetch_links(conn, tenant_id, user_id=None, limit=None):
                (SELECT w."MemberAddresses" FROM "PaperWosRecord" w
                 WHERE w."PaperID" = rp."PaperID" AND w."TenantID" = %(tenant)s) AS wos
         FROM link l JOIN picked USING ("PaperID") JOIN "ResearchPaper" rp USING ("PaperID")
+        LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
         ORDER BY l."PaperID", l."UserID"
-    ''', {'tenant': tenant_id, 'criteria': CRITERIA, 'user': user_id, 'limit': limit})
+    ''', {'tenant': tenant_id, 'criteria': criteria, 'user': user_id, 'limit': limit})
 
 
 def fetch_official_counts(conn, tenant_id):
@@ -319,6 +331,7 @@ def build_rows(links, users, patterns):
         wos = [m for m in link['wos'] or [] if m.get('user_id') == link['UserID']]
         rows.append({
             **{k: link[k] for k in ('PaperID', 'Title', 'DOI', 'PubYear', 'UserID', 'VerificationSource')},
+            'Venue': link['venue'],
             'Verdict': {True: 'official', False: 'not_albaha'}.get(link['AffiliationVerified'], 'undecided'),
             'Member': user['display'], 'Evidence': found['status'], 'Reason': found['reason'],
             'ReasonText': REASONS[found['reason']],
@@ -380,7 +393,7 @@ def summarize(rows, official, unlinked):
 def write_csv(path, fields, rows):
     # utf-8-sig: Excel shows Arabic names correctly only with the BOM.
     with open(path, 'w', newline='', encoding='utf-8-sig') as f:
-        writer = csv.DictWriter(f, fieldnames=fields, lineterminator='\n')
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore', lineterminator='\n')
         writer.writeheader()
         writer.writerows(rows)
     print(f'{len(rows)} rows -> {path}')
@@ -402,6 +415,8 @@ def main():
                         help='Report even when some lookups got no answer; those links are listed as no_data.')
     parser.add_argument('--local', action='store_true',
                         help='Confirm running against local Postgres (DATABASE_URL empty).')
+    parser.add_argument('--scholar', action='store_true',
+                        help='Check the links that came from Google Scholar profiles instead.')
     args = parser.parse_args()
 
     require_explicit_local(args.local)
@@ -410,14 +425,14 @@ def main():
     conn.set_session(readonly=True)
     try:
         tenant_id = fetch_tenant_id(conn, args.tenant_slug)
-        links = fetch_links(conn, tenant_id, args.user, args.limit)
+        links = fetch_links(conn, tenant_id, args.user, args.limit, SCHOLAR_CRITERIA if args.scholar else CRITERIA)
         users = {u['UserID']: u for u in fetch_users(conn, tenant_id)}
         patterns = fetch_department_patterns(conn, tenant_id)
         official, unlinked = fetch_official_counts(conn, tenant_id)
     finally:
         conn.close()
     papers = list({l['PaperID']: l for l in links}.values())
-    print(f'DB connection closed. {len(links)} identifier links on {len(papers)} papers.')
+    print(f'DB connection closed. {len(links)} {'Google Scholar' if args.scholar else 'identifier'} links on {len(papers)} papers.')
     print(f'Official papers: {official}. Official papers with no linked member: {unlinked}.')
 
     ensure_albaha_detector()
@@ -434,11 +449,15 @@ def main():
     if args.user:
         rows = [r for r in rows if r['UserID'] == args.user]
     summary = summarize(rows, official, unlinked)
+    if args.scholar:  # a list to read, not a plan to unlink
+        for verdict in ('official', 'undecided', 'not_albaha'):
+            del summary[verdict]['papers_with_no_member_left_if_weak_removed']
     name = f'identifier_links_{date.today().isoformat()}'
     name += (f'_user{args.user}' if args.user else '') + (f'_limit{args.limit}' if args.limit else '')
+    name += '_scholar' if args.scholar else ''
     folder = os.path.join('reports', name)
     os.makedirs(folder, exist_ok=True)
-    write_csv(os.path.join(folder, 'links.csv'), LINK_FIELDS, rows)
+    write_csv(os.path.join(folder, 'links.csv'), SCHOLAR_LINK_FIELDS if args.scholar else LINK_FIELDS, rows)
     write_csv(os.path.join(folder, 'members.csv'), MEMBER_FIELDS, member_rows(rows, users))
     with open(os.path.join(folder, 'summary.json'), 'w', encoding='utf-8', newline='\n') as f:
         json.dump(summary, f, indent=2)
@@ -446,6 +465,8 @@ def main():
         s = summary[verdict]
         print(f"{verdict}: weak {s['weak']} (last member {s['weak_last_member']}), "
               f"no data {s['no_data']}, strong {s['strong']}")
+    if args.scholar:
+        print('For a Google Scholar link, weak only means the paper does not prove it. It does not mean wrong.')
     print('Weak is a reason to look at the paper, not a verdict. Nothing was changed.')
 
 

@@ -6,11 +6,13 @@
 Only on ::1:5433/litrix_mt_test. Every test runs in one transaction that is
 rolled back, schema changes included. No network: Crossref is a dict.
 """
+import io
 import json
 import os
 import re
 import sys
 import unittest
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -33,13 +35,15 @@ import author_linking as al  # noqa: E402
 # Several scripts re-wrap the console when imported, and dropping the wrapper
 # before closes it. Import them here, one by one, and keep every wrapper.
 _streams = []
-for _name in ('orcid', 'scholar_new_papers', 'author_affiliation', 'author_evidence', 'scopus_attribution_fix'):
+for _name in ('orcid', 'scholar_new_papers', 'scrape_via_serpapi', 'author_affiliation', 'author_evidence', 'scopus_attribution_fix'):
     _streams += [sys.stdout, sys.stderr]
     __import__(_name)
 _streams += [sys.stdout, sys.stderr]
 sys.modules['author_affiliation'].ensure_albaha_detector()
 import orcid  # noqa: E402
+import scholar  # noqa: E402
 import scholar_new_papers  # noqa: E402
+import scrape_via_serpapi  # noqa: E402
 from analytics import paper_submission_service, reconciliation_views as views  # noqa: E402
 from analytics.disambiguation import pipeline  # noqa: E402
 
@@ -69,9 +73,12 @@ class DbTest(unittest.TestCase):
         self.tenant, self.tenant2 = [r[0] for r in self.cur.fetchall()]
         self.crossref = {}
         self.n = 0
-        p = patch.object(al, 'fetch_crossref', self._crossref)
-        p.start()
-        self.addCleanup(p.stop)
+        self.openalex, self.titles, self.asked = {}, {}, []
+        for name, fake in (('fetch_crossref', self._crossref), ('fetch_openalex', self._openalex),
+                           ('search_crossref', self._titles)):
+            p = patch.object(al, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
         self.uid = self.user('Sami Harbi', MINE, 'A5000000001')
 
     def _rollback(self):
@@ -81,6 +88,20 @@ class DbTest(unittest.TestCase):
 
     def _crossref(self, doi):
         answer = self.crossref.get(doi, ())
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def _openalex(self, key):
+        self.asked.append(key)
+        answer = self.openalex.get(key, {})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def _titles(self, title):
+        self.asked.append(title)
+        answer = self.titles.get(title, [])
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -240,19 +261,12 @@ class RuleTests(DbTest):
         self.assertEqual((self.linked(paper), self.lock(paper)[2]), ([], 'wrong_author'))
         self.assertEqual(self.queued(paper), [(self.uid, 'PENDING', 'printed_orcid')])
 
-    def test_rule5_scholar_and_file_imports_are_blocked_too(self):
+    def test_rule5_file_imports_are_blocked_too(self):
         by_hand, excluded, unknown, free = self.paper(), self.paper(excluded='wrong_author'), self.paper(), self.paper()
         self.author(by_hand, None, f'unlinked_20261225_was_user_{self.uid}')
         self.author(unknown, None, 'unlinked_20261225')
         self.assertEqual([al.link_blocked(self.cur, p, self.uid) for p in (by_hand, excluded, unknown, free)],
                          ['unlinked_by_hand', 'excluded_wrong_author', 'unlinked_by_hand', None])
-        run = self.import_run('SCHOLAR')
-        for paper, status in ((by_hand, 'blocked'), (excluded, 'blocked'), (free, 'linked_existing')):
-            title = self.one('SELECT "Title" FROM "ResearchPaper" WHERE "PaperID" = %s', paper)
-            norm = self.one('SELECT "NormalizedTitle" FROM "ResearchPaper" WHERE "PaperID" = %s', paper)
-            got = scholar_new_papers.process_article(self.cur, {'title': title, 'authors': 'S Harbi'}, title, norm,
-                                                     self.uid, self.tenant, run, f'scholar:{paper}')
-            self.assertEqual((got, self.linked(paper)), (status, [self.uid] if status != 'blocked' else []))
 
     def test_rule6_existing_links_stay_as_they_are(self):
         paper = self.paper()
@@ -605,6 +619,331 @@ class EndpointTests(DbTest):
         self.queue(self.paper(excluded='wrong_author'), self.uid)
         self.queue(self.paper(excluded='preprint'), self.uid)
         self.assertEqual(self.call(views.review_queue_stats)[1]['pending'], before + 1)
+
+
+class SharedConnection:
+    """The test's own connection for a script that opens, commits and closes
+    its own, so everything is still rolled back."""
+
+    def cursor(self):
+        return connection.connection.cursor()
+
+    def commit(self):
+        pass
+
+    rollback = close = commit
+
+
+SCHOLAR_ID = 'scholar-test-id'
+
+
+class ScholarTests(DbTest):
+    """The three scripts that start from a Google Scholar profile."""
+
+    def setUp(self):
+        super().setUp()
+        self.cur.execute('UPDATE "Users" SET "Scholar_ID" = %s WHERE "UserID" = %s', [SCHOLAR_ID, self.uid])
+        self.searches = 0
+
+    def article(self, n=1, year=2024):
+        return {'title': f'A long enough Scholar test title {n}', 'authors': 'S Harbi', 'year': str(year),
+                'cites_id': f'c{n}', 'cited_by': {'value': 3}}
+
+    def stored(self, article, doi=None, source='OpenAlex', year=2024, **kw):
+        paper = self.paper(**kw)
+        self.cur.execute('UPDATE "ResearchPaper" SET "Title" = %s, "NormalizedTitle" = %s, "DOI" = %s, "PubYear" = %s, '
+                         '"Source" = %s WHERE "PaperID" = %s',
+                         [article['title'], article['title'].lower(), doi, year, source, paper])
+        return paper
+
+    def known(self, article, *ships, doi='10.9999/sch-1', year=2024, wid='W1'):
+        """OpenAlex has this work: by DOI, by ID and in a title search."""
+        work = {'id': f'https://openalex.org/{wid}', 'title': article['title'], 'publication_year': year,
+                'doi': doi and f'https://doi.org/{doi}', 'authorships': list(ships)}
+        self.openalex[f'doi:{doi}'] = self.openalex[wid] = work
+        self.found.append(work)
+        return work
+
+    @property
+    def found(self):
+        return self.__dict__.setdefault('_found', [])
+
+    def search(self, title, per_page=5):
+        self.searches += 1
+        return {'results': [w for w in self.found if w['title'] == title]}
+
+    def run_script(self, script, *articles, apply=True):
+        """Run a whole script for the member. Returns what it printed."""
+        shared, out = SharedConnection(), io.StringIO()
+        db = lambda: shared  # noqa: E731
+        no_wait = SimpleNamespace(sleep=lambda s: None)
+        page = lambda sid, start, sort=None: (list(articles), {})  # noqa: E731
+        with patch.object(scholar._oa_client, 'search_by_title', self.search), redirect_stdout(out):
+            if script == 'scholar':
+                with patch.multiple(scholar, db=db, serp_page=page, time=no_wait), \
+                        patch.object(sys, 'argv', ['x', SCHOLAR_ID, str(self.uid), '--force']):
+                    scholar.main()
+            elif script == 'new_papers':
+                with patch.multiple(scholar_new_papers, db=db, serp_page=page, time=no_wait), \
+                        patch.object(sys, 'argv', ['x', '--apply' if apply else '--dry-run', '--user', str(self.uid)]):
+                    scholar_new_papers.main()
+            else:
+                with patch.object(scrape_via_serpapi, '_fetch_all_articles',
+                                  lambda key, sid: ({'name': 'Sami Harbi'}, list(articles))):
+                    scrape_via_serpapi.scrape_one('not-a-key', SCHOLAR_ID, apply)
+        self.assertNotIn('FAILED', out.getvalue())
+        return out.getvalue()
+
+    def older_paper(self):
+        """scholar_new_papers.py starts from the member's newest stored year."""
+        paper = self.paper()
+        self.cur.execute('UPDATE "ResearchPaper" SET "PubYear" = 2020 WHERE "PaperID" = %s', [paper])
+        self.author(paper, self.uid)
+
+    def state(self, article):
+        """(paper, link, queue, lock) of the article."""
+        paper = self.one('SELECT "PaperID" FROM "ResearchPaper" WHERE "Title" = %s', article['title'])
+        self.cur.execute('SELECT "UserID", "MappingCriteria", "AuthorNameRaw", "AuthorOrder" FROM "Authors" '
+                         'WHERE "PaperID" = %s AND "UserID" IS NOT NULL', [paper])
+        links = self.cur.fetchall()
+        self.cur.execute('SELECT "SuggestedCriteria", "Status", "ScrapedName", "ScrapedAffiliation" '
+                         'FROM "AuthorReviewQueue" WHERE "PaperID" = %s', [paper])
+        queue = self.cur.fetchall()
+        lock = self.one('SELECT "VerificationSource", jsonb_exists("VerificationDetails", \'link_review\') '
+                        'FROM "ResearchPaper" WHERE "PaperID" = %s', paper)
+        return paper, links, queue, lock
+
+    def everything(self):
+        found = []
+        for t in ('ResearchPaper', 'Authors', 'AuthorReviewQueue', 'ImportRun', 'PaperImportRecord', 'Researcher',
+                  'PaperFieldProvenance'):
+            found.append(self.one(f'SELECT count(*), md5(string_agg(t::text, \'|\' ORDER BY t::text)) FROM "{t}" t'))
+        return found
+
+    LINKED = ('scholar_id_verified', 'Sami Harbi', 1)
+
+    def test_strong_link_in_every_script(self):
+        for n, script in enumerate(('scholar', 'new_papers', 'serpapi'), 1):
+            with self.subTest(script=script):
+                self.older_paper()
+                art = self.article(n)
+                self.known(art, ship('Sami Harbi', OURS, profile=MINE), doi=f'10.9999/sch-{n}', wid=f'W{n}')
+                if script == 'serpapi':  # links to stored papers only
+                    self.stored(art, doi=f'10.9999/sch-{n}')
+                self.run_script(script, art)
+                _, links, queue, lock = self.state(art)
+                self.assertEqual((links, queue, lock), ([(self.uid, *self.LINKED)], [], (None, None)))
+
+    def test_namesake_with_another_address_goes_to_review(self):
+        for n, script in enumerate(('scholar', 'new_papers', 'serpapi'), 1):
+            with self.subTest(script=script):
+                self.older_paper()
+                art = self.article(n)
+                self.known(art, ship('Sami Harbi', CAIRO, profile=MINE), doi=f'10.9999/sch-{n}', wid=f'W{n}')
+                if script == 'serpapi':
+                    self.stored(art, doi=f'10.9999/sch-{n}')
+                self.run_script(script, art)
+                _, links, queue, lock = self.state(art)
+                self.assertEqual((links, queue), ([], [('scholar_profile_only', 'PENDING', 'Sami Harbi', CAIRO)]))
+                # Only a paper this run created is locked.
+                self.assertEqual(lock, (None, None) if script == 'serpapi' else ('manual-review', True))
+        code, body = views_list(self)
+        self.assertEqual(code, 200)
+        self.assertEqual({i['reason'] for i in body['items'] if i['paperTitle'].startswith('A long enough')},
+                         {"Listed on the member's Google Scholar profile, but the paper does not prove it is the same person"})
+
+    def test_reviewed_new_paper_is_released_when_a_person_confirms(self):
+        art = self.article()
+        self.known(art, ship('Sami Harbi', CAIRO))
+        self.run_script('scholar', art)
+        paper = self.state(art)[0]
+        review = self.one('SELECT "ReviewID" FROM "AuthorReviewQueue" WHERE "PaperID" = %s', paper)
+        request = APIRequestFactory().post('/x', {'decision': 'CONFIRMED'}, format='json')
+        admin = self.user('Ada Admin', user_type='Admin')
+        force_authenticate(request, SimpleNamespace(user_id=admin, tenant_id=self.tenant, user_type='Admin',
+                                                    is_authenticated=True, is_active=True))
+        self.assertEqual(views.review_queue_decide(request, review_id=review).status_code, 200)
+        self.assertEqual((self.linked(paper), self.state(art)[3][0]), ([self.uid], None))
+
+    def test_no_doi_needs_the_same_title_and_year(self):
+        mine = ship('Sami Harbi', OURS, profile=MINE)
+        for n, (stored_year, work_year, linked) in enumerate(((2024, 2024, True), (2024, 2023, False),
+                                                              (None, 2024, False)), 1):
+            with self.subTest(stored=stored_year, work=work_year):
+                art = {**self.article(n), 'year': stored_year and str(stored_year)}
+                work = self.known(art, mine, doi=None, year=work_year, wid=f'W{n}')
+                self.run_script('scholar', art)
+                _, links, queue, _ = self.state(art)
+                self.assertEqual((len(links), [q[0] for q in queue]),
+                                 (1, []) if linked else (0, ['scholar_profile_only']))
+                self.assertEqual(work['doi'], None)
+
+    def test_a_doi_found_by_title_needs_the_same_year_too(self):
+        art = self.article()
+        self.known(art, ship('Sami Harbi', OURS, profile=MINE), year=2019)
+        for _ in range(2):  # the second run finds the DOI already stored
+            self.run_script('scholar', art)
+            paper, links, queue, _ = self.state(art)
+            self.assertEqual((links, [q[:2] for q in queue]), ([], [('scholar_profile_only', 'PENDING')]))
+            self.assertEqual(self.one('SELECT "DOI" FROM "ResearchPaper" WHERE "PaperID" = %s', paper), '10.9999/sch-1')
+
+    def test_a_doi_from_another_source_is_enough(self):
+        art = self.article()
+        self.known(art, ship('Sami Harbi', OURS, profile=MINE), year=2019)
+        self.stored(art, doi='10.9999/sch-1', source='ORCID')
+        self.run_script('serpapi', art)
+        self.assertEqual(len(self.state(art)[1]), 1)
+
+    def test_crossref_answers_when_openalex_does_not_know_the_work(self):
+        by_doi, by_title, short = self.article(1), self.article(2), {**self.article(3), 'title': 'Introduction'}
+        self.stored(by_doi, doi='10.9999/sch-1')
+        for art in (by_title, short):
+            self.stored(art)
+            self.titles[art['title']] = [{'title': art['title'], 'year': 2020, 'doi': '10.9999/other'},
+                                         {'title': f"<i>{art['title']}</i>", 'year': 2024, 'doi': '10.9999/SCH-2'}]
+        for doi in ('10.9999/sch-1', '10.9999/sch-2'):
+            self.crossref[doi] = ({'given': 'Sami', 'family': 'Harbi', 'ORCID': MINE},)
+        self.run_script('serpapi', by_doi, by_title, short)
+        self.assertEqual([len(self.state(a)[1]) for a in (by_doi, by_title, short)], [1, 1, 0])
+        self.assertEqual(self.searches, 0)  # this script never makes a paid search
+
+    def test_no_author_list(self):
+        art = self.article()
+        self.run_script('scholar', art)
+        _, links, queue, lock = self.state(art)
+        self.assertEqual((links, queue, lock), ([], [('no_author_list', 'PENDING', '', None)], ('manual-review', True)))
+
+    def test_a_source_that_does_not_answer(self):
+        art = self.article()
+        good = self.known(art, ship('Sami Harbi', OURS, profile=MINE))
+        self.crossref['10.9999/sch-1'] = al.LookupFailed('timeout')
+        self.run_script('scholar', art)
+        _, links, queue, _ = self.state(art)
+        self.assertEqual((links, [q[:2] for q in queue]), ([], [('lookup_failed', 'PENDING')]))
+        self.crossref.clear()
+        self.openalex['doi:10.9999/sch-1'] = self.openalex['W1'] = al.LookupFailed('HTTP 429')
+        self.titles[art['title']] = al.LookupFailed('HTTP 503')
+        self.run_script('scholar', art)
+        self.assertEqual(self.state(art)[1], [])
+        self.openalex['doi:10.9999/sch-1'] = good
+        self.run_script('scholar', art)
+        _, links, queue, lock = self.state(art)
+        self.assertEqual((len(links), [q[1] for q in queue], lock[0]), (1, ['CONFIRMED'], None))
+
+    def test_printed_orcid_of_someone_else_keeps_its_own_reason(self):
+        art = self.article()
+        self.known(art, ship('Sami Harbi', OURS, printed=OTHER, profile=MINE))
+        self.run_script('scholar', art)
+        self.assertEqual([q[0] for q in self.state(art)[2]], ['printed_orcid_differs'])
+
+    def test_unlinked_by_hand_and_decided_stay_final(self):
+        by_hand, decided, wrong = arts = [self.article(n) for n in (1, 2, 3)]
+        papers = []
+        for n, art in enumerate(arts, 1):
+            self.known(art, ship('Sami Harbi', OURS, printed=MINE), doi=f'10.9999/sch-{n}', wid=f'W{n}')
+            papers.append(self.stored(art, doi=f'10.9999/sch-{n}', excluded='wrong_author' if art is wrong else None))
+        self.author(papers[0], None, f'unlinked_20261225_was_user_{self.uid}')
+        self.queue(papers[1], self.uid, 'REJECTED')
+        self.older_paper()
+        for script in ('scholar', 'new_papers', 'serpapi'):
+            self.run_script(script, *arts)
+            self.assertEqual([self.linked(p) for p in papers], [[], [], []])
+        self.assertEqual([[q[:2] for q in self.state(a)[2]] for a in arts],
+                         [[], [('name_only', 'REJECTED')], [('printed_orcid', 'PENDING')]])
+        self.assertEqual(self.one('SELECT "ExcludedReason" FROM "ResearchPaper" WHERE "PaperID" = %s', papers[2]),
+                         'wrong_author')
+
+    def test_existing_links_are_not_changed_or_looked_up(self):
+        art = self.article()
+        self.known(art, ship('Sami Harbi', CAIRO))
+        link = self.author(self.stored(art, doi='10.9999/sch-1'), self.uid, 'old_rule', 'As it was')
+        before = self.one('SELECT a::text FROM "Authors" a WHERE "AuthorLinkID" = %s', link)
+        self.run_script('serpapi', art)
+        self.assertEqual(self.one('SELECT a::text FROM "Authors" a WHERE "AuthorLinkID" = %s', link), before)
+        self.assertEqual((self.state(art)[2], self.asked), ([], []))
+
+    def test_a_second_run_adds_nothing(self):
+        self.older_paper()
+        arts = [self.article(n) for n in (1, 2, 3)]
+        self.known(arts[0], ship('Sami Harbi', OURS, profile=MINE), doi='10.9999/sch-1', wid='W1')
+        self.known(arts[1], ship('Sami Harbi', CAIRO), doi='10.9999/sch-2', wid='W2')
+
+        def rows():
+            return [self.one(f'SELECT count(*), md5(string_agg(t::text, \'|\' ORDER BY t::text)) FROM "{t}" t')
+                    for t in ('ResearchPaper', 'Authors', 'AuthorReviewQueue')]
+        self.run_script('scholar', *arts)
+        self.assertEqual([len(self.state(a)[1]) for a in arts], [1, 0, 0])
+        before = rows()
+        for script in ('scholar', 'new_papers', 'serpapi'):
+            self.run_script(script, *arts)
+            self.assertEqual(rows(), before, script)
+
+    def test_dry_run_writes_nothing(self):
+        self.older_paper()
+        strong, weak = self.article(1), self.article(2)
+        self.known(strong, ship('Sami Harbi', OURS, profile=MINE), doi='10.9999/sch-1', wid='W1')
+        self.known(weak, ship('Sami Harbi', CAIRO), doi='10.9999/sch-2', wid='W2')
+        self.stored(strong, doi='10.9999/sch-1')
+        self.stored(weak, doi='10.9999/sch-2')
+        before = self.everything()
+        out = self.run_script('serpapi', strong, weak, apply=False)
+        self.assertRegex(out, r'matched \(will link\) +: 1\n +to review +: 1\n')
+        self.run_script('new_papers', strong, weak, self.article(3), apply=False)
+        self.assertEqual(self.everything(), before)
+        self.assertEqual(self.searches, 0)
+
+    def test_another_tenants_paper_is_only_reported(self):
+        art = self.article()
+        self.known(art, ship('Sami Harbi', CAIRO))
+        self.stored(art, doi='10.9999/sch-1', tenant=self.tenant2)
+        self.assertIn('report_only', self.run_script('scholar', art))
+        self.assertEqual(self.state(art)[1:3], ([], []))
+
+    def test_one_paid_search_per_article(self):
+        art = self.article()
+        self.known(art, ship('Sami Harbi', OURS, profile=MINE), doi=None)
+        self.run_script('scholar', art)
+        self.assertEqual((self.searches, len(self.state(art)[1])), (1, 1))
+
+
+def views_list(test):
+    request = APIRequestFactory().get('/x', {'limit': 200})
+    force_authenticate(request, SimpleNamespace(user_id=1, tenant_id=test.tenant, user_type='Admin',
+                                                is_authenticated=True, is_active=True))
+    r = views.review_queue_list(request)
+    return r.status_code, r.data
+
+
+class LookupTests(unittest.TestCase):
+    """The requests themselves, with a fake web."""
+
+    def ask(self, function, key, status=200, body=None):
+        import requests
+        function.cache_clear()
+        self.addCleanup(function.cache_clear)
+        with patch.object(requests, 'get') as get, patch.dict(os.environ, {'OPENALEX_API_KEY': '', 'CONTACT_EMAIL': '',
+                                                                           'LITRIX_CONTACT_EMAIL': ''}):
+            get.return_value = SimpleNamespace(status_code=status, json=lambda: body)
+            try:
+                return function(key), get.call_args
+            except al.LookupFailed as e:
+                return str(e), get.call_args
+
+    def test_openalex_asks_for_one_work_and_never_searches(self):
+        got, call = self.ask(al.fetch_openalex, 'doi:10.1/a(b)', body={'id': 'W1'})
+        self.assertEqual((got, call.args[0], call.kwargs['params']),
+                         ({'id': 'W1'}, 'https://api.openalex.org/works/doi:10.1/a%28b%29', {}))
+        self.assertEqual(self.ask(al.fetch_openalex, 'W1', 404)[0], {})
+        self.assertEqual(self.ask(al.fetch_openalex, 'W1', 429)[0], 'HTTP 429')
+
+    def test_crossref(self):
+        self.assertEqual(self.ask(al.fetch_crossref, '10.1/a', body={'message': {'author': [{'family': 'X'}]}})[0],
+                         ({'family': 'X'},))
+        self.assertEqual(self.ask(al.fetch_crossref, '10.1/a', 404)[0], ())
+        items = [{'DOI': '10.1/A', 'title': ['T'], 'issued': {'date-parts': [[2024, 5]]}},
+                 {'DOI': '10.1/b', 'issued': {'date-parts': [[None]]}}]
+        self.assertEqual(self.ask(al.search_crossref, 'T', body={'message': {'items': items}})[0],
+                         [{'title': 'T', 'doi': '10.1/A', 'year': 2024}, {'title': '', 'doi': '10.1/b', 'year': None}])
 
 
 if __name__ == '__main__':

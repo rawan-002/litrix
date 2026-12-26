@@ -25,7 +25,7 @@ OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
-from author_linking import link_blocked
+import author_linking
 from non_paper_filter import classify_non_paper_title
 from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
@@ -129,7 +129,19 @@ def fetch_scholar_profile(scholar_id):
     return list(all_articles.values()), cited_by_graph
 
 
+# The last title search. author_linking.py needs the same works to see who wrote
+# the paper, and a second search would be paid again.
+_last_search = (None, [])
+
+
+def searched_works(title):
+    """What openalex_enrich() just found for this title. Never searches."""
+    return _last_search[1] if _last_search[0] == title else []
+
+
 def openalex_enrich(title, scholar_authors_str):
+    global _last_search
+    _last_search = (None, [])
     n_target = normalize_title(title)
     if len(n_target) < 15:
         return None, None, None
@@ -140,6 +152,7 @@ def openalex_enrich(title, scholar_authors_str):
     if not data:
         return None, None, None
     results = data.get("results", []) or []
+    _last_search = (title, results)
     for w in results:
         if normalize_title(w.get("title") or "") != n_target:
             continue
@@ -325,6 +338,8 @@ def main():
                                 f"(resolved earlier, now missing -- race or deletion)")
         print(f"Researcher: {row[0]}\n")
 
+        member = author_linking.load_member(conn, user_id)
+
         # Preloaded once per run (same pattern as affiliation_verifier.py's
         # load_known_dois()) -- signal (b) for classify_non_paper_title()
         # below: a scraped title that's just a venue name, not a paper.
@@ -334,7 +349,7 @@ def main():
         )
         known_venue_names = {r[0] for r in cur.fetchall() if r[0]}
 
-        n_inserted = n_existing = n_linked_new = n_link_blocked = 0
+        n_inserted = n_existing = n_linked_new = n_link_blocked = n_to_review = n_report_only = 0
         n_enriched = n_journal_linked = 0
         n_skipped_non_paper = 0
         n_auto_excluded_preprint = 0
@@ -562,22 +577,9 @@ def main():
                                 print(f"  preprint-prefixed DOI, needs review (not auto-excluded): "
                                       f"{title[:80]!r} (DOI {final_doi}, venue {journal_name!r})")
 
-                blocked = link_blocked(cur, paper_id, user_id)
-                if blocked:
-                    n_link_blocked += 1
-                    print(f"  not linked ({blocked}): PaperID {paper_id}")
-                else:
-                    cur.execute('''
-                        INSERT INTO "Authors" (
-                            "UserID", "PaperID", "AuthorOrder",
-                            "IsCorrespondingAuthor", "MappingConfidence", "MappingCriteria",
-                            "AuthorNameRaw", "Is_Verified"
-                        )
-                        VALUES (%s, %s, NULL, FALSE, 1.0, 'scholar_id_verified', %s, TRUE)
-                        ON CONFLICT ("UserID", "PaperID") DO NOTHING
-                    ''', (user_id, paper_id, scholar_authors_str))
-                    if cur.rowcount > 0:
-                        n_linked_new += 1
+                # The profile only suggests the link; the paper has to prove it.
+                decision = author_linking.link_from_scholar(
+                    cur, paper_id, member, searched_works(title), was_new=operation_type == 'CREATED')
 
                 import_provenance.record_outcome_psycopg2(
                     cur, import_run_id, tenant_id, user_id, paper_id,
@@ -585,6 +587,12 @@ def main():
                     source_provider='Scholar',
                 )
                 cur.execute('RELEASE SAVEPOINT sp_article')
+                n_linked_new += decision.action == author_linking.LINK
+                n_to_review += decision.action == author_linking.REVIEW
+                n_report_only += decision.action == author_linking.REPORT
+                n_link_blocked += decision.action == author_linking.BLOCKED
+                if decision.action not in (author_linking.LINK, author_linking.ALREADY):
+                    print(f"  not linked, {decision.action} ({decision.reason}): PaperID {paper_id}")
             except Exception as e:
                 # Any failure for this one article -- application-level
                 # (e.g. a mocked/real openalex_enrich exception) or a
@@ -640,6 +648,8 @@ def main():
         print(f"  Inserted:        {n_inserted}")
         print(f"  Existing:        {n_existing}")
         print(f"  New links:       {n_linked_new}")
+        print(f"  To review:       {n_to_review} (Author Reconciliation)")
+        print(f"  Not linked:      {n_report_only} (another tenant's paper)")
         print(f"  Links blocked:   {n_link_blocked} (a person already decided)")
         print(f"  Enriched:        {n_enriched}")
         print(f"  Journal linked:  {n_journal_linked}")

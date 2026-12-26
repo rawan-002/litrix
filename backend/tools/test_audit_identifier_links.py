@@ -296,6 +296,53 @@ class AuditTests(unittest.TestCase):
         limited = next(f for f in self.reports() if f.endswith('_limit2'))
         self.assertEqual({int(r['PaperID']) for r in self.read('links.csv', limited)}, {P_STRONG, P_WEAK_LAST})
 
+    def test_scholar_links(self):
+        self.cur.execute('INSERT INTO "Journals" ("JournalName") VALUES (%s) RETURNING "JournalID"', ['Fog Computing Letters'])
+        journal = self.cur.fetchone()[0]
+        self.addCleanup(self.conn.commit)  # after cleanup() was registered, so it runs before it
+        self.addCleanup(self.cur.execute, 'DELETE FROM "Journals" WHERE "JournalID" = %s', [journal])
+        self.addCleanup(self.cur.execute, 'UPDATE "ResearchPaper" SET "JournalID" = NULL WHERE "JournalID" = %s', [journal])
+        self.cur.execute('UPDATE "ResearchPaper" SET "JournalID" = %s WHERE "PaperID" = %s', [journal, P_SCHOLAR])
+        self.cur.execute('UPDATE "ResearchPaper" SET "RawData_Log" = %s WHERE "PaperID" = %s',
+                         [json.dumps({'publication': 'Annals of Medicine 12 (3), 2025'}), P_WEAK_SHARED])
+        self.conn.commit()
+        self.assertEqual(self.run_tool(FakeWeb())[0], 0)
+        default, = self.reports()
+        with open(os.path.join('reports', default, 'links.csv'), 'rb') as f:
+            before = f.read()
+
+        web = FakeWeb()
+        code, out = self.run_tool(web, '--scholar')
+        self.assertEqual(code, 0, out)
+        folder, = set(self.reports()) - {default}
+        self.assertEqual(folder, f'{default}_scholar')
+        rows = self.read('links.csv', folder)
+        self.assertEqual([(int(r['PaperID']), int(r['UserID']), r['LinkCriteria'], r['Evidence'], r['Venue']) for r in rows],
+                         [(P_WEAK_SHARED, OMAR, 'scholar_id_verified', 'weak', 'Annals of Medicine 12 (3), 2025'),
+                          (P_SCHOLAR, SAMI, 'scholar_id_verified', 'no_data', 'Fog Computing Letters')])
+        self.assertEqual(len(web.calls), 2)  # P_WEAK_SHARED was already in the shared cache
+        self.assertIn('does not mean wrong', out)
+        summary = self.read('summary.json', folder)
+        self.assertEqual((summary['links'], summary['official']['weak']), (2, 1))
+        # Nothing in the output reads like a plan to unlink.
+        everything = out + json.dumps(summary) + ''.join(rows[0])
+        self.assertNotRegex(everything.lower(), 'unlink(?!ed member|ed_member)|remov|no linked member left')
+        with open(os.path.join('reports', default, 'links.csv'), 'rb') as f:
+            self.assertEqual(f.read(), before)
+
+        self.assertEqual(self.run_tool(FakeWeb(), '--scholar', '--user', str(OMAR), '--limit', '5')[0], 0)
+        self.assertIn(f'{default}_user{OMAR}_limit5_scholar', self.reports())
+
+    def test_the_default_output_has_the_same_columns_as_before(self):
+        self.assertEqual(self.run_tool(FakeWeb())[0], 0)
+        with open(os.path.join('reports', self.reports()[0], 'links.csv'), encoding='utf-8-sig') as f:
+            self.assertEqual(f.readline().strip(), (
+                'PaperID,Title,DOI,PubYear,Verdict,UserID,Member,Evidence,Reason,ReasonText,LastMember,'
+                'NoMemberLeftIfWeakRemoved,OtherMembers,PrintedName,PrintedAddress,AddressStatus,PrintedORCID,MemberORCID,'
+                'ProfileORCID,ProfileOpenAlexID,MemberOpenAlexID,MatchedHints,Source,ScholarImport,WosPrintedName,'
+                'WosAddresses,LinkCriteria,LinkedName,PaperSource,VerificationSource'))
+        self.assertIn('papers_with_no_member_left_if_weak_removed', self.read('summary.json')['official'])
+
     def test_old_caches_are_neither_read_nor_changed(self):
         old = os.path.join('reports', 'author_identity_cache')
         os.makedirs(old)
@@ -342,8 +389,8 @@ class GuardTests(unittest.TestCase):
             source = f.read()
         used = set(re.findall(r"(?:STRONG|WEAK|NO_DATA), '(\w+)'(?!:)", source)) | set(re.findall(r"'reason': '(\w+)'", source))
         self.assertGreater(len(used), 10)
-        # The last three come from author_linking.py itself.
-        self.assertEqual(used | {'lookup_failed', 'unlinked_by_hand', 'decided_in_review'}, set(tool.REASONS))
+        # The last four come from author_linking.py itself.
+        self.assertEqual(used | {'lookup_failed', 'unlinked_by_hand', 'decided_in_review', 'scholar_profile_only'}, set(tool.REASONS))
 
 
 if __name__ == '__main__':

@@ -11,7 +11,10 @@ WHAT IT DOES (per Scholar ID)
   3. For each article in the profile:
        a. Normalise the title (lowercase, strip punctuation)
        b. Look up matching ResearchPaper rows (NormalizedTitle prefix)
-       c. If found AND no Authors link yet -> insert Authors(PaperID, UserID)
+       c. If found AND no Authors link yet -> author_linking.py links the
+          member on strong evidence; everything else goes to Author
+          Reconciliation. OpenAlex and Crossref are asked by DOI, or
+          Crossref by title (free lookups only).
        d. If NOT found -> log to "missing_papers.csv" (the regular
           scraper / disambiguation pipeline will pick them up)
 
@@ -58,7 +61,7 @@ django.setup()
 
 from django.db import connection, transaction
 
-from author_linking import link_blocked
+import author_linking
 
 SERPAPI_ENDPOINT = "https://serpapi.com/search.json"
 
@@ -199,7 +202,8 @@ def scrape_one(api_key: str, scholar_id: str, apply: bool,
             return {"error": "no user"}
 
         # Match articles
-        matched, missing, already_linked, blocked = [], [], [], []
+        member = author_linking.load_member(connection.connection, user_id)
+        missing, decisions = [], {}  # {PaperID: Decision}, the same for a dry run
         for art in articles:
             title = (art.get("title") or "").strip()
             year_raw = (art.get("year") or "").strip()
@@ -214,21 +218,19 @@ def scrape_one(api_key: str, scholar_id: str, apply: bool,
                                  "scholar_id": scholar_id})
                 continue
 
-            # Check existing link
-            cur.execute(
-                'SELECT 1 FROM "Authors" WHERE "PaperID" = %s AND "UserID" = %s',
-                [paper_id, user_id],
-            )
-            if cur.fetchone():
-                already_linked.append(paper_id)
-            elif link_blocked(cur, paper_id, user_id):
-                blocked.append(paper_id)
-            else:
-                matched.append((paper_id, title))
+            if paper_id not in decisions:
+                decisions[paper_id] = author_linking.decide_from_scholar(cur, paper_id, member)
 
-        print(f"  matched (will link)    : {len(matched)}")
-        print(f"  already linked         : {len(already_linked)}")
-        print(f"  not linked (decided)   : {len(blocked)}")
+        def count(action):
+            return sum(d.action == action for d in decisions.values())
+
+        matched, to_review = count(author_linking.LINK), count(author_linking.REVIEW)
+        already_linked = count(author_linking.ALREADY)
+        print(f"  matched (will link)    : {matched}")
+        print(f"  to review              : {to_review}")
+        print(f"  already linked         : {already_linked}")
+        print(f"  not linked (decided)   : {count(author_linking.BLOCKED)}")
+        print(f"  not linked (other tenant's paper): {count(author_linking.REPORT)}")
         print(f"  missing (no match)     : {len(missing)}")
 
         if not apply:
@@ -236,8 +238,8 @@ def scrape_one(api_key: str, scholar_id: str, apply: bool,
             if missing_writer:
                 for m in missing:
                     missing_writer.writerow(m)
-            return {"matched": len(matched), "missing": len(missing),
-                    "already": len(already_linked)}
+            return {"matched": matched, "review": to_review, "missing": len(missing),
+                    "already": already_linked}
 
         # ---- Write to DB ----
         with transaction.atomic():
@@ -256,24 +258,16 @@ def scrape_one(api_key: str, scholar_id: str, apply: bool,
                  user_id],
             )
 
-            # Bulk insert Authors links
-            if matched:
-                values = [(pid, user_id) for pid, _ in matched]
-                args_str = ",".join(
-                    cur.mogrify("(%s,%s)", v).decode("utf-8") for v in values
-                )
-                cur.execute(
-                    f'INSERT INTO "Authors" ("PaperID", "UserID") VALUES {args_str} '
-                    f'ON CONFLICT DO NOTHING'
-                )
+            for paper_id, decision in decisions.items():
+                author_linking.apply_decision(cur, paper_id, user_id, decision, author_linking.SCHOLAR)
 
         if missing_writer:
             for m in missing:
                 missing_writer.writerow(m)
 
-        print(f"  [ok] linked {len(matched)} papers, updated interests.")
-        return {"matched": len(matched), "missing": len(missing),
-                "already": len(already_linked)}
+        print(f"  [ok] linked {matched} papers, sent {to_review} to review, updated interests.")
+        return {"matched": matched, "review": to_review, "missing": len(missing),
+                "already": already_linked}
 
 
 # ---------------------------------------------------------------------
@@ -310,7 +304,7 @@ def main():
                             fieldnames=["scholar_id", "title", "year"])
     writer.writeheader()
 
-    totals = {"matched": 0, "missing": 0, "already": 0}
+    totals = {"matched": 0, "review": 0, "missing": 0, "already": 0}
     for sid in scholar_ids:
         res = scrape_one(api_key, sid.strip(), apply=args.apply,
                          missing_writer=writer)
@@ -324,6 +318,7 @@ def main():
     print()
     print("=" * 70)
     print(f"Summary: matched={totals['matched']}, "
+          f"to_review={totals['review']}, "
           f"already_linked={totals['already']}, "
           f"missing={totals['missing']}")
     if totals['missing']:
