@@ -189,7 +189,9 @@ VERIFIER_VERSION = '3.0.0'
 # thank-you or funding sentence is not an address (affiliation_context.py). A
 # paper with only such matches goes to pending-review (acknowledgement_only),
 # never TRUE on that text and never FALSE.
-LOGIC_REVISION = '3.0.0-r5'
+# r6 (2026-12-28): JSON-LD counts only an author's, creator's or contributor's
+# affiliation. Al-Baha as funder, publisher or in any other field does not.
+LOGIC_REVISION = '3.0.0-r6'
 
 # Logging
 # Security fix (2026-12-07): basicConfig() configures the ROOT logger, not
@@ -706,24 +708,52 @@ def verify_via_ieee_browser(doi: str) -> tuple[Optional[bool], dict[str, Any]]:
 # scan. This also catches affiliations hidden behind a "show more authors"
 # toggle: they're in the raw HTML, just not rendered until JS unhides them.
 
-def _search_jsonld_for_albaha(obj: Any, path: str = '$') -> Optional[dict]:
-    """Walks a JSON-LD tree looking for any string mentioning Al-Baha."""
-    if isinstance(obj, str):
-        match = detect_albaha_in_text(obj)
-        if match:
-            return {'path': path, 'matched': match, 'text': obj[:200]}
-        return None
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            r = _search_jsonld_for_albaha(v, f'{path}.{k}')
-            if r:
-                return r
-    if isinstance(obj, list):
-        for i, item in enumerate(obj):
-            r = _search_jsonld_for_albaha(item, f'{path}[{i}]')
-            if r:
-                return r
-    return None
+_JSONLD_AUTHOR_KEYS = {'author', 'creator', 'contributor'}
+# Never an author of this paper: who paid for it or published it, and other works.
+_JSONLD_SKIPPED_KEYS = {
+    'funder', 'funding', 'sponsor', 'publisher', 'sourceOrganization', 'provider', 'editor',
+    'citation', 'isBasedOn', 'isPartOf', 'hasPart', 'isRelatedTo', 'itemListElement',
+    'mentions', 'about', 'subjectOf', 'review', 'reviews', 'comment',
+}
+
+
+def _search_jsonld_for_albaha(data: Any) -> Optional[dict]:
+    """Al-Baha in the `affiliation` of an author, creator or contributor.
+    Anywhere else in the JSON-LD (funder, publisher, abstract, ...) the name is
+    not an address. MDPI-style pages list people in @graph and point to them
+    with {"@id": ...}; those pointers are followed."""
+    nodes: dict[str, list] = {}
+    stack = [data]
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, dict):
+            if isinstance(obj.get('@id'), str) and len(obj) > 1:
+                nodes.setdefault(obj['@id'], []).append(obj)
+            stack.extend(obj.values())
+        elif isinstance(obj, list):
+            stack.extend(obj)
+    followed = set()
+
+    def walk(obj, path, in_author, in_affiliation):
+        if isinstance(obj, str):
+            match = detect_albaha_in_text(obj) if in_affiliation else None
+            return {'path': path, 'matched': match, 'text': obj[:200]} if match else None
+        if isinstance(obj, list):
+            children = [(item, f'{path}[{i}]', in_author, in_affiliation) for i, item in enumerate(obj)]
+        elif isinstance(obj, dict):
+            children = [(v, f'{path}.{k}', in_author or k in _JSONLD_AUTHOR_KEYS,
+                         in_affiliation or (in_author and k == 'affiliation'))
+                        for k, v in obj.items() if k not in _JSONLD_SKIPPED_KEYS]
+            ref = obj.get('@id')
+            if in_author and isinstance(ref, str) and (ref, in_affiliation) not in followed:
+                followed.add((ref, in_affiliation))
+                children += [(node, f'{path}->{ref}', in_author, in_affiliation)
+                             for node in nodes.get(ref, []) if node is not obj]
+        else:
+            return None
+        return next((found for child in children if (found := walk(*child))), None)
+
+    return walk(data, '$', False, False)
 
 
 def _looks_like_xml(html: str, content_type: str = '') -> bool:

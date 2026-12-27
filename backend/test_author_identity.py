@@ -244,7 +244,7 @@ class DatabaseTests(unittest.TestCase):
                 self.assertEqual(details['reason'], f'author_identity_{status}')
                 self.assertEqual(details['identity_check']['status'], status)
                 self.assertEqual(details['withheld_verdict']['decision_basis'], 'openalex_albaha_match')
-                self.assertEqual(details['logic_revision'], '3.0.0-r5')
+                self.assertEqual(details['logic_revision'], '3.0.0-r6')
                 self.assertEqual(details['verifier_version'], '3.0.0')
                 self.assertEqual(details['evidence_trail'], [{'tier': 'openalex'}])
         first = self.row(P_MEDICINE)[2]['identity_check']['members'][0]

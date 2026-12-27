@@ -13,6 +13,7 @@ tier function is mocked -- the real network functions are never invoked.
 
 Run: cd backend && python -m unittest test_affiliation_verifier -v
 """
+import json
 import logging
 import os
 import sys
@@ -390,7 +391,97 @@ class AcknowledgementOnlyTests(unittest.TestCase):
                 self.assertEqual(result['verification_source'], tier)
 
     def test_revision_is_raised_and_the_resume_version_is_not(self):
-        self.assertEqual((av.LOGIC_REVISION, av.VERIFIER_VERSION), ('3.0.0-r5', '3.0.0'))
+        self.assertEqual((av.LOGIC_REVISION, av.VERIFIER_VERSION), ('3.0.0-r6', '3.0.0'))
+
+
+class JsonLdAddressTests(unittest.TestCase):
+    """r6: in JSON-LD only an author's affiliation is an address."""
+
+    AB = {'@type': 'Organization', 'name': 'Al-Baha University'}
+    MIT = {'@type': 'Organization', 'name': 'MIT'}
+
+    def _page(self, *data, body=''):
+        scripts = ''.join(f'<script type="application/ld+json">{json.dumps(d)}</script>' for d in data)
+        page = MagicMock(status_code=200, url='https://publisher.test/x', headers={'Content-Type': 'text/html'},
+                         text=f'<html><head>{scripts}</head><body>{body}<p>{"filler text " * 60}</p></body></html>')
+        with patch('affiliation_verifier.requests.get', return_value=page):
+            return av.verify_via_publisher_html('10.1/x')
+
+    def _article(self, **extra):
+        return {'@type': 'ScholarlyArticle', 'author': [{'@type': 'Person', 'name': 'A', 'affiliation': self.MIT}], **extra}
+
+    def test_named_anywhere_but_an_author_affiliation_is_ignored(self):
+        cases = {
+            **{key: self._article(**{key: self.AB}) for key in
+               ('funder', 'sponsor', 'publisher', 'sourceOrganization', 'provider', 'copyrightHolder')},
+            'funder list': self._article(funder=[self.MIT, self.AB]),
+            'funding grant': self._article(funding={'@type': 'Grant', 'funder': self.AB}),
+            'abstract': self._article(description='We thank Al-Baha University.'),
+            'editor': self._article(editor={'name': 'E', 'affiliation': self.AB}),
+            'cited paper': self._article(citation=[{'author': [{'name': 'C', 'affiliation': self.AB}]}]),
+            'funder of the author': self._article(author={'name': 'A', 'affiliation': self.MIT, 'funder': self.AB}),
+            'funder in @graph': {'@graph': [self._article(funder={'@id': '#ab'}), {**self.AB, '@id': '#ab'}]},
+            'person who is no author': {'@graph': [self._article(), {'@type': 'Person', 'affiliation': self.AB}]},
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(av._search_jsonld_for_albaha(data))
+
+    def test_funder_only_continues_with_the_next_strategies(self):
+        funded = self._article(funder=self.AB)
+        verified, ev = self._page(funded)
+        self.assertIsNone(verified)
+        self.assertEqual(ev['reason'], 'no_structured_affiliation_data')
+        self.assertEqual(self._page(funded, body='<p class="affiliation">MIT</p>')[1]['reason'],
+                         'structured_affiliation_no_albaha')
+        self.assertEqual(self._page(funded, body=f'<p class="affiliation">{ADDRESS}</p>')[1]['strategy'],
+                         'publisher_selector')
+        self.assertEqual(self._page(funded, body=f'<p>{ADDRESS}</p>')[1]['strategy'], 'fulltext')
+        self.assertEqual(self._page(funded, body=f'<p>{STUDENTSHIP}</p>')[1]['reason'], 'acknowledgement_only')
+        # A later script on the same page is still read.
+        self.assertEqual(self._page(funded, self._article(author={'affiliation': self.AB}))[1]['strategy'], 'jsonld')
+
+    def test_author_affiliations_count(self):
+        person = {'@type': 'Person', 'name': 'B', 'affiliation': self.AB}
+        cases = {
+            'funder plus author': (self._article(funder=self.AB, author=[person]), '$.author[0].affiliation.name'),
+            'one author': (self._article(author=person), '$.author.affiliation.name'),
+            'later author, later affiliation': (
+                self._article(author=[{'affiliation': self.MIT}, {'affiliation': [self.MIT, self.AB]}]),
+                '$.author[1].affiliation[1].name'),
+            'creator': (self._article(creator=[person]), '$.creator[0].affiliation.name'),
+            'contributor': (self._article(contributor=person), '$.contributor.affiliation.name'),
+            'top-level list': ([{'@type': 'WebPage'}, self._article(author=[person])], '$[1].author[0].affiliation.name'),
+            '@graph': ({'@graph': [{'@type': 'WebSite'}, self._article(author=[person])]},
+                       '$.@graph[1].author[0].affiliation.name'),
+            # Frontiers: a list of plain strings.
+            'strings': (self._article(author=[{'name': 'B', 'affiliation': ['MIT', ADDRESS]}]),
+                        '$.author[0].affiliation[1]'),
+            # Springer: under mainEntity, the full address inside the organization.
+            'mainEntity': ({'mainEntity': self._article(author=[{'affiliation': [
+                {'name': 'College', 'address': {'@type': 'PostalAddress', 'name': ADDRESS}}]}])},
+                '$.mainEntity.author[0].affiliation[0].address.name'),
+            'ROR only': (self._article(author={'affiliation': {'@id': 'https://ror.org/0403jak37'}}),
+                         '$.author.affiliation.@id'),
+            # MDPI: authors are pointers to other nodes of @graph.
+            'pointer to a person': (
+                {'@graph': [{**person, '@id': '#p'}, self._article(author=[{'@id': '#p'}])]},
+                '$.@graph[1].author[0]->#p.affiliation.name'),
+            'pointer to person and organization': (
+                {'@graph': [self._article(author=[{'@id': '#p'}], funder={'@id': '#ab'}),
+                            {'@id': '#p', 'affiliation': {'@id': '#ab'}}, {**self.AB, '@id': '#ab'}]},
+                '$.@graph[0].author[0]->#p.affiliation->#ab.name'),
+        }
+        for name, (data, path) in cases.items():
+            with self.subTest(name):
+                verified, ev = self._page(data)
+                self.assertIs(verified, True)
+                self.assertEqual((ev['strategy'], ev['matched_path']), ('jsonld', path))
+
+    def test_pointers_in_a_circle_end(self):
+        data = {'@graph': [self._article(author={'@id': '#p'}),
+                           {'@id': '#p', 'affiliation': {'@id': '#o'}}, {'@id': '#o', 'member': {'@id': '#p'}}]}
+        self.assertIsNone(av._search_jsonld_for_albaha(data))
 
 
 class LogicRevisionStampTests(unittest.TestCase):
