@@ -389,8 +389,9 @@ class GuardTests(unittest.TestCase):
             source = f.read()
         used = set(re.findall(r"(?:STRONG|WEAK|NO_DATA), '(\w+)'(?!:)", source)) | set(re.findall(r"'reason': '(\w+)'", source))
         self.assertGreater(len(used), 10)
-        # The last four come from author_linking.py itself.
-        self.assertEqual(used | {'lookup_failed', 'unlinked_by_hand', 'decided_in_review', 'scholar_profile_only'}, set(tool.REASONS))
+        # The others come from author_linking.py itself, the book ones from the rules for new papers.
+        self.assertEqual(used | {'lookup_failed', 'unlinked_by_hand', 'decided_in_review', 'scholar_profile_only',
+                                 'book_role_unclear', 'book_part_unclear'}, set(tool.REASONS))
 
 
 if __name__ == '__main__':

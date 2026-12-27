@@ -36,7 +36,7 @@ from analytics import manual_paper_views as views  # noqa: E402
 from analytics import manual_paper_service as svc  # noqa: E402
 from analytics.test_tenant_isolation import _FakeConnection, _FakeCursor, make_user  # noqa: E402
 
-views.crossref_dates.issue_year = lambda doi: None     # never the network
+views.crossref_dates.work = lambda doi: None     # never the network
 
 TENANT_A = 101
 TENANT_B = 202

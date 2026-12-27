@@ -44,7 +44,7 @@ from analytics import manual_paper_views  # noqa: E402
 from analytics import paper_submission_views as sub_views  # noqa: E402
 from analytics import paper_submission_service as svc  # noqa: E402
 from analytics import affiliation_auto_verify  # noqa: E402
-manual_paper_views.crossref_dates.issue_year = lambda doi: None     # never the network
+manual_paper_views.crossref_dates.work = lambda doi: None     # never the network
 
 TABLES = ["ResearchPaper", "Authors", "AuditLog", "ImportRun",
           "PaperImportRecord", "PaperFieldProvenance", "PaperMetadataJob",

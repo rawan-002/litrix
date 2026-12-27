@@ -61,7 +61,7 @@ from psycopg2.extras import Json
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scholar import (  # noqa: E402
     db, normalize_title, serp_page, openalex_enrich, find_journal_id, searched_works,
-    matched_non_paper, check_searches_left, ScholarFetchError, set_issue_year,
+    matched_non_paper, check_searches_left, ScholarFetchError, set_issue_year, book_rules,
 )
 # scholar's own import above already put backend/ on sys.path (its
 # sys.path.insert runs as a module-level side effect), so this resolves
@@ -259,7 +259,9 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
                     operation_type = 'UPDATED'
 
     member = member or author_linking.load_member(cur.connection, user_id)
-    decision = author_linking.link_from_scholar(cur, paper_id, member, searched_works(title), was_new)
+    decision = author_linking.link_from_scholar(
+        cur, paper_id, member, searched_works(title), was_new,
+        book_review=book_rules(cur, paper_id, title, user_id) if was_new else None)
     linked = decision.action == author_linking.LINK
     if not linked and decision.action != author_linking.ALREADY:
         print(f'    not linked, {decision.action} ({decision.reason}): PaperID {paper_id}')

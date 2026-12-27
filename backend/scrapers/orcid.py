@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
 import author_linking
+import book_part_exclusion
 import crossref_dates
 from author_affiliation import OPENALEX_LIST_AUTHOR_CAP
 from non_paper_filter import classify_non_paper_title, non_paper_type, print_skipped, skipped_line
@@ -482,7 +483,7 @@ def doi_to_fill(stored, w):
 
 def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
                  source_record_id=None, known_venue_names=None, link_review=None,
-                 update_citations=True):
+                 update_citations=True, book_excluded=None):
     """Insert-or-enrich one OpenAlex-shaped work dict into ResearchPaper.
 
     A stored paper gets a DOI only when doi_to_fill() allows it, no journal and
@@ -490,7 +491,8 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
 
     link_review: the criteria of a link that needs a person. A NEW paper is
     then stored with the link-review lock (author_linking.py); a stored one is
-    never locked.
+    never locked. book_excluded: the "ExcludedReason" that
+    book_part_exclusion.py gives a NEW paper.
 
     Phase 3.2, Slice 5: tenant_id/import_run_id/source_record_id are
     OPTIONAL keyword-only args -- a hybrid of the Slice 1-4 provenance
@@ -636,7 +638,7 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
     # DOI on a preprint prefix that isn't auto-stamped (venue contradicts
     # it, or it's a review-only prefix like Zenodo) is logged for human
     # review instead.
-    excluded_reason = 'preprint' if should_auto_exclude_preprint(doi, journal_name) else None
+    excluded_reason = 'preprint' if should_auto_exclude_preprint(doi, journal_name) else book_excluded
     if excluded_reason is None and preprint_doi_needs_review(doi, journal_name):
         print(f"  preprint-prefixed DOI, needs review (not auto-excluded): "
               f"{title[:80]!r} (DOI {doi}, venue {journal_name!r})")
@@ -814,6 +816,13 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
             return {'paper_id': None, 'was_new': True, 'action': 'held', 'report': None, 'reason': reason,
                     'similar': similar}
 
+    # The book rules look at a new paper only, dry run included.
+    book = book_part_exclusion.COUNTS
+    if was_new and decision.action in (author_linking.LINK, author_linking.REVIEW):
+        book = book_part_exclusion.judge_new_paper(cur, doi, member['UserID'], member['TenantID'], w.get('type'))
+        book_part_exclusion.tell(book, title, doi)
+        decision = author_linking.for_book(decision, book.review)
+
     doi_fill = existing and doi_to_fill(existing, w)
     stored = existing or decision.action != author_linking.REPORT
 
@@ -822,7 +831,7 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
         paper_id, created = upsert_work(
             cur, w, member['UserID'], tenant_id=tenant_id, import_run_id=import_run_id,
             source_record_id=source_record_id, known_venue_names=known_venue_names, link_review=lock,
-            update_citations=update_citations)
+            update_citations=update_citations, book_excluded=book.excluded)
         if not paper_id:
             return skipped('title_pattern')
         if was_new and not created:  # stored by someone else since we looked
@@ -831,7 +840,7 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
     elif apply:
         record('REJECTED', author_linking.report_line(title, doi, decision))
     elif preview and stored:
-        paper_id = preview.store(cur, w, existing, doi_fill, decision, member)
+        paper_id = preview.store(cur, w, existing, doi_fill, decision, member, book.excluded)
 
     told = decision.action in (author_linking.REVIEW, author_linking.REPORT, author_linking.BLOCKED)
     report = {'paper_id': paper_id, 'stored': bool(stored),

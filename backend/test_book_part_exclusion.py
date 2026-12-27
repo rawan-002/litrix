@@ -48,19 +48,19 @@ class FindCountedBookTests(unittest.TestCase):
         # filter on it, or this exact real-world book would never be
         # found.
         cur = FakeCursor(('10.1002/9781119606383', 5593))
-        book_doi, book_paper_id = find_counted_book(cur, '10.1002/9781119606383.ch3')
+        book_doi, book_paper_id = find_counted_book(cur, '10.1002/9781119606383.ch3', 1)
         self.assertNotIn('VenueType', cur.last_sql)
         self.assertEqual((book_doi, book_paper_id), ('10.1002/9781119606383', 5593))
 
     def test_no_stem_shape_skips_query_entirely(self):
         cur = FakeCursor(None)
-        book_doi, book_paper_id = find_counted_book(cur, '10.1109/ACCESS.2023.1234567')
+        book_doi, book_paper_id = find_counted_book(cur, '10.1109/ACCESS.2023.1234567', 1)
         self.assertIsNone(cur.last_sql)
         self.assertEqual((book_doi, book_paper_id), (None, None))
 
     def test_no_row_found(self):
         cur = FakeCursor(None)
-        book_doi, book_paper_id = find_counted_book(cur, '10.1002/9781119606383.ch3')
+        book_doi, book_paper_id = find_counted_book(cur, '10.1002/9781119606383.ch3', 1)
         self.assertEqual((book_doi, book_paper_id), (None, None))
 
 

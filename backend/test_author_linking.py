@@ -83,8 +83,12 @@ class DbTest(unittest.TestCase):
             p = patch.object(al, name, fake)
             p.start()
             self.addCleanup(p.stop)
-        self.issue_years = {}
-        p = patch.object(crossref_dates._lookup, 'ask', self.issue_years.get)
+        self.issue_years, self.works = {}, {}     # DOI: issue year / whole Crossref work
+
+        def ask(doi):
+            year = self.issue_years.get(doi)
+            return self.works.get(doi, {'published-print': {'date-parts': [[year]]}} if year else None)
+        p = patch.object(crossref_dates._lookup, 'ask', ask)
         p.start()
         self.addCleanup(p.stop)
         self.uid = self.user('Sami Harbi', MINE, 'A5000000001')

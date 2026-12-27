@@ -35,7 +35,7 @@ from urllib.parse import quote_plus
 
 import requests
 
-from crossref_dates import issue_year_of
+from crossref_dates import doubtful, issue_year_of, own_year
 
 
 logger = logging.getLogger(__name__)
@@ -466,7 +466,8 @@ def _paper_from_crossref(doi: str, timeout: int = REQUEST_TIMEOUT,
     journals = [clean_text(x) for x in item.get("container-title", []) if x]
     # The year of the issue (college rule), else what Crossref has.
     date = item.get("published-online") or item.get("issued") or {}
-    year = issue_year_of(item) or (date.get("date-parts") or [[None]])[0][0]
+    issue_year = None if doubtful(item, own_year(item)) else issue_year_of(item)
+    year = issue_year or (date.get("date-parts") or [[None]])[0][0]
     # CrossRef's `abstract`, when present, is JATS-XML-tagged text (e.g.
     # "<jats:p>...</jats:p>") -- clean_text()'s existing tag-stripping
     # regex already handles arbitrary XML tags, reused as-is rather than
@@ -479,7 +480,8 @@ def _paper_from_crossref(doi: str, timeout: int = REQUEST_TIMEOUT,
         "issn":        item.get("ISSN", []) or [],
         "publisher":   item.get("publisher", ""),
         "year":        year,
-        "issue_year":  issue_year_of(item),
+        "issue_year":  issue_year,
+        "issue_dates": {k: item[k] for k in ("published-print", "journal-issue") if item.get(k)},
         "doi":         item.get("DOI", ""),
         "type":        item.get("type", ""),
         "authors":     _crossref_authors(item),
@@ -630,7 +632,7 @@ def paper_metadata_by_doi(doi: str, timeout: int = REQUEST_TIMEOUT) -> Optional[
     has_crossref = bool(crossref) and (crossref.get("journal") or crossref.get("issn"))
 
     if has_crossref:
-        merged = dict(crossref)
+        merged = {k: v for k, v in crossref.items() if k != "issue_dates"}
         field_sources = {f: "CrossRef" for f in _METADATA_FIELDS if _has_value(merged.get(f))}
 
         missing = [f for f in _METADATA_FIELDS if not _has_value(merged.get(f))]
@@ -658,7 +660,7 @@ def paper_metadata_by_doi(doi: str, timeout: int = REQUEST_TIMEOUT) -> Optional[
             f: "OpenAlex" for f in _METADATA_FIELDS if _has_value(openalex.get(f))
         }
         # A CrossRef record without a journal can still know the issue year.
-        if crossref and crossref.get("issue_year"):
+        if crossref and crossref.get("issue_year") and not doubtful(crossref["issue_dates"], openalex.get("year")):
             openalex["year"] = crossref["issue_year"]
             openalex["field_sources"]["year"] = "CrossRef"
         return openalex

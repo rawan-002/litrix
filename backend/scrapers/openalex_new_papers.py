@@ -475,7 +475,7 @@ class RunPapers:
     def match(self, kind, value):
         return next((self.rows[self._index[k]] for k in self._keys(kind, value) if k in self._index), None)
 
-    def store(self, cur, w, existing, doi_fill, decision, member):
+    def store(self, cur, w, existing, doi_fill, decision, member, book_excluded=None):
         """Remember what upsert_work() and apply_decision() would write.
         Returns the PaperID, or a stand-in for a new paper."""
         work_id = (w.get('id') or '').replace('https://openalex.org/', '') or None
@@ -486,9 +486,10 @@ class RunPapers:
             row = StoredPaper(f'new-{len(self.rows) + 1}', work_doi(w), None, None, work_id, w['title'].strip(),
                               w.get('publication_year'))
             venue = ((w.get('primary_location') or {}).get('source') or {}).get('display_name')
-            excluded = 'preprint' if should_auto_exclude_preprint(row.doi, venue) else None
+            excluded = 'preprint' if should_auto_exclude_preprint(row.doi, venue) else book_excluded
             self.states[row.paper_id] = author_linking.PaperState(
-                row.paper_id, member['TenantID'], excluded, set(), set(), False, set())
+                row.paper_id, member['TenantID'], excluded, set(), set(), False, set(),
+                decision.reason if decision.reason in author_linking.BOOK_REASONS else None)
         self.rows[row.paper_id] = row
         for kind, value in (('doi', row.doi), ('work_id', row.work_id), ('title', row.title)):
             for key in self._keys(kind, value):

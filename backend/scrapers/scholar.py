@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
 import author_linking
+import book_part_exclusion
 import crossref_dates
 from non_paper_filter import classify_non_paper_title, non_paper_type, print_skipped, skipped_line
 from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
@@ -214,6 +215,13 @@ def matched_non_paper(title, scholar_authors_str, year):
 def searched_works(title):
     """What openalex_enrich() just found for this title. Never searches."""
     return _last_search[1] if _last_search[0] == title else []
+
+
+def book_rules(cur, paper_id, title, user_id):
+    """For a paper inserted a moment ago, see book_part_exclusion.py. Returns
+    the review reason, or None."""
+    same = [w for w in searched_works(title) if normalize_title(w.get("title") or "") == normalize_title(title)]
+    return book_part_exclusion.apply_to_new_paper(cur, paper_id, user_id, same[0].get("type") if same else None)
 
 
 def openalex_enrich(title, scholar_authors_str):
@@ -677,8 +685,10 @@ def main():
                                       f"{title[:80]!r} (DOI {final_doi}, venue {journal_name!r})")
 
                 # The profile only suggests the link; the paper has to prove it.
+                was_new = operation_type == 'CREATED'
                 decision = author_linking.link_from_scholar(
-                    cur, paper_id, member, searched_works(title), was_new=operation_type == 'CREATED')
+                    cur, paper_id, member, searched_works(title), was_new,
+                    book_review=book_rules(cur, paper_id, title, user_id) if was_new else None)
 
                 import_provenance.record_outcome_psycopg2(
                     cur, import_run_id, tenant_id, user_id, paper_id,

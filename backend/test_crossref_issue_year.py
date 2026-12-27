@@ -58,6 +58,31 @@ class RuleTests(unittest.TestCase):
             with self.subTest(item=item):
                 self.assertEqual(cd.issue_year_of(item), year)
 
+    def test_dates_that_do_not_replace_the_source_year(self):
+        """The four papers the first audit run got wrong, and what must keep working."""
+        def issue_online(*parts):
+            return {'journal-issue': {'published-online': on(*parts)}}
+        for name, item, source, kept in (
+                ('4941', issue_online(1970, 1, 1), 2019, True), ('4041', issue_online(2023, 12, 9), 2024, True),
+                ('4352', issue_online(2025, 11, 26), 2026, True), ('5620', issue_online(2026, 12), 2025, False),
+                ('print date, earlier', {'published-print': on(2016)}, 2017, False),
+                ('issue print date, earlier', {'journal-issue': {'published-print': on(2016)}}, 2017, False),
+                ('print date, 2 years', {'published-print': on(2020)}, 2018, False),
+                ('print date, 3 years', {'published-print': on(2021)}, 2018, True),
+                ('no source year', issue_online(2023), None, False), ('no issue date', {}, 2024, False),
+                ('no answer', None, 2024, False)):
+            with self.subTest(name), patch.object(cd._lookup, 'ask', lambda doi: item), redirect_stdout(io.StringIO()):
+                self.assertEqual(cd.doubtful(item, source), kept)
+                year = cd.issue_year_of(item)
+                expected = (source, 'OpenAlex') if kept or not year else (year, 'CrossRef')
+                self.assertEqual(cd.year_for_new_paper(DOI, source, 'OpenAlex'), expected)
+
+    def test_without_a_source_year_the_works_own_date_is_compared(self):
+        item = {'published-online': on(2019, 12, 20), 'journal-issue': {'published-online': on(1970, 1, 1)}}
+        with patch.object(cd._lookup, 'ask', lambda doi: item):
+            self.assertIsNone(cd.issue_year(DOI))
+            self.assertEqual(cd.year_for_new_paper(DOI, None, 'Scholar'), (None, 'Scholar'))
+
     def test_batch_does_not_select_a_field_crossref_refuses(self):
         session = Mock()
         session.get.return_value = reply(200, {'items': [
@@ -92,9 +117,20 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(cd.year_for_new_paper('https://doi.org/' + DOI, 2025, 'OpenAlex'), (2026, 'CrossRef'))
         self.assertEqual((self.get.call_count, self.get.call_args.kwargs['timeout']), (1, 5))
 
+    def test_the_same_paper_is_asked_once(self):
+        self.get.side_effect = [requests.Timeout(), reply(200, {'published-print': on(2026), 'type': 'book', 'title': ['x']})]
+        self.assertIsNone(cd.work(DOI))                 # no answer is not remembered
+        self.assertEqual(cd.work(DOI), {'published-print': on(2026), 'type': 'book'})
+        self.assertEqual((cd.issue_year(DOI), self.get.call_count), (2026, 2))
+        self.get.side_effect = lambda *a, **k: reply(404)
+        for n in range(200):
+            self.assertEqual(cd.work(f'10.9999/many-{n}'), {})
+        self.assertEqual(len(cd._lookup.answers), cd._Lookup.REMEMBERED)
+
     def test_failures_keep_the_source_year(self):
         for answer in (reply(404), reply(500), reply(200, {'published-online': on(2024)}), requests.Timeout(), ValueError()):
             cd._lookup.strikes = 0
+            cd._lookup.answers.clear()
             self.get.side_effect = [answer]
             self.assertEqual(cd.year_for_new_paper(DOI, 2025, 'OpenAlex'), (2025, 'OpenAlex'))
         self.get.side_effect = MemoryError('anything at all')
@@ -110,8 +146,8 @@ class LookupTests(unittest.TestCase):
                 self.took = took
                 self.get.reset_mock()
                 self.get.side_effect = lambda *a, **k: (_ for _ in ()).throw(answer) if isinstance(answer, Exception) else answer
-                for _ in range(50):
-                    cd.issue_year(DOI)
+                for n in range(50):
+                    cd.issue_year(f'{DOI}-{took}-{n}')
                 self.assertEqual(self.get.call_count, 3)
                 self.clock += 301
                 cd.issue_year(DOI)
@@ -223,6 +259,9 @@ class SubmissionTests(base.DbTest):
         openalex = {'title': 'T', 'publication_year': 2025, 'primary_location': {'source': {'display_name': 'J'}}}
         found = self.lookup({'published-print': on(2026)}, openalex)
         self.assertEqual((found['source'], found['year'], found['field_sources']['year']), ('OpenAlex', 2026, 'CrossRef'))
+        for item in ({'published-print': on(2030)}, {'journal-issue': {'published-online': on(2024)}}):
+            self.assertEqual(self.lookup(item, openalex)['year'], 2025)
+        self.assertEqual(self.lookup({**self.CROSSREF, 'journal-issue': {'published-online': on(1970)}})['year'], 2025)
         found = self.lookup({'published-online': on(2024)}, openalex)
         self.assertEqual((found['year'], found['field_sources']['year']), (2025, 'OpenAlex'))
 
@@ -248,7 +287,8 @@ class AuditTests(base.DbTest):
         since = self.cur.fetchone()[0]
         p2026 = {'published-print': on(2026, 1)}
         cases = {'late': (2025, p2026, 'year_differs'), 'none': (None, p2026, 'year_differs'),
-                 'far': (2019, p2026, 'year_differs'), 'same': (2026, p2026, None),
+                 'far': (2019, p2026, 'check'),
+                 'before': (2024, {'journal-issue': {'published-online': on(2023, 12, 9)}}, 'check'), 'same': (2026, p2026, None),
                  'online': (2025, {}, 'no_issue_date'), 'silent': (2025, None, 'not_answered')}
         papers = {k: self.official(f'10.9999/au-{k}', year) for k, (year, _, _) in cases.items()}
         papers['nodoi'] = self.official(None, 2025)
@@ -274,14 +314,16 @@ class AuditTests(base.DbTest):
 
         # The SQL does what it says when a person runs it, and only for these papers.
         sql = files['sql'].decode()
-        self.assertIn(f"({papers['far']}, 2019, 2026, 'crossref issue date');  -- check: 7 years apart", sql)
+        for name in ('far', 'before'):
+            self.assertNotIn(f"({papers[name]},", sql)
+            self.assertIn(str(papers[name]), {r['PaperID'] for r in table if r['Result'] == 'check'})
         self.cur.execute('UPDATE "ResearchPaper" SET "PubYear" = 2024 WHERE "PaperID" = %s', [papers['late']])
         self.cur.execute(re.sub(r'(?m)^(BEGIN|COMMIT);$', '', sql))
         years = {k: self.one('SELECT "PubYear" FROM "ResearchPaper" WHERE "PaperID" = %s', p) for k, p in papers.items()}
-        self.assertEqual(years, {'late': 2024, 'none': 2026, 'far': 2026, 'same': 2026, 'online': 2025, 'silent': 2025,
+        self.assertEqual(years, {'late': 2024, 'none': 2026, 'far': 2019, 'before': 2024, 'same': 2026, 'online': 2025, 'silent': 2025,
                                  'nodoi': 2025})
-        self.assertEqual(self.one(f'''SELECT "VerificationDetails"->'year_fix_{datetime.now(timezone.utc):%Y%m%d}'->>'old'
-                                      FROM "ResearchPaper" WHERE "PaperID" = %s''', papers['far']), '2019')
+        self.assertEqual(self.one(f'''SELECT "VerificationDetails"->'year_fix_{datetime.now(timezone.utc):%Y%m%d}'->>'new'
+                                      FROM "ResearchPaper" WHERE "PaperID" = %s''', papers['none']), '2026')
 
     everything = base.ScholarTests.everything
 

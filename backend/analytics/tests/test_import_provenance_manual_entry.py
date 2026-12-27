@@ -52,7 +52,7 @@ from analytics import affiliation_auto_verify  # noqa: E402
 # Phase 3.2 test files' own identical monkeypatch) -- this file is about
 # ImportRun/PaperImportRecord provenance, not that trigger.
 affiliation_auto_verify.trigger_verify_for_paper = lambda paper_id: None
-views.crossref_dates.issue_year = lambda doi: None
+views.crossref_dates.work = lambda doi: None
 
 TABLES =["ResearchPaper", "Authors", "AuditLog", "ImportRun",
           "PaperImportRecord", "PaperFieldProvenance", "Journals",

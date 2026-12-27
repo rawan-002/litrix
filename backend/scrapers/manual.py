@@ -97,7 +97,9 @@ RESEARCHERS = {
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
+import book_part_exclusion
 import crossref_dates
+import author_linking
 from author_linking import link_blocked
 # Phase 3.6, Slice 3: affiliation_verifier is deliberately NOT imported
 # here at module level -- see _maybe_verify_created_or_updated_papers()'s
@@ -566,7 +568,14 @@ def process_researcher(conn, uid, info, manual=False, tenant_id=None, import_run
                 cur.execute('ROLLBACK TO SAVEPOINT sp_article')
                 continue
 
-            link_author(cur, uid, paper_id, info["name"])
+            # The book rules look at a new paper only.
+            review = book_part_exclusion.apply_to_new_paper(
+                cur, paper_id, uid, oa.get('type') if oa else None) if status == 'new' else None
+            if review:
+                author_linking.lock_for_link_review(cur, paper_id, 'manual_profile')
+                author_linking.enqueue(cur, paper_id, uid, review)
+            else:
+                link_author(cur, uid, paper_id, info["name"])
             cur.execute('RELEASE SAVEPOINT sp_article')
 
             if status == 'new':

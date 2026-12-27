@@ -8,12 +8,15 @@ database. Official: "AffiliationVerified" is TRUE and the paper is not excluded.
 Files, in reports/:
   issue_year_audit_<UTC>.csv   papers that need a look. Result is one of
       year_differs     PubYear is not the issue year (an empty PubYear too)
+      check            the same, but the Crossref date is not trusted: it is more than
+                       2 years away, or earlier and only the online date of the issue
+                       says so (crossref_dates.doubtful()). Not in the SQL file
       no_issue_date    Crossref has no print or issue date for the DOI
       no_doi           nothing to look up
       not_answered     Crossref did not answer; run again
   issue_year_audit_<UTC>.sql   the year_differs papers as one UPDATE, for a person
       to review and run. A paper whose year changed since the audit is skipped.
-      Written only when there is something to change.
+      Written only when there is something to change, without the check papers.
 
 Left out: papers corrected on 2026-12-27 (VerificationDetails key year_fix_20261227)
 and PaperID 4639 (Web of Science says 2014 for a 2018 conference).
@@ -38,7 +41,7 @@ for _p in (os.path.join(BACKEND_DIR, 'tools'), BACKEND_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from crossref_dates import IssueDates  # noqa: E402
+from crossref_dates import IssueDates, doubtful  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from kpi_report import fetch_tenant_id  # noqa: E402
 from litrix_db import db, require_explicit_local, setup_utf8_stdout  # noqa: E402
@@ -46,7 +49,7 @@ from litrix_db import db, require_explicit_local, setup_utf8_stdout  # noqa: E40
 setup_utf8_stdout()
 
 SKIPPED_KEY, SKIPPED_PAPERS = 'year_fix_20261227', [4639]
-FAR = 2     # years; a larger difference is marked in the SQL file
+RESULTS = ('year_differs', 'check', 'no_issue_date', 'no_doi', 'not_answered')
 FIELDS = ['Result', 'PaperID', 'Title', 'DOI', 'PubYear', 'IssueYear', 'Difference']
 
 
@@ -71,15 +74,15 @@ def compare(papers, dates):
         else:
             answered, issue_year = dates.year(doi)
             result = ('not_answered' if not answered else 'no_issue_date' if not issue_year
-                      else 'year_differs' if issue_year != year else None)
+                      else None if issue_year == year
+                      else 'check' if doubtful(dates.found[doi], year) else 'year_differs')
         if not result:
             agree += 1
             continue
         rows.append({'Result': result, 'PaperID': paper_id, 'Title': title, 'DOI': raw_doi, 'PubYear': year,
                      'IssueYear': issue_year,
                      'Difference': issue_year - year if issue_year and year else None})
-    order = ('year_differs', 'no_issue_date', 'no_doi', 'not_answered')
-    return sorted(rows, key=lambda r: (order.index(r['Result']), r['PaperID'])), agree
+    return sorted(rows, key=lambda r: (RESULTS.index(r['Result']), r['PaperID'])), agree
 
 
 def fix_sql(rows, tenant_id, today):
@@ -90,9 +93,7 @@ def fix_sql(rows, tenant_id, today):
     lines = []
     for i, r in enumerate(rows):
         old = 'NULL' if r['PubYear'] is None else int(r['PubYear'])
-        far = abs(r['Difference'] or 0) > FAR
-        lines.append(f"  ({r['PaperID']}, {old}, {r['IssueYear']}, 'crossref issue date'){';' if i == len(rows) - 1 else ','}"
-                     + (f"  -- check: {abs(r['Difference'])} years apart" if far else ''))
+        lines.append(f"  ({r['PaperID']}, {old}, {r['IssueYear']}, 'crossref issue date'){';' if i == len(rows) - 1 else ','}")
     values = '\n'.join(lines)
     return f'''-- {today:%Y-%m-%d}: publication year = year of the issue (or proceedings volume), not the online year.
 -- Made by tools/issue_year_audit.py. Nothing was changed yet: review the list, then run this file.
@@ -146,7 +147,7 @@ def main(argv=None, dates=None, output_dir='reports'):
 
     counts = Counter(r['Result'] for r in rows)
     print(f'Official papers checked: {len(papers)}\n  same year: {agree}')
-    for result in ('year_differs', 'no_issue_date', 'no_doi', 'not_answered'):
+    for result in RESULTS:
         print(f'  {result}: {counts[result]}')
     print(f'CSV: {base}.csv\nSQL: {base + ".sql" if sql else "not written, nothing to change"}')
     return rows

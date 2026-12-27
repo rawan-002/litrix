@@ -146,10 +146,11 @@ from psycopg2.extras import RealDictCursor  # noqa: E402
 
 from litrix_db import setup_utf8_stdout, guard_host, resolve_host, _load_dotenv_once  # noqa: E402
 from analytics.display_name import resolve_display_name  # noqa: E402
-from doi_pipeline.identity_match import author_name_lists_overlap, name_in_list  # noqa: E402
+from doi_pipeline.identity_match import name_in_list  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
-from book_part_exclusion import (  # noqa: E402
-    book_stem_candidates_with_kind, crossref_names, fetch_crossref_work,
+from book_part_exclusion import (  # noqa: E402,F401
+    book_stem_candidates_with_kind, chapter_author_sets_diverge, classify_book_authorship, crossref_names,
+    fetch_crossref_work, first_isbn, parent_doi_or_isbn,
 )
 
 setup_utf8_stdout()
@@ -216,98 +217,6 @@ def fetch_authors_with_names(conn, paper_ids):
         name = resolve_display_name(r['ScholarDisplayName'], r['FirstName'], r['LastName'])
         out.setdefault(r['PaperID'], []).append((r['UserID'], name))
     return out
-
-
-def first_isbn(item):
-    """First ISBN string from a Crossref work's 'ISBN' list, normalized
-    (digits/letters only, uppercased) -- None if absent/empty."""
-    if not item:
-        return None
-    for isbn in (item.get('ISBN') or []):
-        cleaned = ''.join(c for c in str(isbn).upper() if c.isalnum())
-        if cleaned:
-            return cleaned
-    return None
-
-
-def parent_doi_or_isbn(item):
-    """(parent_doi, parent_isbn) via relation.is-part-of / ISBN on a
-    chapter's own Crossref record. Either may be None."""
-    if not item:
-        return None, None
-    parent_doi = None
-    for rel in (item.get('relation') or {}).get('is-part-of') or []:
-        if rel.get('id-type') == 'doi' and rel.get('id'):
-            normalized = normalize_doi(rel['id'])
-            if normalized:
-                parent_doi = normalized
-                break
-    return parent_doi, first_isbn(item)
-
-
-def chapter_author_sets_diverge(chapter_author_lists):
-    """Pure (no I/O). True iff two or more TRUE CHAPTER parts (never
-    filler) have Crossref author lists that do NOT overlap each other
-    (author_name_lists_overlap()) -- different chapters written by
-    different, unrelated author teams, independent of anything Crossref
-    says at the book level. Needs at least 2 non-empty chapter author
-    lists to say anything; fewer is never evidence either way. This is
-    the PaperID 3936 (IGI Global) shape: chapter 3995's authors
-    (Alahmadi/Alwajeeh/Mohanan/Budiarto) share only the common editor
-    with chapter 4296's (Alharthi/Alzahrani/Aldmour/Stiawan/Pasha/
-    Budiarto) -- clearly two different author teams."""
-    non_empty = [names for names in chapter_author_lists if names]
-    for i in range(len(non_empty)):
-        for j in range(i + 1, len(non_empty)):
-            if not author_name_lists_overlap(non_empty[i], non_empty[j]):
-                return True
-    return False
-
-
-def classify_book_authorship(book_item, chapter_author_lists):
-    """Pure (no I/O). book_item: Crossref work dict for the book-level
-    DOI, or None if unresolved. chapter_author_lists: list of Crossref
-    author-name lists, one per TRUE CHAPTER part (never filler) whose own
-    Crossref lookup succeeded (possibly an empty list when that lookup
-    returned no usable author field).
-
-    2026-12-12 fix for PaperID 3936 (IGI Global, 10.4018/978-1-5225-2799-2):
-    the prior version returned AUTHORED whenever the book's own Crossref
-    'author' field was merely non-empty, WITHOUT checking 'editor' first
-    -- 3936 has an 'editor' field (Budiarto) AND a non-empty 'author'
-    field, so it reached "has_author -> AUTHORED" without ever being
-    classified EDITED, even though Budiarto is only ever an editor.
-    Priority now:
-      1. Crossref's own 'editor' field non-empty -> EDITED, REGARDLESS of
-         'type' or anything else -- an edited volume is never relabeled
-         AUTHORED just because its work type is ambiguous (e.g. plain
-         'book' instead of 'edited-book').
-      2. Two or more TRUE chapters have non-overlapping author sets
-         (chapter_author_sets_diverge()) -> EDITED -- strong internal
-         evidence of an edited volume even when Crossref's own editor
-         field is empty/missing.
-      3. 'type' == 'monograph' -> AUTHORED.
-      4. No editors (guaranteed by this point) AND every chapter whose
-         author list is non-empty overlaps the book's own 'author' field
-         -> AUTHORED (vacuously true with zero resolvable chapters, e.g.
-         PaperID 5595's standalone-book shape -- Adil Fahad is in the
-         book's own author list and there are no chapters to contradict
-         it). Requires the book's own 'author' field to be non-empty --
-         never guessed when Crossref gave nothing to compare against.
-      5. Otherwise -> UNKNOWN."""
-    book_editor_names = crossref_names(book_item, 'editor') if book_item else []
-    if book_editor_names:
-        return 'EDITED'
-    if chapter_author_sets_diverge(chapter_author_lists):
-        return 'EDITED'
-    if book_item and (book_item.get('type') or '').lower() == 'monograph':
-        return 'AUTHORED'
-    book_author_names = crossref_names(book_item, 'author') if book_item else []
-    non_empty_chapters = [names for names in chapter_author_lists if names]
-    if book_author_names and all(
-            author_name_lists_overlap(names, book_author_names) for names in non_empty_chapters):
-        return 'AUTHORED'
-    return 'UNKNOWN'
 
 
 def propose_book_verification_from_chapters(authorship, book_affiliation_verified, chapter_author_sets):

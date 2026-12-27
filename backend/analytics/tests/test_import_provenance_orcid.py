@@ -42,7 +42,7 @@ sys.path.insert(0, BACKEND)
 sys.path.insert(0, os.path.join(BACKEND, "scrapers"))
 
 import orcid  # noqa: E402 -- backend/scrapers/orcid.py
-orcid.crossref_dates.issue_year = lambda doi: None     # never the network
+orcid.crossref_dates.work = lambda doi: None     # never the network
 import openalex_new_papers  # noqa: E402 -- backend/scrapers/openalex_new_papers.py
 
 TABLES = ["ResearchPaper", "Authors", "Researcher", "ImportRun",

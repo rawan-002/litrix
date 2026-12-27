@@ -31,7 +31,7 @@ sys.path.insert(0, BACKEND)
 sys.path.insert(0, os.path.join(BACKEND, "scrapers"))
 
 import manual  # noqa: E402 -- backend/scrapers/manual.py
-manual.crossref_dates.issue_year = lambda doi: None     # never the network
+manual.crossref_dates.work = lambda doi: None     # never the network
 
 # Phase 3.6, Slice 3: main() now also calls
 # _maybe_verify_created_or_updated_papers() at the end of every

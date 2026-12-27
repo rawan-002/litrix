@@ -28,6 +28,11 @@ wrote the paper and uses the rule above, with one difference: a printed
 address outside Al-Baha goes to REVIEW, not REPORT, because a member's earlier
 work is often there. Only another tenant's paper is REPORT.
 
+A book whose role is not clear (BOOK_REASONS, decided in book_part_exclusion.py
+when the paper is inserted) goes to REVIEW whatever the evidence says about the
+person, and stays there until the suggestion is decided: strong evidence proves
+who somebody is, not that they wrote the book.
+
 A new paper stored for review has no linked member, so it must not become
 official: it gets VerificationSource='manual-review', which the affiliation
 verifier skips, plus LINK_REVIEW_MARK in "VerificationDetails". 'manual-review'
@@ -78,8 +83,18 @@ REASONS = {
     'decided_in_review': 'This suggestion was already decided on the review page',
 }
 
+BOOK_ROLE_UNCLEAR, BOOK_PART_UNCLEAR = 'book_role_unclear', 'book_part_unclear'
+BOOK_REASONS = {
+    BOOK_ROLE_UNCLEAR: 'A whole book or proceedings volume: the source does not say if the member wrote it or '
+                       'only edited it. An editor does not count, so reject it then',
+    BOOK_PART_UNCLEAR: 'Part of a book that is already counted: the source does not say if the whole book is by '
+                       'the same authors. If it is, the part does not count, so reject it then',
+}
+REASONS.update(BOOK_REASONS)
+
 Decision = namedtuple('Decision', 'action reason author', defaults=(None,))
-PaperState = namedtuple('PaperState', 'paper_id tenant_id excluded_reason linked unlinked unlinked_unknown decided')
+PaperState = namedtuple('PaperState', 'paper_id tenant_id excluded_reason linked unlinked unlinked_unknown decided book_review',
+                        defaults=(None,))
 
 
 # ---------------------------------------------------------------------------
@@ -93,18 +108,20 @@ def _run(cur, sql, params):
 
 
 def paper_state(cur, paper_id):
-    (tenant_id, excluded, linked, marks, decided), = _run(cur, '''
+    (tenant_id, excluded, linked, marks, decided, book_review), = _run(cur, '''
         SELECT rp."TenantID", rp."ExcludedReason",
                ARRAY(SELECT a."UserID" FROM "Authors" a WHERE a."PaperID" = rp."PaperID" AND a."UserID" IS NOT NULL),
                ARRAY(SELECT a."MappingCriteria"::text FROM "Authors" a
                      WHERE a."PaperID" = rp."PaperID" AND a."MappingCriteria" ~ '^unlinked_'),
                ARRAY(SELECT q."SuggestedUserID" FROM "AuthorReviewQueue" q
-                     WHERE q."PaperID" = rp."PaperID" AND q."Status" <> 'PENDING' AND q."SuggestedUserID" IS NOT NULL)
+                     WHERE q."PaperID" = rp."PaperID" AND q."Status" <> 'PENDING' AND q."SuggestedUserID" IS NOT NULL),
+               (SELECT MIN(q."SuggestedCriteria"::text) FROM "AuthorReviewQueue" q
+                WHERE q."PaperID" = rp."PaperID" AND q."Status" = 'PENDING' AND q."SuggestedCriteria"::text = ANY(%s))
         FROM "ResearchPaper" rp WHERE rp."PaperID" = %s
-    ''', [paper_id])
+    ''', [list(BOOK_REASONS), paper_id])
     who = [_WAS_USER_RE.search(m) for m in marks]
     return PaperState(paper_id, tenant_id, excluded, set(linked), {int(m.group(1)) for m in who if m},
-                      not all(who), set(decided))
+                      not all(who), set(decided), book_review)
 
 
 def settled(state, user_id):
@@ -127,6 +144,8 @@ def link_blocked(cur, paper_id, user_id):
         return decision.reason if decision.action == BLOCKED else None
     if state.excluded_reason == WRONG_AUTHOR:
         return 'excluded_wrong_author'
+    if state.book_review:
+        return state.book_review
     return 'unlinked_by_hand' if state.unlinked_unknown else None
 
 
@@ -233,6 +252,8 @@ def decide(state, member, found, lookup_failed=False):
         # decided, so the next run tries again.
         if lookup_failed and found['reason'] != 'printed_orcid':
             return Decision(REPORT, 'lookup_failed', author)
+        if state and state.book_review and state.tenant_id == member['TenantID']:
+            return Decision(REVIEW, state.book_review, author)
         if not state or not (state.excluded_reason == WRONG_AUTHOR or state.unlinked_unknown):
             return Decision(LINK, found['reason'], author)
     elif found['address'] == NOT_ALBAHA:
@@ -318,7 +339,7 @@ def decide_from_scholar(cur, paper_id, member, works=()):
     found, crossref_failed = judge(authorships, doi, member)
     failed = failed or crossref_failed
     decision = decide(state, member, found, failed)
-    if decision.action == LINK:
+    if decision.action == LINK or decision.reason in BOOK_REASONS:
         return decision
     reason = found['reason']
     if failed and found['status'] in (STRONG, NO_DATA) and reason != 'printed_orcid':
@@ -329,17 +350,19 @@ def decide_from_scholar(cur, paper_id, member, works=()):
     return Decision(REVIEW if state.tenant_id == member['TenantID'] else REPORT, reason, found['author'])
 
 
-def link_from_scholar(cur, paper_id, member, works=(), was_new=False):
+def for_book(decision, book_review):
+    """The decision for a new paper whose book role is not clear."""
+    if book_review and decision.action in (LINK, REVIEW):
+        return decision._replace(action=REVIEW, reason=book_review)
+    return decision
+
+
+def link_from_scholar(cur, paper_id, member, works=(), was_new=False, book_review=None):
     """Decide and carry it out. was_new: this run created the paper, so it is
-    locked until a person decides."""
-    decision = decide_from_scholar(cur, paper_id, member, works)
+    locked until a person decides. book_review: a key of BOOK_REASONS."""
+    decision = for_book(decide_from_scholar(cur, paper_id, member, works), book_review)
     if was_new and decision.action != LINK:
-        _run(cur, '''
-            UPDATE "ResearchPaper"
-            SET "VerificationSource" = 'manual-review',
-                "VerificationDetails" = COALESCE("VerificationDetails", '{}'::jsonb) || %s::jsonb
-            WHERE "PaperID" = %s AND "VerificationSource" IS NULL AND "AffiliationVerified" IS NULL
-        ''', [json.dumps(link_review_details(SCHOLAR)), paper_id])
+        lock_for_link_review(cur, paper_id, SCHOLAR)
     apply_decision(cur, paper_id, member['UserID'], decision, SCHOLAR)
     return decision
 
@@ -361,6 +384,16 @@ def insert_link(cur, user_id, paper_id, criteria, name_raw, author_order=None, c
 def link_review_details(criteria):
     """"VerificationDetails" of a new paper stored for link review."""
     return {LINK_REVIEW_MARK: {'source': criteria, 'stored': date.today().isoformat()}}
+
+
+def lock_for_link_review(cur, paper_id, criteria):
+    """Keep a paper that this run just created from becoming official."""
+    _run(cur, '''
+        UPDATE "ResearchPaper"
+        SET "VerificationSource" = 'manual-review',
+            "VerificationDetails" = COALESCE("VerificationDetails", '{}'::jsonb) || %s::jsonb
+        WHERE "PaperID" = %s AND "VerificationSource" IS NULL AND "AffiliationVerified" IS NULL
+    ''', [json.dumps(link_review_details(criteria)), paper_id])
 
 
 def release_link_review_lock(cur, paper_id):

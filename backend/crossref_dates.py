@@ -1,10 +1,11 @@
 """Crossref publication dates, and the year of the issue.
 
 College rule since 2026-12-27: "PubYear" is the year of the journal issue or
-proceedings volume, not the year the paper went online. issue_year_of() is the
-only place that decides it. The importers call year_for_new_paper() when they
-insert a paper; nothing here changes the year of a stored paper. To compare
-stored years, see tools/issue_year_audit.py.
+proceedings volume, not the year the paper went online. issue_year_of() reads it
+from a Crossref work, and doubtful() says when it is not trusted against the year
+of the source. The importers call year_for_new_paper() when they insert a paper;
+nothing here changes the year of a stored paper. To compare stored years, see
+tools/issue_year_audit.py.
 
 LITRIX_CONTACT_EMAIL, when set, is sent to Crossref for its polite pool.
 """
@@ -132,13 +133,34 @@ def _year(value):
     return year if 1800 <= year <= date.today().year + 2 else None
 
 
+MAX_YEARS_APART = 2
+
+
 def issue_year_of(item):
     """The issue year of a Crossref work, or None when Crossref has no issue date.
     Its online date is not one."""
+    return _print_year(item) or _year(((item or {}).get('journal-issue') or {}).get('published-online'))
+
+
+def _print_year(item):
     item = item or {}
-    issue = item.get('journal-issue') or {}
-    return (_year(item.get('published-print')) or _year(issue.get('published-print'))
-            or _year(issue.get('published-online')))
+    return _year(item.get('published-print')) or _year((item.get('journal-issue') or {}).get('published-print'))
+
+
+def doubtful(item, source_year):
+    """True when the issue year of this work must not replace source_year: it is
+    more than MAX_YEARS_APART years away (one journal says 1970), or it is earlier
+    and only the online date of the issue says so. Some journals put the first issue
+    of a year online in the December before."""
+    year = issue_year_of(item)
+    if not year or not source_year:
+        return False
+    return abs(year - source_year) > MAX_YEARS_APART or (year < source_year and not _print_year(item))
+
+
+def own_year(item):
+    """The year Crossref gives the work itself, not its issue."""
+    return _year((item or {}).get('published-online')) or _year((item or {}).get('issued'))
 
 
 class IssueDates(CrossrefDates):
@@ -153,50 +175,80 @@ class IssueDates(CrossrefDates):
         return item is not None, issue_year_of(item)
 
 
+class _Works(CrossrefDates):
+    """What an importer needs to know about a new paper: its year and, for
+    book_part_exclusion.py, who wrote or edited it."""
+    fields = ('published-print', 'published-online', 'issued', 'journal-issue', 'type', 'author', 'editor',
+              'relation')
+
+
 class _Lookup:
     """One paper at a time while importing. Crossref must never hold an import
     up, so one short request is made, and after three slow or failed ones in a
-    row it is left alone for a while."""
-    TIMEOUT, SLOW, STRIKES, PAUSE = 5, 2, 3, 300
+    row it is left alone for a while. The last answers are remembered: the year
+    rule and the book rules ask about the same paper."""
+    TIMEOUT, SLOW, STRIKES, PAUSE, REMEMBERED = 5, 2, 3, 300, 64
 
     def __init__(self):
-        self.lock, self.strikes, self.paused_until = threading.Lock(), 0, 0
+        self.lock, self.strikes, self.paused_until, self.answers = threading.Lock(), 0, 0, {}
 
     def ask(self, doi):
+        """The Crossref work, {} when Crossref does not know the DOI, None when it did not answer."""
+        if doi in self.answers:
+            return self.answers[doi]
         if time.monotonic() < self.paused_until:
             return None
-        client = IssueDates(cache_dir=None, delay=0.1, timeout=self.TIMEOUT, attempts=1)
+        client = _Works(cache_dir=None, delay=0.1, timeout=self.TIMEOUT, attempts=1)
         started = time.monotonic()
         client._single(doi)
-        answered, year = client.year(doi)
+        item = client.found.get(doi)
+        answered = item is not None
         with self.lock:
+            if answered:
+                while len(self.answers) >= self.REMEMBERED:
+                    del self.answers[next(iter(self.answers))]
+                self.answers[doi] = item
             slow = not answered or time.monotonic() - started > self.SLOW
             self.strikes = self.strikes + 1 if slow else 0
             if self.strikes >= self.STRIKES:
                 self.strikes, self.paused_until = 0, time.monotonic() + self.PAUSE
                 print('  Crossref is slow or not answering: the next papers keep the year of their source. '
                       'tools/issue_year_audit.py lists them later.')
-        return year
+        return item
 
 
 _lookup = _Lookup()
 
 
-def issue_year(doi):
-    """The issue year of this DOI, or None: no DOI, no issue date, no answer.
-    Never raises."""
+def work(doi):
+    """The Crossref work of this DOI, {} when there is no such work, None when
+    Crossref did not answer. Never raises."""
     try:
         doi = normalize_doi(doi)
-        return _lookup.ask(doi) if doi else None
+        return _lookup.ask(doi) if doi else {}
     except Exception as e:
-        print(f'  Issue year not checked for {doi}: {type(e).__name__}')
+        print(f'  Crossref not checked for {doi}: {type(e).__name__}')
         return None
+
+
+def issue_year(doi):
+    """The issue year of this DOI for someone who has no other year, or None: no
+    DOI, no issue date, no answer, or a date that does not fit the paper's own."""
+    item = work(doi)
+    return None if doubtful(item, own_year(item)) else issue_year_of(item)
 
 
 def year_for_new_paper(doi, source_year, source):
     """(year to store, who supplied it) for a paper about to be inserted."""
-    year = issue_year(doi)
+    if not source_year:
+        year = issue_year(doi)
+        return (year, 'CrossRef') if year else (source_year, source)
+    item = work(doi)
+    year = issue_year_of(item)
     if not year:
+        return source_year, source
+    if doubtful(item, source_year):
+        print(f'  Year kept: {source_year} ({source}); the Crossref issue date says {year} for {doi}')
         return source_year, source
     if year != source_year:
         print(f'  Year of the issue: {year} ({source} says {source_year}) for {doi}')
