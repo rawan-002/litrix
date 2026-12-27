@@ -33,6 +33,7 @@ from django.db import connection, transaction  # noqa: E402
 from rest_framework.test import APIRequestFactory, force_authenticate  # noqa: E402
 
 import author_linking as al  # noqa: E402
+import crossref_dates  # noqa: E402
 
 # Several scripts re-wrap the console when imported, and dropping the wrapper
 # before closes it. Import them here, one by one, and keep every wrapper.
@@ -82,6 +83,10 @@ class DbTest(unittest.TestCase):
             p = patch.object(al, name, fake)
             p.start()
             self.addCleanup(p.stop)
+        self.issue_years = {}
+        p = patch.object(crossref_dates._lookup, 'ask', self.issue_years.get)
+        p.start()
+        self.addCleanup(p.stop)
         self.uid = self.user('Sami Harbi', MINE, 'A5000000001')
 
     def _rollback(self):

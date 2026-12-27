@@ -40,6 +40,11 @@ class CheckDuplicatesSerializer(_StrictSerializer):
     doi = serializers.CharField(max_length=100, required=False, allow_blank=True, allow_null=True)
 
 
+class IssueYearSerializer(_StrictSerializer):
+    """Body for POST /api/manual-papers/issue-year/."""
+    doi = serializers.CharField(max_length=100)
+
+
 class CreateManualPaperSerializer(_StrictSerializer):
     """Body for POST /api/manual-papers/. `confirm_despite_duplicates`
     must be explicitly true for the create to proceed when the server's

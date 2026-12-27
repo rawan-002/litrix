@@ -50,6 +50,38 @@ describe('ManualPaperEntryComponent', () => {
     httpMock.expectOne(r => r.url.includes('/papers/42/detail/')).flush({});
   });
 
+  it('prefills the issue year but keeps a year the person typed', async () => {
+    const fixture = TestBed.createComponent(ManualPaperEntryComponent);
+    fixture.detectChanges();
+    const { form } = fixture.componentInstance;
+    const leaveDoi = (doi: string) => {
+      form.patchValue({ doi });
+      fixture.nativeElement.querySelector('[formControlName=doi]').dispatchEvent(new Event('blur'));
+    };
+    const answer = (year: number | null) =>
+      httpMock.expectOne(r => r.url.endsWith('/manual-papers/issue-year/')).flush({ year });
+
+    leaveDoi('10.1/a');
+    answer(2026);
+    expect(form.value.pubYear).toBe(2026);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Year of the journal issue');
+
+    leaveDoi('10.1/b');                     // another DOI replaces a prefilled year only
+    answer(2024);
+    expect(form.value.pubYear).toBe(2024);
+
+    form.patchValue({ pubYear: 2023 });     // typed: not asked again
+    leaveDoi('10.1/c');
+    httpMock.expectNone(r => r.url.endsWith('/issue-year/'));
+
+    form.patchValue({ pubYear: null });     // typed while the answer is on its way
+    leaveDoi('10.1/d');
+    form.patchValue({ pubYear: 2022 });
+    answer(2025);
+    expect(form.value.pubYear).toBe(2022);
+  });
+
   it('shows the duplicate-review step and never auto-creates when candidates are found', async () => {
     const fixture = TestBed.createComponent(ManualPaperEntryComponent);
     fixture.componentInstance.form.patchValue({ title: 'A Likely Duplicate Title' });

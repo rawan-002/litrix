@@ -19,13 +19,16 @@
     <div class="grid grid-cols-2 gap-4">
       <div>
         <label class="block text-sm font-medium text-gray-700">DOI</label>
-        <input type="text" formControlName="doi" placeholder="10.1000/xyz123"
+        <input type="text" formControlName="doi" placeholder="10.1000/xyz123" (blur)="prefillYear()"
                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
       </div>
       <div>
         <label class="block text-sm font-medium text-gray-700">Publication Year</label>
         <input type="number" formControlName="pubYear"
                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
+        <p *ngIf="prefilledYear() && form.value.pubYear === prefilledYear()" class="mt-1 text-xs text-gray-500">
+          Year of the journal issue, from CrossRef. You can change it.
+        </p>
       </div>
     </div>
 

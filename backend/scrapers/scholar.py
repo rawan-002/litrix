@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
 import author_linking
+import crossref_dates
 from non_paper_filter import classify_non_paper_title, non_paper_type, print_skipped, skipped_line
 from preprint_filter import should_auto_exclude_preprint, preprint_doi_needs_review
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
@@ -282,6 +283,15 @@ def find_journal_id(cur, issn, journal_name):
     return None
 
 
+def set_issue_year(cur, paper_id, doi, year, provenance_fields, provider_by_field):
+    """For a paper inserted a moment ago, whose DOI is known only now. Scholar
+    shows the year the paper went online; `year` is that one."""
+    issue_year, provider_by_field['PubYear'] = crossref_dates.year_for_new_paper(doi, year, 'Scholar')
+    if issue_year != year:
+        cur.execute('UPDATE "ResearchPaper" SET "PubYear" = %s WHERE "PaperID" = %s', (issue_year, paper_id))
+        provenance_fields['PubYear'] = issue_year
+
+
 # Must stay in sync with backend/accounts/sync_views.py. Guards against direct
 # CLI runs that bypass the API layer's gate and would burn a SerpAPI call on a
 # researcher synced only days ago (--force overrides).
@@ -502,7 +512,7 @@ def main():
                 existing = cur.fetchone()
 
                 operation_type = None
-                provenance_fields = {}
+                provenance_fields, provider_by_field = {}, {}
 
                 if existing:
                     paper_id, existing_doi, existing_journal = existing
@@ -625,6 +635,8 @@ def main():
                         # existing_journal was falsy AND the new value is
                         # truthy) -- COALESCE silently keeps the old value
                         # otherwise, and no row is written for that case.
+                        if operation_type == 'CREATED' and final_doi:
+                            set_issue_year(cur, paper_id, final_doi, year, provenance_fields, provider_by_field)
                         if not existing_doi and final_doi:
                             provenance_fields['DOI'] = final_doi
                             if operation_type != 'CREATED':
@@ -671,7 +683,7 @@ def main():
                 import_provenance.record_outcome_psycopg2(
                     cur, import_run_id, tenant_id, user_id, paper_id,
                     source_record_id, operation_type, provenance_fields,
-                    source_provider='Scholar',
+                    source_provider='Scholar', provider_by_field=provider_by_field,
                 )
                 cur.execute('RELEASE SAVEPOINT sp_article')
                 n_linked_new += decision.action == author_linking.LINK

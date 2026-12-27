@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
 import author_linking
+import crossref_dates
 from author_affiliation import OPENALEX_LIST_AUTHOR_CAP
 from non_paper_filter import classify_non_paper_title, non_paper_type, print_skipped, skipped_line
 from preprint_filter import (
@@ -639,6 +640,7 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
     if excluded_reason is None and preprint_doi_needs_review(doi, journal_name):
         print(f"  preprint-prefixed DOI, needs review (not auto-excluded): "
               f"{title[:80]!r} (DOI {doi}, venue {journal_name!r})")
+    pub_year, year_source = crossref_dates.year_for_new_paper(doi, pub_year, source_provider)
     try:
         cur.execute('SAVEPOINT sp_paper')
         cur.execute('''
@@ -713,7 +715,7 @@ def upsert_work(cur, w, user_id, *, tenant_id=None, import_run_id=None,
             import_provenance.record_outcome_psycopg2(
                 cur, import_run_id, tenant_id, user_id, paper_id,
                 source_record_id, 'CREATED', provenance_fields,
-                source_provider=source_provider,
+                source_provider=source_provider, provider_by_field={'PubYear': year_source},
             )
         return paper_id, True
 

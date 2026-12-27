@@ -158,11 +158,12 @@ def record_failure_independently(import_run_id, tenant_id, researcher_id,
 
 
 def record_success(cur, import_run_id, tenant_id, researcher_id, paper_id,
-                    source_record_id, field_values, source_provider):
+                    source_record_id, field_values, source_provider, provider_by_field=None):
     """Writes one CREATED PaperImportRecord + one PaperFieldProvenance row
     per non-None field, and closes the ImportRun as COMPLETED -- all using
     the CALLER's own cursor/transaction, so it commits atomically together
-    with the ResearchPaper write that just succeeded."""
+    with the ResearchPaper write that just succeeded. `provider_by_field`:
+    see record_outcome_psycopg2()."""
     cur.execute(
         '''
         INSERT INTO "PaperImportRecord"
@@ -184,7 +185,8 @@ def record_success(cur, import_run_id, tenant_id, researcher_id, paper_id,
                  "SourceProvider", "AppliedValue", "Decision")
             VALUES (%s, %s, %s, %s, %s, %s, 'APPLIED_EMPTY')
             ''',
-            (paper_id, import_run_id, record_id, field_name, source_provider, str(value)),
+            (paper_id, import_run_id, record_id, field_name,
+             (provider_by_field or {}).get(field_name, source_provider), str(value)),
         )
 
     cur.execute(

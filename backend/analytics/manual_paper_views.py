@@ -2,6 +2,7 @@
 Manual paper-entry HTTP API.
 
     POST /api/manual-papers/check-duplicates/   -> preview duplicate candidates (read-only)
+    POST /api/manual-papers/issue-year/         -> the journal issue's year, to prefill the form
     POST /api/manual-papers/                    -> create a paper from manually supplied metadata
 
 Pattern mirrors duplicate_merge_views.py exactly: @api_view +
@@ -34,13 +35,14 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+import crossref_dates
 from accounts.views import audit
 from doi_pipeline.normalize import normalize_doi
 
 from . import affiliation_auto_verify
 from . import import_provenance
 from . import manual_paper_service as svc
-from .manual_paper_serializers import CheckDuplicatesSerializer, CreateManualPaperSerializer
+from .manual_paper_serializers import CheckDuplicatesSerializer, CreateManualPaperSerializer, IssueYearSerializer
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +83,20 @@ def check_duplicates(request):
     })
 
 
+# POST /api/manual-papers/issue-year/
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def issue_year(request):
+    if not _can_create_paper(request.user):
+        return Response({'error': 'permission_denied'}, status=http.HTTP_403_FORBIDDEN)
+
+    serializer = IssueYearSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response({'error': 'invalid_request', 'details': serializer.errors},
+                         status=http.HTTP_400_BAD_REQUEST)
+    return Response({'year': crossref_dates.issue_year(serializer.validated_data['doi'])})
+
+
 # POST /api/manual-papers/
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
@@ -93,6 +109,11 @@ def create_paper(request):
         return Response({'error': 'invalid_request', 'details': serializer.errors},
                          status=http.HTTP_400_BAD_REQUEST)
     v = serializer.validated_data
+    # A year the person typed is kept. Asked here, before any transaction.
+    if not v.get('pub_year') and v.get('doi'):
+        year = crossref_dates.issue_year(v['doi'])
+        if year:
+            v.update(pub_year=year, pub_year_source='CrossRef')
 
     # Phase 3.2, Slice 1: never insert a NULL TenantID into ImportRun/
     # PaperImportRecord. If the acting user somehow has no tenant, reject

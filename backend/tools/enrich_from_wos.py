@@ -57,11 +57,8 @@ LITRIX_CONTACT_EMAIL, when set, is sent to Crossref for its polite pool.
 """
 import argparse
 import csv
-import json
 import os
 import sys
-import time
-import urllib.parse
 from collections import Counter
 from datetime import date, datetime, timezone
 
@@ -70,12 +67,12 @@ for _p in (os.path.join(BACKEND_DIR, 'tools'), BACKEND_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import requests  # noqa: E402
 from psycopg2.extras import Json  # noqa: E402
 
 import publication_date as pd  # noqa: E402
 from author_affiliation import fetch_linked_authors, fetch_users  # noqa: E402
 from author_identity_check import _match_basis, middle_initial_conflict  # noqa: E402
+from crossref_dates import CROSSREF_FIELDS, CrossrefDates  # noqa: E402,F401
 from department_attribution.matcher import _normalize_orcid  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from kpi_report import fetch_tenant_id  # noqa: E402
@@ -83,11 +80,6 @@ from litrix_db import db, require_explicit_local, setup_utf8_stdout  # noqa: E40
 from wos_export import WosExportError, badge_names, match_records, read_export  # noqa: E402
 
 setup_utf8_stdout()
-
-CACHE_DIR = os.path.join('reports', 'crossref_dates')
-CROSSREF_URL = 'https://api.crossref.org/works'
-BATCH_SIZE = 40
-CROSSREF_FIELDS = ('published-print', 'published-online')
 
 REPORT_FIELDS = ['Action', 'PaperID', 'Title', 'PubYear', 'DOI', 'WosID', 'MatchedBy', 'Indexes', 'OldDate',
                  'NewDate', 'Precision', 'DateSource', 'WosPublicationDate', 'EarlyAccess', 'MembersWithAddress',
@@ -173,91 +165,6 @@ def dois_to_look_up(papers, by_paper):
         if doi:
             wanted.add(doi)
     return sorted(wanted)
-
-
-class CrossrefDates:
-    """{DOI: {'published-print': ..., 'published-online': ...}} with a disk cache.
-    A DOI Crossref does not know is cached as {}. A failed request is not cached,
-    and get() returns None for it."""
-
-    def __init__(self, cache_dir=CACHE_DIR, refresh=False, delay=1.1, session=None):
-        self.cache_dir, self.refresh, self.delay = cache_dir, refresh, delay
-        self.session = session or requests.Session()
-        contact = os.environ.get('LITRIX_CONTACT_EMAIL')
-        self.headers = {'User-Agent': 'Litrix-WosEnrichment/1.0' + (f' (mailto:{contact})' if contact else '')}
-        self.found = {}
-
-    def _path(self, doi):
-        return os.path.join(self.cache_dir, urllib.parse.quote(doi, safe='') + '.json')
-
-    def _load(self, doi):
-        try:
-            with open(self._path(doi), encoding='utf-8') as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return None
-
-    def _save(self, doi, item):
-        self.found[doi] = item
-        os.makedirs(self.cache_dir, exist_ok=True)
-        with open(self._path(doi) + '.tmp', 'w', encoding='utf-8') as f:
-            json.dump(item, f)
-        os.replace(self._path(doi) + '.tmp', self._path(doi))
-
-    def _get(self, url, params=None):
-        """(status, message or None). Status None: no answer."""
-        for attempt in range(3):
-            time.sleep(self.delay * (1 + 4 * attempt))
-            try:
-                r = self.session.get(url, params=params, headers=self.headers, timeout=60)
-                if r.status_code == 200:
-                    return 200, r.json()['message']
-                if r.status_code != 429 and r.status_code < 500:
-                    return r.status_code, None
-            except (requests.RequestException, ValueError, KeyError):
-                pass
-        return None, None
-
-    def _single(self, doi):
-        status, message = self._get(f'{CROSSREF_URL}/{urllib.parse.quote(doi, safe="")}')
-        if status == 200:
-            self._save(doi, {k: message[k] for k in CROSSREF_FIELDS if k in message})
-        elif status == 404:
-            self._save(doi, {})
-
-    def load(self, dois):
-        todo = []
-        for doi in dois:
-            cached = None if self.refresh else self._load(doi)
-            if cached is None:
-                todo.append(doi)
-            else:
-                self.found[doi] = cached
-        # A comma separates filters, so such a DOI cannot go in a batch.
-        singles = [d for d in todo if ',' in d]
-        batched = [d for d in todo if ',' not in d]
-        print(f'Crossref: {len(dois)} DOIs, {len(dois) - len(todo)} cached, {len(todo)} to ask')
-        for i in range(0, len(batched), BATCH_SIZE):
-            batch = batched[i:i + BATCH_SIZE]
-            status, message = self._get(CROSSREF_URL, {
-                'filter': ','.join(f'doi:{d}' for d in batch), 'rows': BATCH_SIZE * 2,
-                'select': ','.join(('DOI',) + CROSSREF_FIELDS)})
-            if status == 200:
-                items = {item['DOI'].lower(): item for item in message['items']}
-                for doi in batch:
-                    self._save(doi, {k: v for k, v in items.get(doi, {}).items() if k in CROSSREF_FIELDS})
-            elif status is not None:    # one malformed DOI makes Crossref refuse the whole batch
-                singles += batch
-        for doi in singles:
-            self._single(doi)
-        failed = [d for d in dois if d not in self.found]
-        if failed:
-            print(f'Crossref did not answer for {len(failed)} DOIs; their dates keep what is known. Run again later.')
-
-    def get(self, doi):
-        """(print date, online date) or None when Crossref could not be asked."""
-        item = self.found.get(doi)
-        return None if item is None else tuple(pd.parse_crossref_date(item.get(k)) for k in CROSSREF_FIELDS)
 
 
 # ---------------------------------------------------------------------------

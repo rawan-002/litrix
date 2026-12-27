@@ -27,6 +27,11 @@ export class ManualPaperEntryApiService {
     return this.http.post<CheckDuplicatesResponse>(`${this.base}/check-duplicates/`, body);
   }
 
+  // The year of the journal issue; null when CrossRef does not know it.
+  issueYear(doi: string): Observable<{ year: number | null }> {
+    return this.http.post<{ year: number | null }>(`${this.base}/issue-year/`, { doi });
+  }
+
   // A 409 duplicate-conflict response carries {error, ...} with no `ok`
   // field, never a 2xx -- folded back into a normal Observable emission
   // (same pattern as duplicate-papers-api.service.ts's execute()) so the

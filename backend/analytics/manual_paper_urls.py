@@ -11,5 +11,6 @@ from . import manual_paper_views as views
 
 urlpatterns = [
     path('check-duplicates/', views.check_duplicates, name='manual-paper-check-duplicates'),
+    path('issue-year/', views.issue_year, name='manual-paper-issue-year'),
     path('', views.create_paper, name='manual-paper-create'),
 ]

@@ -335,6 +335,7 @@ def create_manual_paper(cur, user, data, import_run_id):
             "Pages": data.get("pages") or None,
         },
         source_provider="Manual",
+        provider_by_field={"PubYear": data.get("pub_year_source", "Manual")},
     )
 
     return paper_id

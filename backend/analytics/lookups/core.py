@@ -35,6 +35,8 @@ from urllib.parse import quote_plus
 
 import requests
 
+from crossref_dates import issue_year_of
+
 
 logger = logging.getLogger(__name__)
 
@@ -462,8 +464,9 @@ def _paper_from_crossref(doi: str, timeout: int = REQUEST_TIMEOUT,
     item = data.get("message", {})
     titles   = [clean_text(x) for x in item.get("title", []) if x]
     journals = [clean_text(x) for x in item.get("container-title", []) if x]
-    date = item.get("published-print") or item.get("published-online") or item.get("issued") or {}
-    year = (date.get("date-parts") or [[None]])[0][0]
+    # The year of the issue (college rule), else what Crossref has.
+    date = item.get("published-online") or item.get("issued") or {}
+    year = issue_year_of(item) or (date.get("date-parts") or [[None]])[0][0]
     # CrossRef's `abstract`, when present, is JATS-XML-tagged text (e.g.
     # "<jats:p>...</jats:p>") -- clean_text()'s existing tag-stripping
     # regex already handles arbitrary XML tags, reused as-is rather than
@@ -476,6 +479,7 @@ def _paper_from_crossref(doi: str, timeout: int = REQUEST_TIMEOUT,
         "issn":        item.get("ISSN", []) or [],
         "publisher":   item.get("publisher", ""),
         "year":        year,
+        "issue_year":  issue_year_of(item),
         "doi":         item.get("DOI", ""),
         "type":        item.get("type", ""),
         "authors":     _crossref_authors(item),
@@ -653,6 +657,10 @@ def paper_metadata_by_doi(doi: str, timeout: int = REQUEST_TIMEOUT) -> Optional[
         openalex["field_sources"] = {
             f: "OpenAlex" for f in _METADATA_FIELDS if _has_value(openalex.get(f))
         }
+        # A CrossRef record without a journal can still know the issue year.
+        if crossref and crossref.get("issue_year"):
+            openalex["year"] = crossref["issue_year"]
+            openalex["field_sources"]["year"] = "CrossRef"
         return openalex
 
     if crossref_transient or openalex_transient:

@@ -33,6 +33,8 @@ export class ManualPaperEntryComponent {
   readonly doiExactMatch = signal<DuplicateCandidate | null>(null);
   readonly titleCandidates = signal<DuplicateCandidate[]>([]);
   readonly createdPaperId = signal<number | null>(null);
+  // The year prefillYear() put in the form; null once there is none.
+  readonly prefilledYear = signal<number | null>(null);
 
   readonly form: FormGroup = this.fb.group({
     title: ['', [Validators.required, Validators.minLength(5)]],
@@ -46,6 +48,26 @@ export class ManualPaperEntryComponent {
     url: [''],
     authorsRaw: [''], // one author per line; parsed in authorsPayload()
   });
+
+  // Fills the year of the journal issue when the DOI field is left. A year
+  // the person typed is never replaced.
+  prefillYear(): void {
+    const doi = this.form.value.doi?.trim();
+    if (!doi || !this.canPrefillYear()) return;
+    this.api.issueYear(doi).subscribe({
+      next: ({ year }) => {
+        if (doi !== this.form.value.doi?.trim() || !this.canPrefillYear()) return;
+        this.form.patchValue({ pubYear: year });
+        this.prefilledYear.set(year);
+      },
+      error: () => {},        // the person can still type it
+    });
+  }
+
+  private canPrefillYear(): boolean {
+    const current = this.form.value.pubYear;
+    return !current || current === this.prefilledYear();
+  }
 
   private authorsPayload(): AuthorInput[] {
     const raw = (this.form.value.authorsRaw || '') as string;
@@ -167,6 +189,7 @@ export class ManualPaperEntryComponent {
 
   startAnother(): void {
     this.form.reset();
+    this.prefilledYear.set(null);
     this.createdPaperId.set(null);
     this.doiExactMatch.set(null);
     this.titleCandidates.set([]);

@@ -97,6 +97,7 @@ RESEARCHERS = {
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
 from analytics import import_provenance
+import crossref_dates
 from author_linking import link_blocked
 # Phase 3.6, Slice 3: affiliation_verifier is deliberately NOT imported
 # here at module level -- see _maybe_verify_created_or_updated_papers()'s
@@ -385,6 +386,7 @@ def upsert_paper(cur, p_meta, user_id, oa=None, *, tenant_id=None, import_run_id
     jid = find_journal_id(cur, issn, journal_name)
     # Legacy "Source" column -- semantics unchanged by Slice 6.
     src = 'OpenAlex' if oa else 'Manual'
+    pub_year, provider_by_field['PubYear'] = crossref_dates.year_for_new_paper(doi, pub_year, pub_year_source)
     try:
         cur.execute('SAVEPOINT sp_paper')
         cur.execute('''

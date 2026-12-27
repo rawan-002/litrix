@@ -9,7 +9,8 @@ Scholar profile in 3 passes — correct for first-time sync, wasteful for
 keeping profiles fresh. This script does the opposite:
 
     For each researcher:
-      1. cutoff = MAX(PubYear) of the papers already linked to them in the DB
+      1. cutoff = MAX(PubYear) of the papers already linked to them in the DB,
+         at most the current year
       2. Fetch their Scholar profile sorted by PUBDATE (newest first)
       3. Walk the list; the moment we hit a paper OLDER than the cutoff,
          STOP — everything after it is older still (sorted), so no further
@@ -60,7 +61,7 @@ from psycopg2.extras import Json
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scholar import (  # noqa: E402
     db, normalize_title, serp_page, openalex_enrich, find_journal_id, searched_works,
-    matched_non_paper, check_searches_left, ScholarFetchError,
+    matched_non_paper, check_searches_left, ScholarFetchError, set_issue_year,
 )
 # scholar's own import above already put backend/ on sys.path (its
 # sys.path.insert runs as a module-level side effect), so this resolves
@@ -75,9 +76,11 @@ EXIT_INCOMPLETE = 3   # accounts/sync_views.py: job failed, but its next steps s
 
 
 def latest_pub_year(cur, user_id):
-    """Year of the researcher's most recent stored paper (None = no papers)."""
+    """Year of the researcher's most recent stored paper (None = no papers).
+    Never a future year: "PubYear" is the year of the issue, which can be next
+    year's, and this year's articles would then look old."""
     cur.execute('''
-        SELECT MAX(rp."PubYear")
+        SELECT LEAST(MAX(rp."PubYear"), EXTRACT(YEAR FROM NOW())::int)
         FROM "ResearchPaper" rp
         JOIN "Authors" a ON a."PaperID" = rp."PaperID"
         WHERE a."UserID" = %s
@@ -161,7 +164,7 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
     )
     existing = cur.fetchone()
 
-    provenance_fields = {}
+    provenance_fields, provider_by_field = {}, {}
     if existing:
         paper_id, existing_doi, existing_journal = existing
         was_new = False
@@ -244,6 +247,8 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
                     "JournalID" = COALESCE("JournalID", %s)
                 WHERE "PaperID" = %s
             ''', (final_doi, jid, paper_id))
+            if was_new and final_doi:
+                set_issue_year(cur, paper_id, final_doi, year, provenance_fields, provider_by_field)
             if not existing_doi and final_doi:
                 provenance_fields['DOI'] = final_doi
                 if operation_type != 'CREATED':
@@ -262,6 +267,7 @@ def process_article(cur, a, title, norm, user_id, tenant_id, import_run_id, sour
     import_provenance.record_outcome_psycopg2(
         cur, import_run_id, tenant_id, user_id, paper_id,
         source_record_id, operation_type, provenance_fields, source_provider='Scholar',
+        provider_by_field=provider_by_field,
     )
 
     if was_new:
