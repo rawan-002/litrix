@@ -65,7 +65,46 @@ def extract_lastnames(authors_str):
     return out
 
 
+class ScholarFetchError(Exception):
+    """Scholar could not be read, which is not the same as an empty profile.
+    for_everyone: no other researcher can be read either (no searches left,
+    invalid key, account disabled, hourly limit)."""
+
+    def __init__(self, reason, for_everyone=False):
+        super().__init__(reason)
+        self.for_everyone = for_everyone
+
+
+NO_RESULTS = re.compile(r"hasn.t returned any results", re.I)
+FOR_EVERYONE = re.compile(
+    r"out of searches|no searches left|searches.{0,40}exhausted"
+    r"|(invalid|missing|incorrect|wrong).{0,20}api.?key|unauthorized"
+    r"|account.{0,40}(disabled|suspended|deactivated|blocked|inactive|not active|deleted)"
+    r"|(exceed|hourly).{0,60}(limit|throughput|searches)", re.I)
+
+
+def check_searches_left():
+    """Print the SerpAPI searches left (a free call). Raises ScholarFetchError
+    at 0. When the check itself fails, the run goes on."""
+    try:
+        left = _serp_client.searches_left()
+    except Exception as e:
+        print(f"[warning] Could not read the remaining SerpAPI searches ({_clean(e)}). Continuing.")
+        return
+    print(f"SerpAPI searches left: {left}")
+    if left <= 0:
+        raise ScholarFetchError("No SerpAPI searches are left on the account.", for_everyone=True)
+
+
+def _clean(text):
+    return str(text).replace(SERP_KEY, '***').strip()[:300]
+
+
 def serp_page(scholar_id, start, sort=None):
+    """(articles, raw answer) of one page. No articles means that Scholar has
+    none here; raw['error'] is then set when Google said so itself. Raises
+    ScholarFetchError when the page could not be read."""
+    problem = None
     for _ in range(5):
         try:
             params = {
@@ -77,16 +116,24 @@ def serp_page(scholar_id, start, sort=None):
             if sort:
                 params["sort"] = sort
             r = _serp_client.execute(params)
-        except Exception:
+        except Exception as e:
+            problem = _clean(e)
             time.sleep(2)
             continue
-        if "error" in r:
-            return None, None
-        return r.get("articles", []) or [], r
-    return None, None
+        if r.get("error"):
+            message = _clean(r["error"])
+            if NO_RESULTS.search(message):
+                return [], r
+            raise ScholarFetchError(f"SerpAPI: {message}", for_everyone=bool(FOR_EVERYONE.search(message)))
+        if "articles" not in r and "author" not in r:
+            raise ScholarFetchError("SerpAPI returned an answer without a Scholar profile")
+        return r.get("articles") or [], r
+    raise ScholarFetchError(f"SerpAPI did not answer after 5 attempts ({problem})")
 
 
 def fetch_scholar_profile(scholar_id):
+    """(articles, citation graph) of the whole profile. Raises ScholarFetchError
+    when any page fails: half a profile must not pass for a full sync."""
     all_articles = {}
     cited_by_graph = []
     for sort in [None, "pubdate", "title"]:
@@ -95,14 +142,12 @@ def fetch_scholar_profile(scholar_id):
         pages = 0
         while True:
             articles, raw = serp_page(scholar_id, start, sort=sort)
-            if articles is None:
-                break
             if not cited_by_graph and raw:
                 cb = raw.get("cited_by") or {}
                 cited_by_graph = cb.get("graph") or []
             if not articles:
                 empty_streak += 1
-                if empty_streak >= 3:
+                if empty_streak >= 3 or (raw or {}).get("error"):
                     break
                 start += 100
                 time.sleep(1.5)
@@ -329,11 +374,19 @@ def main():
     print(f"=== Sync (Scholar={scholar_id}, UID={user_id}, "
           f"force={force}) ===\n")
     print("Fetching Scholar profile (3-pass)...")
-    articles, cited_by_graph = fetch_scholar_profile(scholar_id)
+    try:
+        check_searches_left()
+        articles, cited_by_graph = fetch_scholar_profile(scholar_id)
+    except ScholarFetchError as e:
+        # Nothing was written: not the papers, not LastSyncedAt. The website
+        # shows the last "ERROR:" line of stderr (accounts/sync_views.py).
+        print(f"ERROR: Google Scholar could not be read, so nothing was changed. {e}", file=sys.stderr)
+        sys.exit(1)
     print(f"Got {len(articles)} unique articles, {len(cited_by_graph)} year-points\n")
 
     if not articles:
-        print("No articles fetched")
+        print("ERROR: This Google Scholar profile has no articles, so nothing was changed. "
+              "Check the Scholar ID.", file=sys.stderr)
         # Same reasoning as the cooldown-skip above: nothing to import,
         # so no ImportRun is created.
         sys.exit(1)
@@ -672,7 +725,7 @@ def main():
             INSERT INTO "Researcher" ("UserID", "CitationsByYear", "LastSyncedAt")
             VALUES (%s, %s, NOW())
             ON CONFLICT ("UserID") DO UPDATE
-            SET "CitationsByYear" = EXCLUDED."CitationsByYear",
+            SET "CitationsByYear" = COALESCE(EXCLUDED."CitationsByYear", "Researcher"."CitationsByYear"),
                 "LastSyncedAt"    = NOW()
         ''', (user_id, Json(cby_dict) if cby_dict else None))
 

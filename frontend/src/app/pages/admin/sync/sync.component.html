@@ -119,19 +119,26 @@
       <div class="space-y-2">
         <!-- Latest 3 only, so the panel stays compact no matter how many came back -->
         @for (j of jobs().slice(0, 3); track j.JobID) {
-          <div class="flex items-center justify-between gap-3 text-sm py-2 border-b border-ink-100 last:border-0">
-            <div class="flex items-center gap-3 min-w-0">
-              <span class="text-[11px] px-2 py-0.5 rounded-full font-medium" [class]="statusBadge(j.Status)">
-                {{ j.Status }}
+          <div class="py-2 border-b border-ink-100 last:border-0">
+            <div class="flex items-center justify-between gap-3 text-sm">
+              <div class="flex items-center gap-3 min-w-0">
+                <span class="text-[11px] px-2 py-0.5 rounded-full font-medium" [class]="statusBadge(j.Status)">
+                  {{ j.Status }}
+                </span>
+                <span class="text-ink-700 truncate" [attr.dir]="jobLabelDir(j)">
+                  {{ jobLabel(j) }}
+                </span>
+                <span class="text-[10px] text-ink-400 font-mono">{{ j.Source }}</span>
+              </div>
+              <span class="text-[10px] text-ink-400 flex-shrink-0">
+                {{ formatDateTime(j.FinishedAt || j.StartedAt || j.CreatedAt) }}
               </span>
-              <span class="text-ink-700 truncate" [attr.dir]="jobLabelDir(j)">
-                {{ jobLabel(j) }}
-              </span>
-              <span class="text-[10px] text-ink-400 font-mono">{{ j.Source }}</span>
             </div>
-            <span class="text-[10px] text-ink-400 flex-shrink-0">
-              {{ formatDateTime(j.FinishedAt || j.StartedAt || j.CreatedAt) }}
-            </span>
+            @if (j.Status === 'failed') {
+              <p class="mt-1.5 text-xs text-red-700 break-words" dir="ltr">
+                {{ j.ErrorMessage || 'The job failed without a message.' }}
+              </p>
+            }
           </div>
         }
       </div>

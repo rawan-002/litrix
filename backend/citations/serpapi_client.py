@@ -29,9 +29,16 @@ use it, since each one's own working loop was lower-risk to keep as-is.
 """
 import time
 
+import requests
 from serpapi import GoogleSearch
 
-DEFAULT_TIMEOUT_MS = 60000  # serpapi SDK's own built-in default -- unchanged
+DEFAULT_TIMEOUT_MS = 60000
+ACCOUNT_URL = 'https://serpapi.com/account.json'
+
+
+class SerpApiRequestError(Exception):
+    """A request that got no usable answer. The text never holds the URL: the
+    key is part of it, and requests puts the URL in its own messages."""
 
 
 class SerpApiClient:
@@ -43,10 +50,32 @@ class SerpApiClient:
         """One HTTP call. Injects api_key and the configured timeout, returns
         the raw dict exactly as GoogleSearch(...).get_dict() would -- including
         an "error" key on a logical API error -- or raises on a transport
-        failure. Does not interpret the response; that stays with the caller."""
+        failure (SerpApiRequestError). Does not interpret the response; that
+        stays with the caller."""
         p = dict(params)
         p["api_key"] = self.api_key
-        return GoogleSearch(p, timeout=self.timeout_ms).get_dict()
+        # The SDK hands the timeout to requests, which counts in seconds.
+        return self._safely(lambda: GoogleSearch(p, timeout=self.timeout_ms / 1000).get_dict())
+
+    def searches_left(self):
+        """Searches left on the account. Free: this call is not a search. The
+        answer also holds the key and the account's email, so only the number
+        leaves this method. Raises SerpApiRequestError."""
+        def ask():
+            r = requests.get(ACCOUNT_URL, params={'api_key': self.api_key}, timeout=15)
+            r.raise_for_status()
+            return int(r.json()['total_searches_left'])
+        return self._safely(ask)
+
+    @staticmethod
+    def _safely(call):
+        try:
+            return call()
+        except Exception as e:
+            name = type(e).__name__
+            status = getattr(getattr(e, 'response', None), 'status_code', None)
+        # Raised outside the except block, so the original is not attached.
+        raise SerpApiRequestError(name + (f' (HTTP {status})' if status else ''))
 
     def request_with_retry(self, params, retries=1, backoff=None):
         """Opt-in convenience for a caller whose retry trigger is purely

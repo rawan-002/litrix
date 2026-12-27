@@ -137,6 +137,19 @@ def _maybe_verify_after_scrape(run_token):
         connection.close()
 
 
+# scholar_new_papers.py: some Scholar profiles were not read. What was fetched is
+# saved, so the next steps still run, but the job is not reported as completed.
+EXIT_INCOMPLETE = 3
+
+
+def _failure_message(result):
+    """What the Sync page shows for a failed step: the script's own last
+    "ERROR: ..." line, else the end of stderr."""
+    stderr = (result.stderr or '').strip()
+    told = [line[7:].strip() for line in stderr.splitlines() if line.startswith('ERROR: ')]
+    return (told[-1] if told else stderr[-500:]) or f'The script stopped with exit code {result.returncode}.'
+
+
 def _run_scraper(job_id, source, args, run_token=None):
     with connection.cursor() as cur:
         cur.execute(
@@ -205,7 +218,7 @@ def _run_scraper(job_id, source, args, run_token=None):
                 WHERE "JobID" = %s
             ''', [
                 'completed' if ok else 'failed',
-                None if ok else (result.stderr or '')[-500:],
+                None if ok else _failure_message(result),
                 (result.stdout or '')[-2000:],
                 __import__('json').dumps(verification),
                 job_id,
@@ -356,10 +369,11 @@ def trigger_sync(request):
     }, status=201)
 
 
-def _run_project_script(job_id, steps):
+def _run_project_script(job_id, steps, incomplete_ok=()):
     """Background runner for repo-level maintenance jobs built from sequential
     steps. `steps` is a list of (label, script_path, args, timeout) tuples;
-    they run in order and a failure aborts the chain. Lifecycle mirrors
+    they run in order and a failure aborts the chain, except EXIT_INCOMPLETE from
+    a step in `incomplete_ok`: the job fails, the next steps run. Lifecycle mirrors
     _run_scraper (queued → running → completed/failed), with each step's
     stdout tail captured into Metadata."""
     with connection.cursor() as cur:
@@ -394,15 +408,18 @@ def _run_project_script(job_id, steps):
             tails.append(f'=== {label} ===\n' + (result.stdout or '')[-1500:])
             if result.returncode != 0:
                 status_final = 'failed'
-                error_msg = f'[{label}] ' + (result.stderr or 'non-zero exit')[-400:]
+                message = f'[{label}] ' + _failure_message(result)
+                error_msg = f'{error_msg} {message}' if error_msg else message
+                if label in incomplete_ok and result.returncode == EXIT_INCOMPLETE:
+                    continue
                 break
         except subprocess.TimeoutExpired:
             status_final = 'failed'
-            error_msg = f'[{label}] Timeout ({timeout // 60}min)'
+            error_msg = f"{error_msg or ''} [{label}] Timeout ({timeout // 60}min)".strip()
             break
         except Exception as e:
             status_final = 'failed'
-            error_msg = f'[{label}] {e}'
+            error_msg = f"{error_msg or ''} [{label}] {e}".strip()
             break
 
     # Same reasoning as above - the connection may have gone idle-stale
@@ -480,7 +497,7 @@ def _run_new_papers_scrape(job_id, args, user_id=None):
         ('affiliation-verify-openalex',
          BACKEND_DIR / 'affiliation_verifier.py',
          ['--apply', '--source', 'OpenAlex'], 1800),
-    ])
+    ], incomplete_ok=('scrape-new-papers',))
 
 
 @api_view(['POST'])

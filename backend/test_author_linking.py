@@ -1213,7 +1213,8 @@ class ScholarTests(DbTest):
         db = lambda: shared  # noqa: E731
         no_wait = SimpleNamespace(sleep=lambda s: None)
         page = lambda sid, start, sort=None: (list(articles), {})  # noqa: E731
-        with patch.object(scholar._oa_client, 'search_by_title', self.search), redirect_stdout(out):
+        with patch.object(scholar._oa_client, 'search_by_title', self.search), \
+                patch.object(scholar._serp_client, 'searches_left', lambda: 999), redirect_stdout(out):
             if script == 'scholar':
                 with patch.multiple(scholar, db=db, serp_page=page, time=no_wait), \
                         patch.object(sys, 'argv', ['x', SCHOLAR_ID, str(self.uid), '--force']):

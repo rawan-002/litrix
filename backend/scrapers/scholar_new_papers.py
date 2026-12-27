@@ -28,14 +28,24 @@ WHAT IT NEVER DOES
     • Never touches Researcher.CitationsByYear or LastSyncedAt — so the
       7-day full-sync cooldown is unaffected by incremental runs.
 
+A PROFILE THAT COULD NOT BE READ is printed as [error], never as "up to date".
+Articles fetched before a later page failed are kept and the researcher is
+marked incomplete: the next run starts from the newest stored year and would not
+see the missing ones, so that researcher needs the full sync. When the reason
+applies to everyone (no searches left, invalid key, account disabled) the run
+stops and prints the --after value to continue with. Exit code 3 then, and
+whenever a profile could not be read completely.
+
 CREDITS: 1 SerpAPI call per page (100 articles). A researcher with no new
-papers costs exactly 1 call. --budget hard-caps the total calls per run.
+papers costs exactly 1 call. --budget hard-caps the total calls per run. The
+searches left on the account are read first (free).
 
 USAGE:
     python scrapers/scholar_new_papers.py --dry-run            # report only
     python scrapers/scholar_new_papers.py --apply              # all researchers
     python scrapers/scholar_new_papers.py --apply --user 106   # one researcher
     python scrapers/scholar_new_papers.py --apply --budget 80
+    python scrapers/scholar_new_papers.py --apply --after 106  # continue a run
 """
 import sys
 import time
@@ -50,7 +60,7 @@ from psycopg2.extras import Json
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scholar import (  # noqa: E402
     db, normalize_title, serp_page, openalex_enrich, find_journal_id, searched_works,
-    matched_non_paper,
+    matched_non_paper, check_searches_left, ScholarFetchError,
 )
 # scholar's own import above already put backend/ on sys.path (its
 # sys.path.insert runs as a module-level side effect), so this resolves
@@ -61,6 +71,7 @@ import author_linking  # noqa: E402
 from non_paper_filter import print_skipped, skipped_line  # noqa: E402
 
 MAX_PAGES_PER_RESEARCHER = 3   # 300 newest articles — plenty for "new only"
+EXIT_INCOMPLETE = 3   # accounts/sync_views.py: job failed, but its next steps still run
 
 
 def latest_pub_year(cur, user_id):
@@ -78,7 +89,9 @@ def latest_pub_year(cur, user_id):
 def fetch_new_articles(scholar_id, cutoff_year, budget_left):
     """Newest-first fetch that STOPS at the first article older than cutoff.
 
-    Returns (articles, calls_used, hit_cutoff).
+    Returns (articles, calls_used, problem). problem: None, or why the list is
+    not complete (ScholarFetchError, 'budget'), or 'empty' for a profile without
+    any article.
     Articles with no parseable year are skipped — "new only" means we never
     guess; undated entries are left for a full re-sync to handle.
     """
@@ -87,11 +100,14 @@ def fetch_new_articles(scholar_id, cutoff_year, budget_left):
     start = 0
     for _ in range(MAX_PAGES_PER_RESEARCHER):
         if calls >= budget_left:
-            return new_articles, calls, False
-        articles, _raw = serp_page(scholar_id, start, sort="pubdate")
+            return new_articles, calls, 'budget'
         calls += 1
-        if articles is None or not articles:
-            return new_articles, calls, True
+        try:
+            articles, _raw = serp_page(scholar_id, start, sort="pubdate")
+        except ScholarFetchError as e:
+            return new_articles, calls, e
+        if not articles:
+            return new_articles, calls, None if start else 'empty'
         for a in articles:
             year = a.get("year")
             try:
@@ -101,13 +117,13 @@ def fetch_new_articles(scholar_id, cutoff_year, budget_left):
             if year is None:
                 continue                      # undated → not provably new
             if year < cutoff_year:
-                return new_articles, calls, True   # sorted: rest is older
+                return new_articles, calls, None   # sorted: rest is older
             new_articles.append(a)
         if len(articles) < 100:
-            return new_articles, calls, True
+            return new_articles, calls, None
         start += 100
         time.sleep(0.7)
-    return new_articles, calls, True
+    return new_articles, calls, None
 
 
 class NotAPaper(Exception):
@@ -267,6 +283,9 @@ def main():
     ap.add_argument("--budget", type=int, default=100,
                     help="HARD cap on SerpAPI calls this run (default 100; "
                          "a researcher with no new papers costs 1 call).")
+    ap.add_argument("--after", type=int, default=None, metavar="USERID",
+                    help="Only researchers with a UserID above this one: "
+                         "continues a run that stopped.")
     args = ap.parse_args()
 
     conn = db()
@@ -277,6 +296,9 @@ def main():
     if args.user:
         where += ' AND u."UserID" = %s'
         params.append(args.user)
+    if args.after is not None:
+        where += ' AND u."UserID" > %s'
+        params.append(args.after)
     cur.execute(f'''
         SELECT u."UserID", u."FullName_Ar", u."Scholar_ID", u."TenantID"
         FROM "Users" u
@@ -290,11 +312,12 @@ def main():
 
     totals = {'inserted': 0, 'inserted_review': 0, 'review': 0, 'report_only': 0, 'linked_existing': 0, 'already_linked': 0, 'blocked': 0,
               'skipped': 0, 'not_a_paper': 0, 'no_papers_skipped': 0, 'failed': 0,
-              'duplicate_in_run': 0, 'calls': 0}
+              'duplicate_in_run': 0, 'calls': 0, 'fetch_failed': 0, 'incomplete': 0}
     # In-memory, run-level error list (NULL-tenant skips, budget
     # exhaustion) -- joined into ImportRun.ErrorSummary at close. Separate
     # from per-article FAILED PaperImportRecord rows.
     errors = []
+    unread, stop = [], None     # UserIDs to run again; (why the run stopped, researchers finished)
     skipped_works = []
     import_run_id = None
     # Phase 3.2 Slice 3 fix: SourceRecordIDs already attempted THIS run,
@@ -337,17 +360,22 @@ def main():
                 "user": args.user,
                 "budget": args.budget,
             }
+            if args.after is not None:
+                config_snapshot["after"] = args.after
             import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
                 db, tenant_id=run_tenant_id, initiated_by_user_id=None,
                 import_type='SCHOLAR', config_snapshot=config_snapshot)
 
+        try:
+            check_searches_left()
+        except ScholarFetchError as e:
+            stop = (str(e), 0)
+
         for idx, (user_id, name, scholar_id, tenant_id) in enumerate(researchers):
+            if stop:
+                break
             if totals['calls'] >= args.budget:
-                remaining = len(researchers) - idx
-                errors.append(f"budget exhausted after {idx} researchers; "
-                              f"{remaining} not processed")
-                print(f"\n[BUDGET] {args.budget} SerpAPI calls used — stopping. "
-                      f"Re-run to continue with the remaining researchers.")
+                stop = ('budget', idx)
                 break
 
             cutoff = latest_pub_year(cur, user_id)
@@ -366,11 +394,32 @@ def main():
                 print(f"[skip] {name} (UID {user_id}) — TenantID is NULL")
                 continue
 
-            articles, calls, completed = fetch_new_articles(
+            articles, calls, problem = fetch_new_articles(
                 scholar_id, cutoff, args.budget - totals['calls'])
             totals['calls'] += calls
 
-            if not articles:
+            if problem == 'empty':
+                print(f"[empty] {name} (UID {user_id}) — the Scholar profile lists no articles; "
+                      f"check the Scholar ID ({calls} call)")
+                continue
+            if problem:
+                reason = 'the call budget ran out' if problem == 'budget' else str(problem)
+                errors.append(f"UID {user_id}: {'incomplete' if articles else 'not read'}, {reason}")
+                if articles:
+                    print(f"[error] {name} (UID {user_id}) — INCOMPLETE, a later page failed: {reason}. "
+                          f"The articles below are kept; run the full Sync for the rest")
+                else:
+                    print(f"[error] {name} (UID {user_id}) — Scholar profile not read: {reason}")
+                if problem == 'budget' or problem.for_everyone:
+                    # Kept articles raise the newest stored year, so a second
+                    # incremental run would not help: go on after this one.
+                    stop = (reason if problem != 'budget' else 'budget', idx + 1 if articles else idx)
+                if articles or not stop:    # else it is one of the "not processed"
+                    totals['incomplete' if articles else 'fetch_failed'] += 1
+                    unread.append(user_id)
+                if not articles:
+                    continue
+            elif not articles:
                 print(f"[ok]   {name} (UID {user_id}) — up to date "
                       f"(latest stored year {cutoff}, {calls} call)")
                 continue
@@ -435,6 +484,20 @@ def main():
             if args.apply:
                 conn.commit()
 
+        if stop:
+            reason, finished = stop
+            remaining = len(researchers) - finished
+            after = researchers[finished - 1][0] if finished else (args.after or 0)
+            if reason == 'budget':
+                errors.append(f"budget exhausted after {finished} researchers; {remaining} not processed")
+                print(f"\n[BUDGET] {args.budget} SerpAPI calls used — stopping.")
+            else:
+                errors.append(f"stopped after {finished} researchers: {reason}; {remaining} not processed")
+                print(f"\n[STOPPED] {reason}")
+            print(f"  Researchers not processed: {remaining}")
+            if remaining:
+                print(f"  To continue: --after {after}")
+
         print_skipped(skipped_works)
         print(f"\n{'=' * 70}")
         print(f"  SerpAPI calls used   : {totals['calls']}/{args.budget}")
@@ -452,10 +515,15 @@ def main():
             print(f"  Failed (recorded)    : {totals['failed']}")
         print(f"  Researchers w/o papers: {totals['no_papers_skipped']} "
               f"(need full sync first)")
+        print(f"  Profiles not read    : {totals['fetch_failed']}")
+        print(f"  Profiles incomplete  : {totals['incomplete']} (need the full sync)")
+        if unread:
+            print(f"  UserIDs to run again : {', '.join(map(str, unread))}")
 
+        nothing_read = stop and stop[0] != 'budget' and not stop[1]
         if args.apply:
             import_provenance.close_import_run_with_aggregate_counts_psycopg2(
-                db, import_run_id, 'COMPLETED',
+                db, import_run_id, 'FAILED' if nothing_read else 'COMPLETED',
                 error_summary=('; '.join(errors) if errors else None),
                 had_run_level_errors=bool(errors),
             )
@@ -479,6 +547,14 @@ def main():
     finally:
         cur.close()
         conn.close()
+
+    if totals['fetch_failed'] or totals['incomplete'] or (stop and stop[0] != 'budget'):
+        # The website shows this line (accounts/sync_views.py).
+        why = f"The run stopped: {stop[0]}" if stop and stop[0] != 'budget' else 'Some Scholar profiles were not read.'
+        print(f"ERROR: {why} Not read: {totals['fetch_failed']}, incomplete: {totals['incomplete']}, "
+              f"not processed: {len(researchers) - stop[1] if stop else 0}. "
+              f"Articles that were fetched are saved.", file=sys.stderr)
+        sys.exit(EXIT_INCOMPLETE)
 
 
 if __name__ == "__main__":

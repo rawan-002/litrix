@@ -99,6 +99,7 @@ def main():
     author_linking.fetch_openalex = lambda key: {}
     author_linking.fetch_crossref = lambda doi: ()
     author_linking.search_crossref = lambda title: []
+    scholar_new_papers.check_searches_left = lambda: None
 
     conn = test_db_connect()
     cur = conn.cursor()

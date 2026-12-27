@@ -24,9 +24,12 @@ BACKEND = Path(__file__).resolve().parent
 PY = sys.executable
 
 
-def run(cmd, cwd):
+def run(cmd, cwd, go_on_after=()):
+    """Exit when the step fails, except for these exit codes, which are returned."""
     print(f"\n{'=' * 70}\n$ {' '.join(cmd)}\n{'=' * 70}\n", flush=True)
     result = subprocess.run(cmd, cwd=cwd)
+    if result.returncode in go_on_after:
+        return result.returncode
     if result.returncode != 0:
         sys.exit(f"\n[FAILED] step exited with code {result.returncode}: {' '.join(cmd)}")
 
@@ -49,9 +52,11 @@ def main():
                           "rate-limiting this mailto/IP today at higher concurrency).")
     args = ap.parse_args()
 
+    incomplete = None
     if not args.skip_new:
-        run([PY, "scrapers/scholar_new_papers.py", "--apply",
-             "--budget", str(args.new_budget)], cwd=BACKEND)
+        # 3: some Scholar profiles were not read. Citations do not depend on it.
+        incomplete = run([PY, "scrapers/scholar_new_papers.py", "--apply",
+                          "--budget", str(args.new_budget)], cwd=BACKEND, go_on_after=(3,))
 
     if not args.skip_citations:
         cmd = [PY, "citations/refresh_hybrid.py", "--apply", "--all",
@@ -62,6 +67,8 @@ def main():
             cmd += ["--no-serp"]
         run(cmd, cwd=BACKEND)
 
+    if incomplete:
+        sys.exit("\n[INCOMPLETE] Not every Scholar profile was read; see the first step's output.")
     print("\nDone — new papers fetched (if not skipped) and citations refreshed "
           "for the full existing corpus (if not skipped).")
 
