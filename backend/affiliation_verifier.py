@@ -52,6 +52,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import affiliation_context  # noqa: E402
 from analytics.display_name import decode_linked_user_display_names  # noqa: E402
 from doi_pipeline.identity_match import doi_identity_match  # noqa: E402
 from doi_pipeline.normalize import normalize_doi, title_tokens  # noqa: E402
@@ -184,7 +185,11 @@ VERIFIER_VERSION = '3.0.0'
 # r4 (author identity check, 2026-12-23): a TRUE verdict is also checked
 # against the paper's linked members (see apply_identity_check()). When the
 # Al-Baha author is a namesake, the paper goes to pending-review instead.
-LOGIC_REVISION = '3.0.0-r4'
+# r5 (2026-12-28): in the publisher full text and the PDF, Al-Baha inside a
+# thank-you or funding sentence is not an address (affiliation_context.py). A
+# paper with only such matches goes to pending-review (acknowledgement_only),
+# never TRUE on that text and never FALSE.
+LOGIC_REVISION = '3.0.0-r5'
 
 # Logging
 # Security fix (2026-12-07): basicConfig() configures the ROOT logger, not
@@ -259,6 +264,31 @@ def detect_albaha_in_text(text: Optional[str]) -> Optional[str]:
         if ident.lower() in text_lower:
             return ident
     return None
+
+
+def _find_printed_address(text: str) -> tuple[Optional[bool], dict[str, Any]]:
+    """Al-Baha in running text (publisher full text, PDF): every match is
+    looked at, because the first one can be a thank-you or funding sentence.
+
+    (True, evidence)   at least one match is an address
+    (None, evidence)   only thank-you/funding matches, reason acknowledgement_only
+    (False, {})        Al-Baha is not in the text"""
+    text = _normalize_for_albaha_match(text)
+    patterns = ALBAHA_NAME_PATTERNS + [re.escape(i) for i in ALBAHA_IDENTIFIERS]
+    spans = sorted({m.span() for p in patterns for m in re.finditer(p, text, re.IGNORECASE)})
+    if not spans:
+        return False, {}
+    address, thanked = affiliation_context.first_address(text, spans)
+    start, end = address or spans[0]
+    evidence = {
+        'matched_substring': text[start:end].lower(),
+        'matched_context': text[max(0, start - 80):end + 80][:300],
+    }
+    if thanked:
+        evidence['acknowledgement_matches'] = thanked
+    if address:
+        return True, evidence
+    return None, {'reason': 'acknowledgement_only', **evidence}
 
 
 # Tier 1: OpenAlex by DOI.
@@ -512,12 +542,12 @@ def verify_via_pdf(doi: str) -> tuple[Optional[bool], dict[str, Any]]:
         return None, {'reason': 'pdf_parse_failed', 'detail': str(e)[:200]}
 
     # Step 4: detection
-    match = detect_albaha_in_text(text)
-    if match:
-        return True, {
+    found, evidence = _find_printed_address(text)
+    if evidence:
+        return found, {
             'tier': 'pdf',
             'pdf_url': pdf_url[:300],
-            'matched_substring': match,
+            **evidence,
             'text_length': len(text),
         }
 
@@ -932,16 +962,12 @@ def verify_via_publisher_html(doi: str) -> tuple[Optional[bool], dict[str, Any]]
             tag.decompose()
 
     plain_text = soup.get_text(' ', strip=True)
-    match = detect_albaha_in_text(plain_text)
-    if match:
-        # Locate context around the match (±80 chars) for evidence
-        idx = plain_text.lower().find(match.lower())
-        context = plain_text[max(0, idx - 80):idx + len(match) + 80] if idx >= 0 else ''
-        return True, {
+    found, evidence = _find_printed_address(plain_text)
+    if evidence:
+        return found, {
             'tier': 'publisher_html',
             'strategy': 'fulltext',
-            'matched_substring': match,
-            'matched_context': context[:300],
+            **evidence,
             'url': final_url[:300],
         }
 
@@ -1190,6 +1216,9 @@ def verify_paper(
       authoritative FALSE, and never becomes a final FALSE on its own
       unless Phase A was silent (same "mediated DB being incomplete must
       never exclude a paper" rule as before).
+    ACKNOWLEDGEMENT ONLY — an official text names Al-Baha only in a thank-you
+      or funding sentence, and no tier is positive: pending-review, whatever
+      the negatives of the other tiers say.
 
     A single forced tier (--tier X) is run standalone (native verdict) for
     debugging one source.
@@ -1257,6 +1286,17 @@ def verify_paper(
             fb_positive.append((t, ev))
         elif v is False:                    # complete affiliations, no Al-Baha
             fb_negative.append((t, ev))
+
+    # Al-Baha is printed, but only in a thank-you or funding sentence, and no
+    # source shows it as an address: a person decides. A FALSE from any other
+    # tier does not exclude the paper; it is listed for the reviewer.
+    thanked = next((ev for ev in trail if ev.get('reason') == 'acknowledgement_only'), None)
+    if thanked and not fb_positive:
+        return _result(None, 'pending-review', 'none', {
+            **thanked,
+            'negative_evidence': [{'tier': t, 'reason': ev.get('reason')}
+                                  for t, ev in auth_negative + fb_negative],
+        }, trail)
 
     if auth_negative:
         t0, ev0 = auth_negative[0]

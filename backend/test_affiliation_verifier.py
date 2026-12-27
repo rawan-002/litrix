@@ -287,6 +287,112 @@ class VerifyPaperSupportingOverrideTests(unittest.TestCase):
         self.assertEqual(result['details']['confidence'], 'supporting_override')
 
 
+# PaperID 4797 and 5613, as printed.
+STUDENTSHIP = '...we would also like to thank the Albaha University for providing a studentship for...'
+SPONSORED = 'Funding Statement This research is a part of PhD programme sponsored by the Al Baha University...'
+ADDRESS = 'Faculty of Computing and Information, Al\u2011Baha University, Al\u2011Baha 65779, Saudi Arabia'
+
+
+class AcknowledgementOnlyTests(unittest.TestCase):
+    """r5: a thank-you or funding sentence is not an address."""
+
+    def _html(self, body, head=''):
+        page = MagicMock(status_code=200, url='https://publisher.test/x', headers={'Content-Type': 'text/html'},
+                         text=f'<html><head>{head}</head><body>{body}<p>{"filler text " * 60}</p></body></html>')
+        with patch('affiliation_verifier.requests.get', return_value=page):
+            return av.verify_via_publisher_html('10.1/x')
+
+    def _pdf(self, *pages):
+        unpaywall = MagicMock(status_code=200)
+        unpaywall.json.return_value = {'best_oa_location': {'url_for_pdf': 'https://publisher.test/x.pdf'}}
+        download = MagicMock(status_code=200, headers={'Content-Type': 'application/pdf'})
+        download.iter_content.return_value = [b'%PDF-1.7']
+        lib = MagicMock()
+        lib.PdfReader.return_value.pages = [MagicMock(**{'extract_text.return_value': p}) for p in pages]
+        with patch('affiliation_verifier.requests.get', side_effect=[unpaywall, download]), \
+                patch('affiliation_verifier._import_pdf_lib', return_value=lib):
+            return av.verify_via_pdf('10.1/x')
+
+    def _tiers(self):
+        return (('fulltext', lambda *t: self._html(''.join(f'<p>{x}</p>' for x in t))), ('pdf', lambda *t: self._pdf('\n'.join(t))))
+
+    def test_only_thanks_is_not_a_verdict(self):
+        for name, read in self._tiers():
+            for text in (STUDENTSHIP, SPONSORED):
+                with self.subTest(tier=name, text=text):
+                    verified, ev = read(text)
+                    self.assertIsNone(verified)
+                    self.assertEqual(ev['reason'], 'acknowledgement_only')
+                    self.assertIn(text[30:60], ev['matched_context'])
+
+    def test_an_address_after_or_before_the_thanks_still_counts(self):
+        for name, read in self._tiers():
+            for texts in ((STUDENTSHIP, 'Author details', ADDRESS), (ADDRESS, SPONSORED), (ADDRESS,)):
+                with self.subTest(tier=name, texts=texts):
+                    verified, ev = read(*texts)
+                    self.assertIs(verified, True)
+                    self.assertIn('Faculty of Computing', ev['matched_context'])
+                    self.assertEqual(ev['matched_substring'], 'al-baha univ')
+                    self.assertEqual(ev.get('acknowledgement_matches', 0), len(texts) > 1)
+
+    def test_context_is_right_when_normalizing_changes_the_length(self):
+        # Ligatures grow under NFKC, so positions must come from one text.
+        _, ev = self._pdf('\ufb03' * 200 + ' ' + ADDRESS)
+        self.assertIn('Al-Baha University, Al-Baha 65779', ev['matched_context'])
+
+    def test_no_match_is_unchanged(self):
+        self.assertEqual(self._html('<p>MIT</p>')[1]['reason'], 'no_structured_affiliation_data')
+        verified, ev = self._pdf('MIT')
+        self.assertIs(verified, False)
+        self.assertEqual(ev['reason'], 'pdf_no_albaha')
+
+    def test_meta_tag_address_wins_over_a_thanks_in_the_text(self):
+        verified, ev = self._html(f'<p>{STUDENTSHIP}</p>',
+                                  head=f'<meta name="citation_author_institution" content="{ADDRESS}">')
+        self.assertIs(verified, True)
+        self.assertEqual(ev['strategy'], 'meta_tag')
+
+    def _verify(self, mode='strict', doi='10.1/x', **tiers):
+        def fake(tier, _doi):
+            v, reason = tiers.get(tier, (None, 'nothing'))
+            return v, {'tier': tier, 'reason': reason}
+        with patch('affiliation_verifier._run_tier', side_effect=fake):
+            return av.verify_paper(paper_id=1, doi=doi, source='Scholar', mode=mode)
+
+    def test_no_other_tier_can_make_it_false(self):
+        thanks = (None, 'acknowledgement_only')
+        negatives = {
+            'pdf full-text miss': dict(publisher_html=thanks, pdf=(False, 'pdf_no_albaha')),
+            'publisher structured': dict(pdf=thanks, publisher_html=(False, 'structured_affiliation_no_albaha')),
+            'ieee structured': dict(publisher_html=thanks, ieee_browser=(False, 'no_albaha'), doi='10.1109/x'),
+            'openalex complete': dict(publisher_html=thanks, openalex=(False, 'no_albaha_complete_affiliations')),
+            'crossref complete': dict(pdf=thanks, crossref=(False, 'no_albaha_complete_affiliations')),
+            'nothing else': dict(publisher_html=thanks),
+        }
+        for name, tiers in negatives.items():
+            # Performance mode stops at the first official FALSE, so a later
+            # PDF is never read there; that is the mode's own rule.
+            for mode in ('strict',) if name == 'publisher structured' else ('strict', 'performance'):
+                with self.subTest(name, mode=mode):
+                    result = self._verify(mode=mode, **tiers)
+                    self.assertIsNone(result['verified'])
+                    self.assertEqual(result['verification_source'], 'pending-review')
+                    self.assertEqual(result['details']['reason'], 'acknowledgement_only')
+                    self.assertIsNone(result['details']['decision_basis'])
+                    self.assertEqual(len(result['details']['negative_evidence']), name != 'nothing else')
+
+    def test_a_real_address_in_a_later_tier_wins(self):
+        thanks = (None, 'acknowledgement_only')
+        for tier in ('pdf', 'openalex', 'crossref'):
+            with self.subTest(tier):
+                result = self._verify(publisher_html=thanks, **{tier: (True, None)})
+                self.assertIs(result['verified'], True)
+                self.assertEqual(result['verification_source'], tier)
+
+    def test_revision_is_raised_and_the_resume_version_is_not(self):
+        self.assertEqual((av.LOGIC_REVISION, av.VERIFIER_VERSION), ('3.0.0-r5', '3.0.0'))
+
+
 class LogicRevisionStampTests(unittest.TestCase):
     """logic_revision must be present in details for TRUE, FALSE, and None
     results, and must NEVER be referenced by the resume SQL."""
