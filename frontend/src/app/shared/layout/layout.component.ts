@@ -148,6 +148,11 @@ export class LayoutComponent implements OnInit {
       admin.push({ label: 'Roles & Permissions', icon: 'shield-check', route: '/admin/roles' });
     }
 
+    if (this.auth.hasPermission('view_all_researchers') ||
+        this.auth.hasPermission('view_dept_researchers')) {
+      admin.push({ label: 'Accreditation KPIs', icon: 'award', route: '/admin/kpis' });
+    }
+
     // For campaign managers and HoD-style read access.
     if (this.auth.hasPermission('manage_campaigns') ||
         this.auth.hasPermission('view_campaign_reports')) {

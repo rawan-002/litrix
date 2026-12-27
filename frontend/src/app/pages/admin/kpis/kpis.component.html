@@ -1,0 +1,245 @@
+<div class="max-w-6xl mx-auto px-4 py-8">
+  <div class="mb-6 flex flex-wrap items-end justify-between gap-4">
+    <div class="min-w-0">
+      <h1 class="text-xl font-semibold text-ink-900">Accreditation KPIs</h1>
+      <p class="text-sm text-ink-500 mt-1">Research indicators per department. Select a number to see the people or papers behind it.</p>
+    </div>
+    <div class="flex items-center gap-2">
+      <label for="kpi-year" class="text-sm text-ink-500">Year</label>
+      <select #yearSelect id="kpi-year" (change)="load(+yearSelect.value)" [disabled]="!years().length"
+              class="h-10 px-3 rounded-lg border border-ink-200 bg-white text-sm text-ink-900 focus:border-accent outline-none">
+        @for (y of years(); track y) {
+          <option [value]="y" [selected]="y === year()">{{ y }}</option>
+        }
+      </select>
+      <button type="button" (click)="exportExcel()" [disabled]="!data() || isEmpty() || exporting()"
+              class="h-10 px-4 rounded-lg bg-accent text-white text-sm font-medium hover:bg-accent-hover
+                     disabled:opacity-50 transition-colors">
+        {{ exporting() ? 'Exporting…' : 'Export to Excel' }}
+      </button>
+    </div>
+  </div>
+
+  @if (exportError()) {
+    <div role="alert" class="mb-4 bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm text-red-800">{{ exportError() }}</div>
+  }
+
+  @if (loading()) {
+    <div class="text-center py-16 text-sm text-ink-400" role="status">Loading…</div>
+  } @else if (error()) {
+    <div role="alert" class="flex flex-wrap items-center gap-3 bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm text-red-800">
+      {{ error() }}
+      <button type="button" (click)="load(year())" class="font-medium underline">Try again</button>
+    </div>
+  } @else if (data(); as d) {
+    @if (isEmpty()) {
+      <div class="bg-white rounded-2xl border border-ink-100 px-6 py-10 text-center text-sm text-ink-400">No departments yet.</div>
+    } @else {
+      @if (d.unknown_rank.length) {
+        <div class="mb-4 bg-amber-50 border border-amber-200 rounded-apple px-4 py-3 text-sm text-amber-900">
+          <p class="font-medium">Not counted because the academic rank is unknown ({{ d.unknown_rank.length }})</p>
+          <ul class="mt-1 space-y-0.5">
+            @for (p of d.unknown_rank; track p.user_id) {
+              <li class="break-words">{{ p.name }} · {{ p.rank || 'No rank' }}{{ p.departments.length ? ' · ' + p.departments.join(', ') : '' }}</li>
+            }
+          </ul>
+        </div>
+      }
+
+      <!-- Below xl: one card per department. -->
+      <ul class="xl:hidden grid md:grid-cols-2 gap-3">
+        @for (r of d.rows; track r.department_id) {
+          <li class="rounded-2xl border border-ink-100 p-4 min-w-0" [class]="r.department_id === null ? 'bg-ink-100' : 'bg-white'">
+            <h2 class="text-sm font-semibold text-ink-900 break-words">{{ r.name }}</h2>
+            <dl class="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+              <div><dt class="text-ink-500">Eligible faculty</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p09', text: count(r.eligible_faculty) }" /></dd></div>
+              <div><dt class="text-ink-500">Published</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p09', text: count(r.published) }" /></dd></div>
+              <div><dt class="text-ink-500">Papers</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p10', text: count(r.papers) }" /></dd></div>
+              <div><dt class="text-ink-500">Citations</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p11', text: count(r.citations) }" /></dd></div>
+            </dl>
+            <dl class="mt-3 pt-3 border-t border-ink-200 grid grid-cols-3 gap-3 text-xs">
+              <div><dt class="text-ink-500">KPI-P-09</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p09', text: percent(r.p09), strong: true, mark: true }" /></dd></div>
+              <div><dt class="text-ink-500">KPI-P-10</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p10', text: r.p10.toFixed(2), strong: true, mark: true }" /></dd></div>
+              <div><dt class="text-ink-500">KPI-P-11</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p11', text: r.p11.toFixed(2), strong: true }" /></dd></div>
+            </dl>
+          </li>
+        }
+      </ul>
+
+      <!-- From xl up: the table. -->
+      <div class="hidden xl:block bg-white rounded-2xl border border-ink-100 overflow-hidden">
+        <table class="w-full table-fixed text-sm">
+          <thead>
+            <tr class="border-b border-ink-100 text-right text-xs text-ink-500 align-bottom">
+              <th scope="col" class="px-4 py-3 font-medium text-left w-64">Department</th>
+              <th scope="col" class="px-3 py-3 font-medium">Eligible faculty</th>
+              <th scope="col" class="px-3 py-3 font-medium">Faculty who published</th>
+              <th scope="col" class="px-3 py-3 font-medium"><span class="block text-ink-900">KPI-P-09</span>Published %</th>
+              <th scope="col" class="px-3 py-3 font-medium">Papers</th>
+              <th scope="col" class="px-3 py-3 font-medium"><span class="block text-ink-900">KPI-P-10</span>Papers per faculty</th>
+              <th scope="col" class="px-3 py-3 font-medium">Citations</th>
+              <th scope="col" class="px-4 py-3 font-medium"><span class="block text-ink-900">KPI-P-11</span>Citations per faculty</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-ink-100">
+            @for (r of d.rows; track r.department_id) {
+              <tr class="text-right tabular-nums" [class.bg-ink-100]="r.department_id === null">
+                <th scope="row" class="px-4 py-3 text-left text-ink-900 break-words"
+                    [class]="r.department_id === null ? 'font-semibold' : 'font-medium'">{{ r.name }}</th>
+                <td class="px-3 py-3"><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p09', text: count(r.eligible_faculty) }" /></td>
+                <td class="px-3 py-3"><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p09', text: count(r.published) }" /></td>
+                <td class="px-3 py-3"><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p09', text: percent(r.p09), strong: true, mark: true }" /></td>
+                <td class="px-3 py-3"><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p10', text: count(r.papers) }" /></td>
+                <td class="px-3 py-3"><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p10', text: r.p10.toFixed(2), strong: true, mark: true }" /></td>
+                <td class="px-3 py-3"><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p11', text: count(r.citations) }" /></td>
+                <td class="px-4 py-3"><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p11', text: r.p11.toFixed(2), strong: true }" /></td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div class="mt-3 grid md:grid-cols-2 gap-3 text-sm">
+        @if (total(); as t) {
+          <div class="bg-white rounded-2xl border border-ink-100 p-4">
+            <div class="flex items-baseline justify-between gap-3">
+              <h2 class="font-medium text-ink-900">All official papers in {{ d.year }}</h2>
+              <ng-container *ngTemplateOutlet="number; context: { r: t, kind: 'all', text: count(t.all_official_papers), strong: true }" />
+            </div>
+            <p class="text-xs text-ink-500 mt-1">Includes papers of former members and of other ranks. This is not KPI-P-10.</p>
+          </div>
+        }
+        <div class="bg-white rounded-2xl border border-ink-100 p-4">
+          <h2 class="font-medium text-ink-900">KPI-PG-12 (students)</h2>
+          <p class="text-xs text-ink-500 mt-1">{{ d.pg12 }}</p>
+        </div>
+      </div>
+
+      <h2 class="text-base font-semibold text-ink-900 mt-8 mb-3">Last 5 years</h2>
+      <div class="grid xl:grid-cols-2 gap-3">
+        @for (m of metrics; track m.key) {
+          <section class="bg-white rounded-2xl border border-ink-100 p-4 min-w-0">
+            <h3 class="text-sm font-medium text-ink-900">{{ m.title }}</h3>
+            <ul class="mt-3 divide-y divide-ink-100">
+              @for (h of d.history; track h.department_id) {
+                <li class="py-2.5">
+                  <div class="text-xs break-words" [class]="h.department_id === null ? 'font-semibold text-ink-900' : 'text-ink-600'">{{ h.name }}</div>
+                  <dl class="mt-1 grid grid-cols-5 gap-1 tabular-nums">
+                    @for (v of h.values; track v.year) {
+                      <div>
+                        <dt class="text-[11px] text-ink-500">{{ v.year }}</dt>
+                        <dd class="text-[11px] tracking-tight sm:text-sm sm:tracking-normal text-ink-900 whitespace-nowrap">{{ historyText(v, m.key) }}</dd>
+                      </div>
+                    }
+                  </dl>
+                </li>
+              }
+            </ul>
+          </section>
+        }
+      </div>
+      @if (hasMarked()) {
+        <p class="text-xs text-ink-500 mt-2">* Includes people who are not in today's faculty list of this department.</p>
+      }
+
+      <section class="mt-8 bg-white rounded-2xl border border-ink-100 p-5">
+        <h2 class="text-base font-semibold text-ink-900">How this is calculated</h2>
+        <ul class="mt-3 list-disc pl-5 space-y-1.5 text-sm text-ink-600">
+          @for (line of d.how_calculated; track line) { <li>{{ line }}</li> }
+        </ul>
+      </section>
+    }
+  }
+</div>
+
+<ng-template #number let-r="r" let-kind="kind" let-text="text" let-strong="strong" let-mark="mark">
+  <button type="button" (click)="openList(kind, r)"
+          class="min-h-8 text-sm text-accent hover:underline tabular-nums" [class.font-semibold]="strong">{{ text }}{{ mark && r.published_outside_faculty > 0 ? '*' : '' }}</button>
+</ng-template>
+
+@if (open(); as o) {
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-ink-900/40 backdrop-blur-sm" (click)="closeList()">
+    <div role="dialog" aria-modal="true" aria-labelledby="kpi-list-title" (click)="$event.stopPropagation()"
+         class="bg-white rounded-2xl shadow-hover w-full max-w-4xl max-h-[90vh] flex flex-col">
+      <div class="flex items-start justify-between gap-3 p-5 border-b border-ink-100">
+        <div class="min-w-0 break-words">
+          <h2 id="kpi-list-title" class="text-lg font-semibold text-ink-900">{{ listTitle() }}</h2>
+          <p class="text-xs text-ink-500 mt-1">{{ o.row.name }}</p>
+        </div>
+        <button type="button" aria-label="Close" (click)="closeList()"
+                class="h-10 w-10 -m-2 shrink-0 text-ink-400 hover:text-ink-700 text-xl leading-none">×</button>
+      </div>
+
+      <div class="p-5 overflow-y-auto">
+        @if (listError()) {
+          <div role="alert" class="bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm text-red-800">{{ listError() }}
+            <button type="button" (click)="openList(o.kind, o.row)" class="ml-1 font-medium underline">Try again</button>
+          </div>
+        } @else if (!list()) {
+          <div class="text-center py-10 text-sm text-ink-400" role="status">Loading…</div>
+        } @else if (o.kind === 'p09') {
+          <div class="grid md:grid-cols-2 gap-6">
+            @for (g of peopleGroups(); track g.title) {
+              <section class="min-w-0">
+                <h3 class="text-sm font-semibold text-ink-900">{{ g.title }} ({{ g.people.length }})</h3>
+                <ul class="mt-2 divide-y divide-ink-100">
+                  @for (p of g.people; track p.user_id) {
+                    <li class="py-2 flex justify-between gap-3 text-sm">
+                      <div class="min-w-0 break-words">
+                        <div class="text-ink-900">{{ p.name }}</div>
+                        <div class="text-xs text-ink-500">{{ p.rank }}{{ p.departments.length ? ' · ' + p.departments.join(', ') : '' }}</div>
+                        @if (!p.in_faculty_list) {
+                          <div class="text-xs text-amber-800">* Not in today's faculty list of this department</div>
+                        }
+                      </div>
+                      @if (p.papers) {
+                        <span class="shrink-0 text-xs text-ink-500">{{ p.papers }} {{ p.papers === 1 ? 'paper' : 'papers' }}</span>
+                      }
+                    </li>
+                  } @empty {
+                    <li class="py-2 text-sm text-ink-400">Nobody</li>
+                  }
+                </ul>
+              </section>
+            }
+          </div>
+        } @else {
+          <p class="text-xs text-ink-500">
+            {{ count(papers().length) }} {{ papers().length === 1 ? 'paper' : 'papers' }}@if (o.kind === 'p11') {, {{ count(o.row.citations) }} citations}
+          </p>
+          <ul class="mt-2 divide-y divide-ink-100">
+            @for (p of papers().slice(0, shown()); track p.paper_id) {
+              <li class="py-3 flex justify-between gap-4 text-sm">
+                <div class="min-w-0 break-words">
+                  @if (p.link) {
+                    <a [href]="p.link" target="_blank" rel="noopener noreferrer" class="font-medium text-accent hover:underline" dir="auto">{{ p.title }}</a>
+                  } @else {
+                    <span class="font-medium text-ink-900" dir="auto">{{ p.title }}</span>
+                  }
+                  <div class="text-xs text-ink-600 mt-1">
+                    <span class="text-ink-500">College authors:</span>
+                    @for (a of p.authors; track $index) {
+                      {{ ' ' }}@if (a.litrix_id) {<a [routerLink]="['/profile', a.litrix_id]" class="hover:underline">{{ a.name }}</a>} @else {{{ a.name }}}{{ $last ? '' : ',' }}
+                    }
+                  </div>
+                  <div class="text-xs text-ink-500 mt-0.5"><span dir="auto">{{ p.journal || 'No journal name' }}</span> · {{ p.year || 'No year' }}{{ p.doi ? ' · DOI ' + p.doi : '' }}</div>
+                </div>
+                @if (o.kind === 'p11') {
+                  <div class="shrink-0 text-right"><div class="font-semibold text-ink-900 tabular-nums">{{ count(p.citations) }}</div><div class="text-[11px] text-ink-500">citations</div></div>
+                }
+              </li>
+            } @empty {
+              <li class="py-8 text-center text-sm text-ink-400">No papers for this number.</li>
+            }
+          </ul>
+          @if (papers().length > shown()) {
+            <button type="button" (click)="showMore()"
+                    class="mt-3 w-full h-10 rounded-lg border border-ink-200 text-sm text-ink-700 hover:bg-ink-50">
+              Show more ({{ papers().length - shown() }} left)
+            </button>
+          }
+        }
+      </div>
+    </div>
+  </div>
+}

@@ -20,6 +20,9 @@ from rest_framework import decorators, response
 from rest_framework.permissions import AllowAny
 
 import academic_rank
+
+from . import kpi_queries
+from .kpi_queries import AFFILIATION_VERIFIED_SQL, CITES_EXPR, NOT_RETRACTED_SQL
 from .network_views import _display_name_expr
 from .paper_enrichment import EXPORT_HEADERS, export_cells, fetch_paper_enrichment
 from .researcher_views import _normalize_interests
@@ -64,67 +67,11 @@ def _resolve_tenant_or_404(tenant_slug):
 # lifetime archive. To add a year later, append here and redeploy.
 DASHBOARD_YEARS = (2025, 2026)
 
-# Retracted papers must never count toward metrics (NCAAA/ABET/Scimago all
-# exclude them). We match on title because the scrapers don't populate a
-# flag consistently — Scholar uses "[retracted]", Scopus "RETRACTED:",
-# retraction notes start with "Retraction note:". Embed NOT_RETRACTED_SQL
-# in any WHERE clause.
-RETRACTION_PATTERNS = (
-    "rp.\"Title\" ILIKE 'RETRACTED:%%'",
-    "rp.\"Title\" ILIKE 'RETRACTED %%'",
-    "rp.\"Title\" ILIKE '[retracted]%%'",
-    "rp.\"Title\" ILIKE 'Retraction Note%%'",
-    "rp.\"Title\" ILIKE 'Retraction note%%'",
-    "rp.\"Title\" ILIKE 'Withdrawn:%%'",
-)
-# 2026-12-09: also folds in the non-paper-record exclusion (committee/
-# editorial-board/call-for-papers/etc., see
-# reports/non_paper_scholar_records_audit_2026-12-09.sql) -- same
-# "don't count this row at all" category as a retraction, so every
-# existing NOT_RETRACTED_SQL call site picks it up with no site-level
-# change needed.
-NOT_RETRACTED_SQL = "(NOT (" + " OR ".join(RETRACTION_PATTERNS) + ') AND rp."ExcludedReason" IS NULL)'
-
-
-# Excludes papers definitively verified as NOT-Al-Baha (set by
-# affiliation_verifier.py). Decision matrix:
-#   TRUE  → include (confirmed Al-Baha)
-#   NULL  → EXCLUDE (unverified = UNKNOWN, not proof of Al-Baha)
-#   FALSE → exclude (confirmed authored elsewhere)
-# Policy (2026-08-02): NULL is no longer counted as Al-Baha. Counting unverified
-# papers inflated the institution's numbers without evidence (not defensible for
-# an accreditation body). The public figures are now confirmed-only; the ~389
-# unverified papers are a data-quality backlog surfaced separately, not folded
-# into the headline. See analytics/stats.py::verified_affil_clause for the rule.
-AFFILIATION_VERIFIED_SQL = '(rp."AffiliationVerified" = TRUE)'
-
-
-# A journal-venue paper (refereed journal article), as opposed to a
-# conference/book/preprint record -- for metrics that are specifically
-# about journal articles (e.g. KPI-P-11, see _compute_kpis()). Paper-level
-# VenueType wins; Journals.VenueType is the fallback; NULL is
-# journal-eligible. Same convention as v_department_stats's journal_papers
-# column (20261205b_department_attribution_year_rule.sql) and exports.py's
-# _JELIG; requires a "Journals" j join aliased exactly "j". %% -> % once
-# this runs through execute()'s own %-param substitution.
-JOURNAL_VENUE_SQL = (
-    '(COALESCE(rp."VenueType", j."VenueType") IS NULL'
-    ' OR (COALESCE(rp."VenueType", j."VenueType") NOT ILIKE \'Conference%%\''
-    ' AND COALESCE(rp."VenueType", j."VenueType") NOT IN (\'Book\', \'BookChapter\', \'Preprint\')))'
-)
-
-
 # Compute h-index live from the paper × citations data rather than trust the
 # stale Researcher.H_Index column. Definition: a researcher has h-index h if
 # h of their papers each have >= h citations. We rank papers per author by
 # citations DESC and take MAX(rank) where cites >= rank. Returns ("UserID",
 # h_index); researchers with no attributed papers drop out (COALESCE downstream).
-CITES_EXPR = (
-    'COALESCE('
-    '(rp."RawData_Log"->\'cited_by\'->>\'value\')::int,'
-    '(rp."RawData_Log"->>\'cited_by_count\')::int,'
-    '0)'
-)
 H_INDEX_PER_USER_SQL = f'''
     SELECT "UserID", COALESCE(MAX(rnk), 0)::int AS h_index
     FROM (
@@ -960,10 +907,10 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
 def _compute_kpis(tenant_id, year, department_id=None):
     """Pure computation behind kpis() (below) - the SAME query/result shape
     reused by the AI chat's get_public_institution_totals tool (see
-    ai_tools.py) and by tools/kpi_report.py's --year department breakdown
-    (which calls this once per department plus once with department_id=None
-    for the college total), so every caller reports identical numbers from
-    one definition, never independently-maintained copies. Takes an already-
+    ai_tools.py). The queries and the counting are in kpi_queries.py, which
+    the Accreditation KPIs page (kpi_views.py) and tools/kpi_report.py also
+    use, so every caller reports identical numbers from one definition,
+    never independently-maintained copies. Takes an already-
     resolved tenant_id/department_id (int or None), never request params
     directly, so callers that aren't HTTP views (the chat tool, the report
     script) don't need to fake a request.
@@ -1009,154 +956,22 @@ def _compute_kpis(tenant_id, year, department_id=None):
     reads these) -- only their values/definitions are corrected, and new
     fields are added alongside, never removed.
     """
-    # Two filters, not one: `dept_filter_people` restricts the eligible-
-    # faculty roster (current Works_In membership - unaffected by the
-    # paper-year rule). `dept_filter_papers` restricts anything that counts
-    # a PAPER toward a department (published_count/pubs_in_year/the journal
-    # citations CTE) - these are COUNTING sites, so they filter on the
-    # paper's ATTRIBUTED department (department_for_paper()), same rule as
-    # v_department_stats. This module is AllowAny with no permission
-    # concept, so there is no "access" site here at all.
-    dept_filter_people = ""
-    dept_filter_papers = ""
-    dept_params: list = []
-    if department_id:
-        dept_filter_people = ' AND w."DepartmentID" = %s'
-        dept_filter_papers = ' AND department_for_paper(w."DepartmentID", rp."PubYear") = %s'
-        dept_params = [department_id]
-
-    eligible_sql, eligible_keys = academic_rank.eligible_rank_sql('r."AcademicRank"')
-    excluded_sql, excluded_keys = academic_rank.excluded_rank_sql('r."AcademicRank"')
-
     with connection.cursor() as cur:
-        # Tenant-wide eligible faculty (current Works_In row, active,
-        # eligible rank) -- deliberately NOT dept-restricted. Which
-        # department a given PAPER counts toward is department_for_paper()'s
-        # job (dept_filter_papers below, applied against THAT author's own
-        # current Works_In row) -- the same dept-attribution convention
-        # already used everywhere else (20261205b migration): an author
-        # currently in department X can still have an old paper redirect to
-        # X's predecessor department. Restricting this set by department_id
-        # up front would silently drop exactly that redirect case.
-        cur.execute(f'''
-            SELECT u."UserID"
-            FROM "Users" u
-            JOIN "Researcher" r ON r."UserID" = u."UserID"
-            JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
-            WHERE u."UserType" = 'Researcher' AND u."TenantID" = %s
-              AND u."IsActive" = TRUE
-              AND {eligible_sql}
-        ''', [tenant_id, eligible_keys])
-        eligible_user_ids = [r[0] for r in cur.fetchall()]
-
-        # Eligible-faculty HEADCOUNT, dept-scoped by CURRENT Works_In
-        # membership if a department filter was given -- the denominator
-        # for every KPI below (rule 1: "a current Works_In row", i.e. who
-        # works here today, not which department their old papers redirect
-        # to).
-        cur.execute(f'''
-            SELECT COUNT(DISTINCT u."UserID")
-            FROM "Users" u
-            JOIN "Researcher" r ON r."UserID" = u."UserID"
-            JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
-            WHERE u."UserType" = 'Researcher' AND u."TenantID" = %s
-              AND u."IsActive" = TRUE
-              AND {eligible_sql}{dept_filter_people}
-        ''', [tenant_id, eligible_keys] + dept_params)
-        total_faculty = cur.fetchone()[0] or 0
-
-        # Faculty in scope (same dept-scoping as the headcount above) whose
-        # rank is neither eligible nor explicitly excluded (empty/
-        # unrecognized) -- never silently folded into total_faculty either
-        # way; reported as a warning.
-        cur.execute(f'''
-            SELECT u."UserID",
-                   COALESCE(u."FullName_Ar", u."FirstName" || ' ' || u."LastName"),
-                   r."AcademicRank"
-            FROM "Users" u
-            JOIN "Researcher" r ON r."UserID" = u."UserID"
-            JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
-            WHERE u."UserType" = 'Researcher' AND u."TenantID" = %s
-              AND u."IsActive" = TRUE
-              AND NOT {eligible_sql} AND NOT {excluded_sql}{dept_filter_people}
-        ''', [tenant_id, eligible_keys, excluded_keys] + dept_params)
-        unknown_rank_faculty = [
-            {'user_id': r[0], 'name': r[1], 'academic_rank': r[2]}
-            for r in cur.fetchall()
-        ]
-
-        if not eligible_user_ids:
-            published_count = 0
-            pubs_in_year = 0
-            journal_papers_all = 0
-            journal_citations_all = 0
-            journal_citations_this_year = 0
-            journal_papers_this_year = 0
-        else:
-            # KPI-P-09 numerator: eligible faculty with >=1 official paper
-            # in `year` attributed to this dept.
-            cur.execute(f'''
-                SELECT COUNT(DISTINCT a."UserID")
-                FROM "Authors" a
-                JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
-                JOIN "Works_In" w ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
-                WHERE a."UserID" = ANY(%s)
-                  AND rp."PubYear" = %s
-                  AND rp."TenantID" = %s
-                  AND {NOT_RETRACTED_SQL}
-                  AND {AFFILIATION_VERIFIED_SQL}{dept_filter_papers}
-            ''', [eligible_user_ids, year, tenant_id] + dept_params)
-            published_count = cur.fetchone()[0] or 0
-
-            # KPI-P-10 numerator: distinct official papers in `year` with
-            # >=1 eligible-faculty author attributed to this dept.
-            cur.execute(f'''
-                SELECT COUNT(DISTINCT rp."PaperID")
-                FROM "ResearchPaper" rp
-                JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-                JOIN "Works_In" w ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
-                WHERE a."UserID" = ANY(%s)
-                  AND rp."PubYear" = %s
-                  AND rp."TenantID" = %s{dept_filter_papers}
-                  AND {NOT_RETRACTED_SQL}
-                  AND {AFFILIATION_VERIFIED_SQL}
-            ''', [eligible_user_ids, year, tenant_id] + dept_params)
-            pubs_in_year = cur.fetchone()[0] or 0
-
-            # KPI-P-11: distinct official JOURNAL-venue papers by eligible
-            # faculty, all years as of today. The CTE collapses (paper ×
-            # author) duplicates so a paper co-authored by several eligible
-            # faculty in the same dept still counts once.
-            cur.execute(f'''
-                WITH distinct_journal_papers AS (
-                    SELECT DISTINCT rp."PaperID", rp."PubYear", {CITES_EXPR} AS cites
-                    FROM "ResearchPaper" rp
-                    JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-                    JOIN "Works_In" w ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
-                    LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-                    WHERE a."UserID" = ANY(%s)
-                      AND rp."TenantID" = %s{dept_filter_papers}
-                      AND {NOT_RETRACTED_SQL}
-                      AND {AFFILIATION_VERIFIED_SQL}
-                      AND {JOURNAL_VENUE_SQL}
-                )
-                SELECT
-                    COUNT(*),
-                    COALESCE(SUM(cites), 0),
-                    COALESCE(SUM(cites) FILTER (WHERE "PubYear" = %s), 0),
-                    COUNT(*) FILTER (WHERE "PubYear" = %s)
-                FROM distinct_journal_papers
-            ''', [eligible_user_ids, tenant_id] + dept_params + [year, year])
-            row = cur.fetchone()
-            journal_papers_all = row[0] or 0
-            journal_citations_all = row[1] or 0
-            journal_citations_this_year = row[2] or 0
-            journal_papers_this_year = row[3] or 0
-
-    kpi_p09 = (published_count / total_faculty * 100)        if total_faculty > 0 else 0
-    kpi_p10 = (pubs_in_year / total_faculty)                 if total_faculty > 0 else 0
-    kpi_p11 = (journal_citations_all / total_faculty)        if total_faculty > 0 else 0
-    citations_per_paper = (journal_citations_all / journal_papers_all) if journal_papers_all > 0 else 0
+        members = kpi_queries.fetch_members(cur, tenant_id)
+        rows = kpi_queries.fetch_official_rows(cur, tenant_id, kpi_queries.eligible_ids(members))
+        pop = kpi_queries.population(members, rows, year, department_id)
+        names = {}
+        if pop.unknown_rank:
+            cur.execute('''
+                SELECT "UserID", COALESCE("FullName_Ar", "FirstName" || ' ' || "LastName")
+                FROM "Users" WHERE "UserID" = ANY(%s)
+            ''', [[m.user_id for m in pop.unknown_rank]])
+            names = dict(cur.fetchall())
+    unknown_rank_faculty = [
+        {'user_id': m.user_id, 'name': names.get(m.user_id), 'academic_rank': m.rank}
+        for m in pop.unknown_rank
+    ]
+    n = kpi_queries.figures(pop, year)
 
     return {
         'year': year,
@@ -1164,25 +979,25 @@ def _compute_kpis(tenant_id, year, department_id=None):
         'unknown_rank_faculty_count': len(unknown_rank_faculty),
         'unknown_rank_faculty': unknown_rank_faculty,
         'kpi_13_percent_faculty_published': {
-            'value': round(kpi_p09, 1),
-            'published_count': published_count,
-            'total_faculty': total_faculty,
+            'value': n['p09'],
+            'published_count': n['published'],
+            'total_faculty': n['eligible_faculty'],
             'label': '% Faculty Published',
         },
         'kpi_14_avg_publications_per_faculty': {
-            'value': round(kpi_p10, 2),
-            'total_publications': pubs_in_year,
-            'total_faculty': total_faculty,
+            'value': n['p10'],
+            'total_publications': n['papers'],
+            'total_faculty': n['eligible_faculty'],
             'label': 'Avg Publications/Faculty',
         },
         'kpi_15_avg_citations_per_publication': {
-            'value': round(kpi_p11, 2),
-            'total_citations': journal_citations_all,
-            'total_publications': journal_papers_all,
-            'total_faculty': total_faculty,
-            'citations_this_year': journal_citations_this_year,
-            'publications_this_year': journal_papers_this_year,
-            'citations_per_paper': round(citations_per_paper, 2),
+            'value': n['p11'],
+            'total_citations': n['citations'],
+            'total_publications': n['journal_papers'],
+            'total_faculty': n['eligible_faculty'],
+            'citations_this_year': n['citations_this_year'],
+            'publications_this_year': n['journal_papers_this_year'],
+            'citations_per_paper': n['citations_per_paper'],
             'label': 'Avg Citations/Faculty Member (journal papers)',
         },
     }

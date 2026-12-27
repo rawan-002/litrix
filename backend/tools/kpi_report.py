@@ -6,15 +6,9 @@ Associate Professor/Assistant Professor only, Arabic or English spelling;
 Lecturer/Teaching Assistant explicitly excluded; an unrecognized rank is
 excluded too and reported, never silently counted).
 
-The KPI SQL itself is re-expressed here in raw psycopg2 rather than
-imported from analytics.public_views, because that module is Django-only
-(django.db.connection, needs the app registry/settings loaded) while this
-script follows the same standalone psycopg2 + litrix_db.db() architecture
-as every other backend/ and backend/tools/ script (see CLAUDE.md's
-two-write-path note). Every formula/filter below (NOT_RETRACTED_SQL,
-AFFILIATION_VERIFIED_SQL, JOURNAL_VENUE_SQL, CITES_EXPR, and the
-published_count/pubs_in_year/distinct_journal_papers queries) is kept
-byte-for-byte equivalent to _compute_kpis() -- if one changes, change both.
+The numbers come from analytics/kpi_queries.py, the same functions as the
+public dashboard and the Accreditation KPIs page. That module needs no
+Django, so this script stays a standalone psycopg2 tool.
 
 NO WRITES anywhere. Read-only.
 
@@ -75,35 +69,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from litrix_db import setup_utf8_stdout, require_explicit_local, db  # noqa: E402
 import academic_rank  # noqa: E402
+from analytics import kpi_queries  # noqa: E402  (pure, no Django)
 from analytics.display_name import resolve_display_name  # noqa: E402  (pure, no Django)
+from analytics.kpi_queries import (  # noqa: E402
+    AFFILIATION_VERIFIED_SQL, CITES_EXPR, JOURNAL_VENUE_SQL, NOT_RETRACTED_SQL,
+)
 
 setup_utf8_stdout()
-
-# Kept byte-for-byte equivalent to analytics/public_views.py's own
-# NOT_RETRACTED_SQL/AFFILIATION_VERIFIED_SQL/JOURNAL_VENUE_SQL/CITES_EXPR --
-# see that module for the rationale behind each. %% -> % once this runs
-# through execute()'s own %-param substitution.
-RETRACTION_PATTERNS = (
-    "rp.\"Title\" ILIKE 'RETRACTED:%%'",
-    "rp.\"Title\" ILIKE 'RETRACTED %%'",
-    "rp.\"Title\" ILIKE '[retracted]%%'",
-    "rp.\"Title\" ILIKE 'Retraction Note%%'",
-    "rp.\"Title\" ILIKE 'Retraction note%%'",
-    "rp.\"Title\" ILIKE 'Withdrawn:%%'",
-)
-NOT_RETRACTED_SQL = "(NOT (" + " OR ".join(RETRACTION_PATTERNS) + ') AND rp."ExcludedReason" IS NULL)'
-AFFILIATION_VERIFIED_SQL = '(rp."AffiliationVerified" = TRUE)'
-JOURNAL_VENUE_SQL = (
-    '(COALESCE(rp."VenueType", j."VenueType") IS NULL'
-    ' OR (COALESCE(rp."VenueType", j."VenueType") NOT ILIKE \'Conference%%\''
-    ' AND COALESCE(rp."VenueType", j."VenueType") NOT IN (\'Book\', \'BookChapter\', \'Preprint\')))'
-)
-CITES_EXPR = (
-    'COALESCE('
-    '(rp."RawData_Log"->\'cited_by\'->>\'value\')::int,'
-    '(rp."RawData_Log"->>\'cited_by_count\')::int,'
-    '0)'
-)
 
 SUMMARY_FIELDS = [
     'DepartmentID', 'DepartmentName', 'EligibleFaculty', 'PublishedFaculty',
@@ -146,18 +118,8 @@ def fetch_tenant_wide_eligible_user_ids(conn, tenant_id):
     query below) decides which department a given PAPER counts toward, and
     that can differ from an author's own current department (the year-
     rule redirect)."""
-    eligible_sql, eligible_keys = academic_rank.eligible_rank_sql('r."AcademicRank"')
     with conn.cursor() as cur:
-        cur.execute(f'''
-            SELECT u."UserID"
-            FROM "Users" u
-            JOIN "Researcher" r ON r."UserID" = u."UserID"
-            JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
-            WHERE u."UserType" = 'Researcher' AND u."TenantID" = %s
-              AND u."IsActive" = TRUE
-              AND {eligible_sql}
-        ''', [tenant_id, eligible_keys])
-        return [r[0] for r in cur.fetchall()]
+        return kpi_queries.eligible_ids(kpi_queries.fetch_members(cur, tenant_id))
 
 
 def display_name(user_id, scholar_name, first_name, last_name, email):
@@ -220,74 +182,17 @@ def fetch_unknown_rank_faculty(conn, tenant_id, department_id):
 
 def compute_department_kpi_counts(conn, tenant_id, eligible_user_ids, department_id, year):
     """published_count (P-09 numerator), pubs_in_year (P-10 numerator),
-    and the P-11 journal-paper population -- see module docstring; kept in
-    lockstep with _compute_kpis()'s own queries."""
-    if not eligible_user_ids:
-        return {
-            'published_count': 0, 'pubs_in_year': 0, 'journal_papers_all': 0,
-            'journal_citations_all': 0, 'journal_citations_this_year': 0,
-            'journal_papers_this_year': 0,
-        }
-
-    dept_filter_papers = ' AND department_for_paper(w."DepartmentID", rp."PubYear") = %s' if department_id else ''
-    dept_params = [department_id] if department_id else []
-
+    and the P-11 journal-paper population, counted by kpi_queries."""
     with conn.cursor() as cur:
-        cur.execute(f'''
-            SELECT COUNT(DISTINCT a."UserID")
-            FROM "Authors" a
-            JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
-            JOIN "Works_In" w ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
-            WHERE a."UserID" = ANY(%s)
-              AND rp."PubYear" = %s
-              AND rp."TenantID" = %s
-              AND {NOT_RETRACTED_SQL}
-              AND {AFFILIATION_VERIFIED_SQL}{dept_filter_papers}
-        ''', [eligible_user_ids, year, tenant_id] + dept_params)
-        published_count = cur.fetchone()[0] or 0
-
-        cur.execute(f'''
-            SELECT COUNT(DISTINCT rp."PaperID")
-            FROM "ResearchPaper" rp
-            JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-            JOIN "Works_In" w ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
-            WHERE a."UserID" = ANY(%s)
-              AND rp."PubYear" = %s
-              AND rp."TenantID" = %s{dept_filter_papers}
-              AND {NOT_RETRACTED_SQL}
-              AND {AFFILIATION_VERIFIED_SQL}
-        ''', [eligible_user_ids, year, tenant_id] + dept_params)
-        pubs_in_year = cur.fetchone()[0] or 0
-
-        cur.execute(f'''
-            WITH distinct_journal_papers AS (
-                SELECT DISTINCT rp."PaperID", rp."PubYear", {CITES_EXPR} AS cites
-                FROM "ResearchPaper" rp
-                JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-                JOIN "Works_In" w ON w."UserID" = a."UserID" AND w."IsCurrentPosition" = TRUE
-                LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
-                WHERE a."UserID" = ANY(%s)
-                  AND rp."TenantID" = %s{dept_filter_papers}
-                  AND {NOT_RETRACTED_SQL}
-                  AND {AFFILIATION_VERIFIED_SQL}
-                  AND {JOURNAL_VENUE_SQL}
-            )
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(cites), 0),
-                COALESCE(SUM(cites) FILTER (WHERE "PubYear" = %s), 0),
-                COUNT(*) FILTER (WHERE "PubYear" = %s)
-            FROM distinct_journal_papers
-        ''', [eligible_user_ids, tenant_id] + dept_params + [year, year])
-        row = cur.fetchone()
-
+        rows = kpi_queries.fetch_official_rows(cur, tenant_id, eligible_user_ids)
+    n = kpi_queries.figures(kpi_queries.population([], rows, year, department_id), year)
     return {
-        'published_count': published_count,
-        'pubs_in_year': pubs_in_year,
-        'journal_papers_all': row[0] or 0,
-        'journal_citations_all': row[1] or 0,
-        'journal_citations_this_year': row[2] or 0,
-        'journal_papers_this_year': row[3] or 0,
+        'published_count': n['published'],
+        'pubs_in_year': n['papers'],
+        'journal_papers_all': n['journal_papers'],
+        'journal_citations_all': n['citations'],
+        'journal_citations_this_year': n['citations_this_year'],
+        'journal_papers_this_year': n['journal_papers_this_year'],
     }
 
 

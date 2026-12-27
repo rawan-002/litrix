@@ -201,6 +201,14 @@ export const routes: Routes = [
           import('./pages/admin/roles/roles.component').then((m) => m.RolesComponent),
         canActivate: [permissionGuard('manage_roles')],
       },
+      // Accreditation KPIs. A head of department gets only the own department
+      // from the API.
+      {
+        path: 'admin/kpis',
+        loadComponent: () =>
+          import('./pages/admin/kpis/kpis.component').then((m) => m.KpisComponent),
+        canActivate: [permissionGuard('view_all_researchers', 'view_dept_researchers')],
+      },
       {
         // Visible to anyone who can manage campaigns or view reports.
         path: 'admin/research-reports',

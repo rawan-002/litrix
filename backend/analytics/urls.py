@@ -32,7 +32,7 @@ from .views import (
 )
 from . import (
     campaign_views, my_reports_views, reconciliation_views,
-    network_views, public_views, ai_views, duplicate_merge_views,
+    network_views, public_views, ai_views, duplicate_merge_views, kpi_views,
 )
 
 router = DefaultRouter()
@@ -141,6 +141,11 @@ urlpatterns = [
     path('duplicates/approvals/<int:approval_id>/execute/',
          duplicate_merge_views.execute_merge,
          name='duplicates-approval-execute'),
+
+    # ---- Accreditation KPIs (read-only, view_all/view_dept_researchers) ----
+    path('accreditation-kpis/', kpi_views.summary, name='accreditation-kpis'),
+    path('accreditation-kpis/list/', kpi_views.evidence, name='accreditation-kpis-list'),
+    path('accreditation-kpis/export/', kpi_views.export_excel, name='accreditation-kpis-export'),
 
     # ---- PUBLIC DASHBOARD (no auth, read-only for supervisor) ----
     # See public_views.py for the security stance + endpoint contract.
