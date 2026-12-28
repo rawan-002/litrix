@@ -36,7 +36,7 @@ from wos_export import (
     NEW_PAPER_COLUMNS, REQUIRED_COLUMNS, WosExportError, badge_names, find_author, newest_records, read_export,
     record_url,
 )
-from wos_service import new_papers, stored_papers
+from wos_service import address_unit, new_papers, stored_papers
 
 STORED, READY, REVIEW, SKIPPED = GROUPS = ('stored', 'ready', 'review', 'skipped')
 SCRIPT = 'admin/wos-import'
@@ -150,8 +150,8 @@ def _works_from_export(record):
 class _Members:
     """The members of the tenant and how they are found among the printed authors.
 
-    Whether an address is this college's is not judged: author_evidence.py cannot read
-    the abbreviations of Web of Science ("Fac Comp & Informat"). The page shows it."""
+    A member who is found by the name alone is not suggested when each Al-Baha address
+    of that author clearly names another college (address_unit.py)."""
 
     def __init__(self, conn, tenant_id, users):
         self.users, self.everyone = users, list(users.values())
@@ -161,9 +161,10 @@ class _Members:
             self.litrix_ids = dict(cur.fetchall())
 
     def find(self, record):
-        """(proven, unsure): {UserID: (author, basis)} and {UserID: (author, reason)}."""
+        """(proven, unsure, elsewhere): {UserID: (author, basis)}, {UserID: (author, reason)}
+        and {UserID: author} for namesakes of members at another college."""
         found, issues = stored_papers.match_members(record, self.everyone, set())
-        proven, unsure = {}, {}
+        proven, unsure, elsewhere = {}, {}, {}
         for uid, (author, basis) in found.items():
             user = self.users[uid]
             orcids = {matcher._normalize_orcid(o) for o in author.orcids} - {''}
@@ -174,7 +175,7 @@ class _Members:
             elif self._other_researcher_id(user, author):
                 unsure[uid] = author, 'researcher_id_differs'
             elif stored_papers.middle_initial_conflict(author.name, user):      # None: one side has no middle name
-                unsure[uid] = author, 'middle_initial_differs'
+                unsure[uid] = author, author_linking.MIDDLE_INITIAL
             else:
                 proven[uid] = author, basis
         by_name = {a.name: a for a in record.authors}
@@ -194,14 +195,17 @@ class _Members:
         for user in self.everyone:
             uid = user['UserID']
             same = [] if uid in proven or uid in unsure else [a for a in possible if stored_papers._has_name_of(a, user)]
-            if not same:
+            here = [a for a in same if not address_unit.all_other([x for x in a.addresses if _is_albaha(x)])]
+            if same and not here:
+                elsewhere[uid] = same[0]
+            if not here:
                 continue
-            decision = author_linking.decide(None, user, assess([_evidence_author(a) for a in same], user, self.patterns))
+            decision = author_linking.decide(None, user, assess([_evidence_author(a) for a in here], user, self.patterns))
             if decision.action == author_linking.REVIEW:
                 author = by_name[decision.author['name']]
                 unsure[uid] = author, ('researcher_id_differs' if self._other_researcher_id(user, author)
                                        else decision.reason)
-        return proven, unsure
+        return proven, unsure, elsewhere
 
     @staticmethod
     def _other_researcher_id(user, author):
@@ -305,6 +309,9 @@ class Preview:
         paper, adds, notes = self._paper(pid), [], []
         report = next(r for r in self._reports(pid))
         row, date = self.records_to_write.get(pid), self.dates_to_write.get(pid)
+        if have and have[0] == record.wos_id and have[4] and record.export_date and have[4] > record.export_date:
+            row = date = None
+            notes.append('Litrix already has a newer export of this record.')
         if row:
             known = {m['user_id'] for m in have[3]} if have else set()
             if not have:
@@ -365,7 +372,12 @@ class Preview:
         if not albaha:
             return self._skipped('no_albaha_address', 'No author has a printed Al-Baha University address.')
         shown = [{'name': a.name, 'addresses': [x for x in a.addresses if _is_albaha(x)]} for a in albaha[:3]]
-        proven, unsure = self.members.find(record)
+        proven, unsure, elsewhere = self.members.find(record)
+        if not proven and not unsure and elsewhere:
+            return self._skipped(
+                'other_college', "The name is like a member's, but the printed address is another college.",
+                members=[self.members.line(uid, author, 'name') for uid, author in sorted(elsewhere.items())],
+                albahaAuthors=shown)
         if not proven and not unsure:
             return self._skipped('no_member', 'No college member was found among the authors.', albahaAuthors=shown)
         if should_auto_exclude_preprint(record.doi, record.source):

@@ -33,6 +33,7 @@ from openpyxl import load_workbook  # noqa: E402
 import author_linking  # noqa: E402
 from wos_export import NEW_PAPER_COLUMNS  # noqa: E402
 from wos_service import new_papers, upload  # noqa: E402
+from wos_service.address_unit import unit_of  # noqa: E402
 from wos_xls import ALBAHA, ELSEWHERE, HEADER, export, record  # noqa: E402
 
 TENANT, OTHER_TENANT = 9908001, 9908002
@@ -166,6 +167,49 @@ class GroupTests(PageTest):
     def test_a_namesake_somewhere_else_is_nobody(self):
         item = self.one(4, 'Namesake in Oslo writes about snow', {'Qahtanel, Omar': ELSEWHERE, 'Berg, Ola': ALBAHA})
         self.assertEqual((item['group'], self.codes(item)), ('skipped', ['no_member']))
+
+    def test_unit_of_an_abbreviated_address(self):
+        for expected, units in {
+            'other': ('Fac Med', 'Coll Sci, Dept Chem', 'Dept Phys', 'Sch Engn', 'Fac Appl Med Sci', 'Internal Med Dept',
+                      'Internal Med', 'Fac Educ', 'Coll Business Adm', 'Fac Sci & Arts Baljurashi', 'Appl Coll, Dept Nutr',
+                      'Fac Nursing', 'Fac Med, Dept Med Genet', 'Faculty of Medicine, Department of Surgery'),
+            'ours': ('Dept Comp Sci', 'Fac Comp & Informat', 'Fac Sci & Arts, Dept Comp Sci', 'FCSIT', 'Fac CSIT', 'Coll CS & IT',
+                     'Dept Informat Technol', 'Dept Software Engn', 'Dept Cyber Secur', 'Syst & Networks Dept',
+                     'Fac Engn, Dept Comp Engn', 'Fac Med, Dept Hlth Informat', 'Dept AI', 'Department of Computer Science'),
+            'unclear': ('Al Aqiq', 'POB 1988', 'Appl Coll', 'Dept Qwerty', 'Fac Sci, Dept Cmp Sci', 'Vice Deanship Dev'),
+        }.items():
+            for unit in units:
+                for university in ('Al Baha Univ', 'AI Baha Univ'):
+                    self.assertEqual(unit_of(f'{university}, {unit}, Al Baha 65779, Saudi Arabia'), expected, unit)
+        self.assertEqual(unit_of('Al Baha Univ, Al Baha, Saudi Arabia'), 'unclear')
+
+    def test_a_namesake_from_another_college_is_not_suggested(self):
+        name, med = 'Qahtanel, Omar', 'Al Baha Univ, Fac Med, Al Baha, Saudi Arabia'
+        item = self.one(100, 'Heart valves of invented patients', {name: med, 'Berg, Ola': ELSEWHERE})
+        self.assertEqual((item['group'], self.codes(item), item['selectable']), ('skipped', ['other_college'], False))
+        self.assertEqual(item['reasons'][0]['text'], "The name is like a member's, but the printed address is another college.")
+        self.assertEqual([(m['name'], m['printedName'], m['addresses']) for m in item['members']], [('Omar Qahtanel', name, [med])])
+
+    def test_a_namesake_stays_in_review_unless_every_address_is_another_college(self):
+        name, med, bare = 'Qahtanel, Omar', 'Al Baha Univ, Fac Med, Al Baha', 'Al Baha Univ, Al Baha, Saudi Arabia'
+        for n, addresses in enumerate((
+                [ALBAHA], [bare], ['Al Baha Univ, Dept Qwerty, Al Baha'], ['Al Baha Univ, Fac Sci & Arts, Dept Comp Sci, Qilwah'],
+                [med, bare], [med, ALBAHA]), 101):
+            with self.subTest(addresses):
+                item, = self.preview(record(n, 'Heart valves of invented patients', {name: ''},
+                                            Addresses='; '.join(f'[{name}] {a}' for a in addresses)))
+                self.assertEqual((item['group'], self.codes(item)), ('review', ['member_not_proven']))
+        item = self.one(107, 'Heart valves of invented patients', {name: '', 'Berg, Ola': ALBAHA})    # no address
+        self.assertEqual(item['group'], 'review')
+
+    def test_the_college_does_not_matter_for_an_identifier(self):
+        med = 'Al Baha Univ, Fac Med, Al Baha, Saudi Arabia'
+        item = self.one(108, 'Heart valves of invented patients', {SAMI_NAME: med, 'Qahtanel, Omar': med}, rids=SAMI_PROOF)
+        self.assertEqual((item['group'], [m['name'] for m in item['members']]), ('ready', ['Sami Harbiqui']))
+        item = self.one(109, 'Heart valves of invented patients', {LINA_NAME: med}, orcids=LINA_PROOF)
+        self.assertEqual(item['group'], 'ready')
+        item = self.one(110, 'Heart valves of invented patients', {'Tariqson, Walid': med}, rids=f'Tariqson, Walid/{SAMI_RID}')
+        self.assertEqual(item['group'], 'review')
 
     def test_namesake_with_a_mixed_researcher_id(self):
         """Web of Science put the member's ResearcherID beside somebody else."""
@@ -433,6 +477,25 @@ class ImportTests(PageTest):
         self.assertEqual(self.do_import(items).status_code, 201)
         self.assertEqual(self.run_sql('SELECT "DocumentType", "ExportDate"::text FROM "PaperWosRecord" WHERE "PaperID"=%s', stored),
                          [('Article', '2026-12-27')])
+
+    def test_an_older_export_offers_nothing(self):
+        pid = self.paper('A stored invented paper', users=[LINA])
+        row = lambda exported, **kw: record(97, 'A stored invented paper', {LINA_NAME: ALBAHA, SAMI_NAME: ALBAHA},
+                                            **{'Date of Export': exported, **kw})
+        self.imported(row('2026-12-20'))
+        self.run_sql('UPDATE "ResearchPaper" SET "PubDate" = NULL, "PubDatePrecision" = NULL, "PubDateSource" = NULL '
+                     'WHERE "PaperID" = %s', pid)
+        self.run_sql('INSERT INTO "Authors" ("PaperID","UserID","AuthorOrder") VALUES (%s,%s,2)', pid, SAMI)
+        old = dict(kind='Article; Early Access', **{'Web of Science Index': 'Emerging Sources Citation Index (ESCI)'})
+        item, = self.preview(row('2026-12-19', **old))
+        self.assertEqual((item['group'], item['adds'], item['selectable']), ('stored', [], False))
+        self.assertIn('Litrix already has a newer export of this record.', item['notes'])
+        before = self.database()
+        self.assertEqual(self.do_import([item]).status_code, 409)
+        self.assertEqual(self.database(), before)
+        for day in ('2026-12-20', '2026-12-21'):                    # the same day is not older
+            item, = self.preview(row(day, **old))
+            self.assertEqual((len(item['adds']), item['selectable']), (4, True), item)
 
     def test_the_database_changed_after_the_preview(self):
         rows = [record(82, 'A paper someone else adds', {SAMI_NAME: ALBAHA}, rids=SAMI_PROOF),

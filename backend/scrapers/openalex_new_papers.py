@@ -489,7 +489,8 @@ class RunPapers:
             excluded = 'preprint' if should_auto_exclude_preprint(row.doi, venue) else book_excluded
             self.states[row.paper_id] = author_linking.PaperState(
                 row.paper_id, member['TenantID'], excluded, set(), set(), False, set(),
-                decision.reason if decision.reason in author_linking.PAPER_REASONS else None)
+                decision.reason if decision.reason in author_linking.PAPER_REASONS else None,
+                {member['UserID']} if decision.reason == author_linking.MIDDLE_INITIAL else frozenset())
         self.rows[row.paper_id] = row
         for kind, value in (('doi', row.doi), ('work_id', row.work_id), ('title', row.title)):
             for key in self._keys(kind, value):

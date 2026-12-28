@@ -280,6 +280,58 @@ class RuleTests(DbTest):
         self.assertEqual([al.link_blocked(self.cur, p, self.uid) for p in (by_hand, excluded, unknown, free)],
                          ['unlinked_by_hand', 'excluded_wrong_author', 'unlinked_by_hand', None])
 
+    def middle(self, name):
+        self.cur.execute('UPDATE "Users" SET "MiddleName" = %s WHERE "UserID" = %s', [name, self.uid])
+
+    def test_another_middle_initial_waits_for_a_person(self):
+        self.middle('Yahya')
+        for s in (ship('S. I. Harbi', CAIRO, printed=MINE), ship('Sami I. Harbi', OURS, profile=MINE),
+                  ship('Sami I. Harbi', OURS, oa_id='A5000000001')):
+            with self.subTest(s['raw_author_name'], printed=s['raw_orcid']):
+                r = self.sync(self.work(s))
+                paper, waiting = r['paper_id'], [(self.uid, 'PENDING', 'middle_initial_differs')]
+                self.assertEqual((r['action'], self.linked(paper), self.queued(paper)), ('review', [], waiting))
+                self.assertEqual(self.lock(paper), ('manual-review', True, None))
+                # Later the name is printed without the initial, or with the right one.
+                for name in ('Sami Harbi', 'Sami Y. Harbi'):
+                    self.assertEqual(self.sync(self.work(ship(name, **STRONG), paper=paper))['action'], 'review')
+                    self.cur.execute('UPDATE "ResearchPaper" SET "RawData_Log" = %s WHERE "PaperID" = %s',
+                                     [json.dumps({'authorships': [ship(name, **STRONG)]}), paper])
+                    pipeline.link_coauthors_for_paper(self.cur, paper, 0)
+                    self.assertEqual((self.linked(paper), self.queued(paper)), ([], waiting))
+                self.assertEqual(al.link_blocked(self.cur, paper, self.uid), 'middle_initial_differs')
+                self.assertIsNone(al.link_blocked(self.cur, paper, self.uid + 1))
+
+    def test_no_or_the_same_middle_initial_links_as_before(self):
+        for mine, printed in ((None, 'Sami I. Harbi'), ('Yahya', 'Sami Harbi'), ('Yahya', 'S. Y. Harbi')):
+            with self.subTest(mine=mine, printed=printed):
+                self.middle(mine)
+                self.assertEqual(self.sync(self.work(ship(printed, **STRONG)))['action'], 'linked')
+
+    def test_another_middle_initial_in_link_coauthors(self):
+        self.middle('Yahya')
+        paper = self.paper(ships=[ship('Sami I. Harbi', **STRONG)])
+        stats = pipeline.link_coauthors_for_paper(self.cur, paper, 0)
+        self.assertEqual((stats['linked'], stats['queued'], self.linked(paper)), (0, 1, []))
+        self.assertEqual(self.queued(paper), [(self.uid, 'PENDING', 'middle_initial_differs')])
+
+    def test_another_middle_initial_changes_a_waiting_suggestion_only(self):
+        self.middle('Yahya')
+        differs = ship('Sami I. Harbi', **STRONG)
+        for reason, after in (('name_only', 'middle_initial_differs'), ('similar_title', 'similar_title')):
+            paper = self.paper()
+            self.queue(paper, self.uid, reason=reason)
+            for s in (differs, ship('Sami Harbi', **STRONG)):
+                self.assertEqual(self.sync(self.work(s, paper=paper))['action'], 'review')
+            self.assertEqual((self.linked(paper), self.queued(paper)), ([], [(self.uid, 'PENDING', after)]))
+        rejected, linked = self.paper(), self.paper()
+        self.queue(rejected, self.uid, 'REJECTED')
+        self.author(linked, self.uid, 'old_rule')
+        self.assertEqual([self.sync(self.work(differs, paper=p))['action'] for p in (rejected, linked)],
+                         ['blocked', 'already_linked'])
+        self.assertEqual((self.queued(rejected), self.queued(linked), self.linked(linked)),
+                         ([(self.uid, 'REJECTED', 'name_only')], [], [self.uid]))
+
     def test_rule6_existing_links_stay_as_they_are(self):
         paper = self.paper()
         link = self.author(paper, self.uid, 'old_rule')
@@ -1282,6 +1334,19 @@ class ScholarTests(DbTest):
                     self.assertIsNone(self.one('SELECT "PaperID" FROM "ResearchPaper" WHERE "Title" = %s', art['title']))
                     self.assertIn(f'10.5281/zenodo.{n} | type {kind}', printed)
                     self.assertRegex(printed, r'Skipped \((non-paper|not a paper)\): 1\b')
+
+    def test_another_middle_initial_is_not_linked_from_a_profile(self):
+        self.cur.execute('UPDATE "Users" SET "MiddleName" = %s WHERE "UserID" = %s', ['Yahya', self.uid])
+        for n, script in enumerate(('scholar', 'new_papers', 'serpapi'), 1):
+            with self.subTest(script=script):
+                self.older_paper()
+                art = self.article(n)
+                if script == 'serpapi':
+                    self.stored(art, doi=f'10.9999/sch-{n}')
+                self.known(art, ship('Sami I. Harbi', **STRONG), doi=f'10.9999/sch-{n}', wid=f'W{n}')
+                self.run_script(script, art)
+                _, links, queue, _ = self.state(art)
+                self.assertEqual((links, [q[:2] for q in queue]), ([], [('middle_initial_differs', 'PENDING')]))
 
     def test_a_paper_wins_over_its_own_software_record(self):
         for n, script in enumerate(('scholar', 'new_papers'), 1):

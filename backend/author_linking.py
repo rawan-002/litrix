@@ -33,6 +33,11 @@ evidence says about the person, and stays there until the suggestion is decided:
 strong evidence proves who somebody is, not that they wrote a whole book
 (BOOK_REASONS, from book_part_exclusion.py) or that a paper is not a duplicate.
 
+Strong evidence beside another middle initial goes to REVIEW too, a printed ORCID
+included: profiles and printed identifiers get mixed between namesakes. That
+suggestion (MIDDLE_INITIAL) waits for a person. A later source that prints the name
+without the initial does not confirm it.
+
 A new paper stored for review has no linked member, so it must not become
 official: it gets VerificationSource='manual-review', which the affiliation
 verifier skips, plus LINK_REVIEW_MARK in "VerificationDetails". 'manual-review'
@@ -88,6 +93,7 @@ REASONS = {
     'identifier_conflict': 'The identifiers on the paper belong to different people',
 }
 
+MIDDLE_INITIAL = 'middle_initial_differs'
 BOOK_ROLE_UNCLEAR, BOOK_PART_UNCLEAR = 'book_role_unclear', 'book_part_unclear'
 BOOK_REASONS = {
     BOOK_ROLE_UNCLEAR: 'A whole book or proceedings volume: the source does not say if the member wrote it or '
@@ -104,8 +110,9 @@ PAPER_REASONS = {
 REASONS.update(PAPER_REASONS)
 
 Decision = namedtuple('Decision', 'action reason author', defaults=(None,))
-PaperState = namedtuple('PaperState', 'paper_id tenant_id excluded_reason linked unlinked unlinked_unknown decided paper_review',
-                        defaults=(None,))
+# held: members whose MIDDLE_INITIAL suggestion is waiting for a person.
+PaperState = namedtuple('PaperState', 'paper_id tenant_id excluded_reason linked unlinked unlinked_unknown decided paper_review '
+                                      'held', defaults=(None, frozenset()))
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +126,7 @@ def _run(cur, sql, params):
 
 
 def paper_state(cur, paper_id):
-    (tenant_id, excluded, linked, marks, decided, paper_review), = _run(cur, '''
+    (tenant_id, excluded, linked, marks, decided, paper_review, held), = _run(cur, '''
         SELECT rp."TenantID", rp."ExcludedReason",
                ARRAY(SELECT a."UserID" FROM "Authors" a WHERE a."PaperID" = rp."PaperID" AND a."UserID" IS NOT NULL),
                ARRAY(SELECT a."MappingCriteria"::text FROM "Authors" a
@@ -127,12 +134,14 @@ def paper_state(cur, paper_id):
                ARRAY(SELECT q."SuggestedUserID" FROM "AuthorReviewQueue" q
                      WHERE q."PaperID" = rp."PaperID" AND q."Status" <> 'PENDING' AND q."SuggestedUserID" IS NOT NULL),
                (SELECT MIN(q."SuggestedCriteria"::text) FROM "AuthorReviewQueue" q
-                WHERE q."PaperID" = rp."PaperID" AND q."Status" = 'PENDING' AND q."SuggestedCriteria"::text = ANY(%s))
+                WHERE q."PaperID" = rp."PaperID" AND q."Status" = 'PENDING' AND q."SuggestedCriteria"::text = ANY(%s)),
+               ARRAY(SELECT q."SuggestedUserID" FROM "AuthorReviewQueue" q
+                     WHERE q."PaperID" = rp."PaperID" AND q."Status" = 'PENDING' AND q."SuggestedCriteria"::text = %s)
         FROM "ResearchPaper" rp WHERE rp."PaperID" = %s
-    ''', [list(PAPER_REASONS), paper_id])
+    ''', [list(PAPER_REASONS), MIDDLE_INITIAL, paper_id])
     who = [_WAS_USER_RE.search(m) for m in marks]
     return PaperState(paper_id, tenant_id, excluded, set(linked), {int(m.group(1)) for m in who if m},
-                      not all(who), set(decided), paper_review)
+                      not all(who), set(decided), paper_review, set(held))
 
 
 def settled(state, user_id):
@@ -157,6 +166,8 @@ def link_blocked(cur, paper_id, user_id):
         return 'excluded_wrong_author'
     if state.paper_review:
         return state.paper_review
+    if user_id in state.held:
+        return MIDDLE_INITIAL
     return 'unlinked_by_hand' if state.unlinked_unknown else None
 
 
@@ -254,26 +265,30 @@ def judge(authorships, doi, member, source='openalex', only_strong=False):
 def decide(state, member, found, lookup_failed=False):
     """`state` is None for a paper that is not stored yet."""
     from author_evidence import NOT_ALBAHA, STRONG
+    from author_identity_check import middle_initial_conflict
     done = settled(state, member['UserID']) if state else None
     if done:
         return done
-    author = found['author']
+    author, reason = found['author'], found['reason']
     if found['status'] == STRONG:
         # Without Crossref a different printed ORCID could go unseen. Nothing is
         # decided, so the next run tries again.
-        if lookup_failed and found['reason'] != 'printed_orcid':
+        if lookup_failed and reason != 'printed_orcid':
             return Decision(REPORT, 'lookup_failed', author)
         if state and state.paper_review and state.tenant_id == member['TenantID']:
             return Decision(REVIEW, state.paper_review, author)
-        if not state or not (state.excluded_reason == WRONG_AUTHOR or state.unlinked_unknown):
-            return Decision(LINK, found['reason'], author)
+        # None: one side has no middle name, nothing to compare.
+        if (state and member['UserID'] in state.held) or (author and middle_initial_conflict(author['name'], member)):
+            reason = MIDDLE_INITIAL
+        elif not state or not (state.excluded_reason == WRONG_AUTHOR or state.unlinked_unknown):
+            return Decision(LINK, reason, author)
     elif found['address'] == NOT_ALBAHA:
-        return Decision(REPORT, found['reason'], author)
+        return Decision(REPORT, reason, author)
     # The review page belongs to the paper's tenant; its admin must not decide
     # about another tenant's member.
     if state and state.tenant_id != member['TenantID']:
-        return Decision(REPORT, found['reason'], author)
-    return Decision(REVIEW, found['reason'], author)
+        return Decision(REPORT, reason, author)
+    return Decision(REVIEW, reason, author)
 
 
 # ---------------------------------------------------------------------------
@@ -350,7 +365,7 @@ def decide_from_scholar(cur, paper_id, member, works=()):
     found, crossref_failed = judge(authorships, doi, member)
     failed = failed or crossref_failed
     decision = decide(state, member, found, failed)
-    if decision.action == LINK or decision.reason in PAPER_REASONS:
+    if decision.action == LINK or decision.reason in PAPER_REASONS or decision.reason == MIDDLE_INITIAL:
         return decision
     reason = found['reason']
     if failed and found['status'] in (STRONG, NO_DATA) and reason != 'printed_orcid':
@@ -425,8 +440,17 @@ def enqueue(cur, paper_id, user_id, reason, author=None):
     ScrapedName is '' when no printed name exists; the member's own name is
     never put there. No conflict target and a length read from the table, so
     this works before and after 20261226_author_review_queue_members.sql.
-    Before it, a second member with the same printed name does not fit."""
+    Before it, a second member with the same printed name does not fit.
+
+    A suggestion that is already waiting takes over MIDDLE_INITIAL, which keeps
+    it waiting; a question about the paper itself does that already."""
     author = author or {}
+    if reason == MIDDLE_INITIAL:
+        _run(cur, '''
+            UPDATE "AuthorReviewQueue" SET "SuggestedCriteria" = %s
+            WHERE "PaperID" = %s AND "SuggestedUserID" = %s AND "Status" = 'PENDING'
+              AND "SuggestedCriteria"::text <> ALL(%s)
+        ''', [MIDDLE_INITIAL, paper_id, user_id, [MIDDLE_INITIAL, *PAPER_REASONS]])
     return _run(cur, '''
         INSERT INTO "AuthorReviewQueue" ("PaperID", "ScrapedName", "ScrapedAffiliation", "SuggestedUserID",
                                          "SuggestedConfidence", "SuggestedCriteria", "Status")
