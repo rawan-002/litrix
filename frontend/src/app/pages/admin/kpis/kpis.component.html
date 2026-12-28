@@ -55,7 +55,7 @@
               <div><dt class="text-ink-500">Eligible faculty</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p09', text: count(r.eligible_faculty) }" /></dd></div>
               <div><dt class="text-ink-500">Published</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p09', text: count(r.published) }" /></dd></div>
               <div><dt class="text-ink-500">Papers</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p10', text: count(r.papers) }" /></dd></div>
-              <div><dt class="text-ink-500">Citations</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p11', text: count(r.citations) }" /></dd></div>
+              <div><dt class="text-ink-500">Citations (total, journal papers of all years)</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p11', text: count(r.citations) }" /></dd></div>
             </dl>
             <dl class="mt-3 pt-3 border-t border-ink-200 grid grid-cols-3 gap-3 text-xs">
               <div><dt class="text-ink-500">KPI-P-09</dt><dd><ng-container *ngTemplateOutlet="number; context: { r, kind: 'p09', text: percent(r.p09), strong: true, mark: true }" /></dd></div>
@@ -77,7 +77,7 @@
               <th scope="col" class="px-3 py-3 font-medium"><span class="block text-ink-900">KPI-P-09</span>Published %</th>
               <th scope="col" class="px-3 py-3 font-medium">Papers</th>
               <th scope="col" class="px-3 py-3 font-medium"><span class="block text-ink-900">KPI-P-10</span>Papers per faculty</th>
-              <th scope="col" class="px-3 py-3 font-medium">Citations</th>
+              <th scope="col" class="px-3 py-3 font-medium">Citations<span class="block font-normal">total, journal papers of all years</span></th>
               <th scope="col" class="px-4 py-3 font-medium"><span class="block text-ink-900">KPI-P-11</span>Citations per faculty</th>
             </tr>
           </thead>

@@ -912,6 +912,35 @@ def overview(request):
                 for y in sorted(chart_years)
             ]
 
+        # The same series for the whole scope. Adding up the departments counts a
+        # paper once per department it belongs to; here each paper counts once, by
+        # the same rule as the totals above.
+        scope_sql = ('rp."TenantID" = %s AND EXISTS (SELECT 1 FROM "Authors" a '
+                     'WHERE a."PaperID" = rp."PaperID"')
+        scope_params = [request.user.tenant_id]
+        if hod_dept_id:
+            scope_sql += (' AND EXISTS (SELECT 1 FROM "Works_In" w2 WHERE w2."UserID" = a."UserID" '
+                          'AND w2."IsCurrentPosition" = TRUE '
+                          'AND department_for_paper(w2."DepartmentID", rp."PubYear") = %s)')
+            scope_params.append(hod_dept_id)
+        scope_sql += f'){AFFIL_CLAUSE}'
+        cur.execute(f'''
+            SELECT rp."PubYear", COUNT(*) FROM "ResearchPaper" rp
+            WHERE rp."PubYear" = ANY(%s) AND {scope_sql}
+            GROUP BY rp."PubYear"
+        ''', [chart_years] + scope_params)
+        papers_by_year = dict(cur.fetchall())
+        cur.execute(f'''
+            SELECT kv.key::int, SUM(kv.value::int)
+            FROM "ResearchPaper" rp
+            CROSS JOIN LATERAL jsonb_each_text(COALESCE(rp."CitationsByYear", '{{}}'::jsonb)) AS kv
+            WHERE kv.key = ANY(%s) AND kv.value ~ '^[0-9]+$' AND {scope_sql}
+            GROUP BY 1
+        ''', [[str(y) for y in chart_years]] + scope_params)
+        cites_by_year = dict(cur.fetchall())
+        by_year = [{'year': y, 'papers': papers_by_year.get(y, 0), 'citations': int(cites_by_year.get(y, 0))}
+                   for y in sorted(chart_years)]
+
     return response.Response({
         'focus_years': years,
         # Echo the active filter back so the UI can reflect the mode.
@@ -954,6 +983,8 @@ def overview(request):
         ],
         'top_papers':      top_papers,
         'departments':     departments,
+        # Never add up departments[].by_year instead, see above.
+        'by_year':         by_year,
     })
 
 

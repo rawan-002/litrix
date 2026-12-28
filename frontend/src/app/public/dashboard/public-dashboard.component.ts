@@ -9,12 +9,16 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { CommonModule } from '@angular/common';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { FormsModule } from '@angular/forms';
+import { Subscription, forkJoin } from 'rxjs';
 import { Chart, registerables } from 'chart.js';
 import {
   PublicApiService, OverviewResponse, DepartmentSummary,
   ResearcherSummary, TrendPoint, KpisResponse,
 } from '../services/public-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { yearRange } from '../../shared/utils/year-range';
+import { LoadErrorComponent, ServerWaitComponent } from '../../shared/load-state/load-state.component';
+import { COLLEGE_NAME } from '../../core/college';
 import { rankLabel } from '../../shared/utils/rank-label';
 
 Chart.register(...registerables);
@@ -22,7 +26,7 @@ Chart.register(...registerables);
 @Component({
   selector: 'app-public-dashboard',
   standalone: true,
-  imports: [CommonModule, RouterLink, FormsModule],
+  imports: [CommonModule, RouterLink, FormsModule, LoadErrorComponent, ServerWaitComponent],
   template: `
     <div class="min-h-screen bg-white">
       <!-- Header -->
@@ -30,20 +34,20 @@ Chart.register(...registerables);
         <div class="max-w-7xl mx-auto px-6 py-12 flex items-start justify-between gap-4">
           <div>
             <h1 class="text-2xl md:text-3xl font-semibold text-gray-900 tracking-tight">
-              College of Computing & Information Technology
+              {{ collegeName }}
             </h1>
             <p class="mt-2 text-sm text-gray-500">
               Research Output Dashboard
-              <span class="ml-2 text-gray-400">· {{ activeYearLabel() }}</span>
+              @if (scopeYears()) { <span class="ml-2 text-gray-400">· {{ scopeYears() }}</span> }
             </p>
 
             <!-- Year filter + export -->
             <div class="mt-4 flex flex-wrap items-center gap-3">
-              <div class="inline-flex items-center gap-1 p-1 rounded-xl bg-gray-100">
-                <button *ngFor="let opt of yearOptions"
+              <div *ngIf="dashboardYears().length" class="inline-flex items-center gap-1 p-1 rounded-xl bg-gray-100">
+                <button *ngFor="let opt of yearOptions()"
                         type="button"
                         (click)="setGlobalYear(opt.value)"
-                        class="px-4 py-1.5 rounded-lg text-sm font-medium transition-all"
+                        class="px-4 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap transition-all"
                         [ngClass]="globalYear() === opt.value
                           ? 'bg-white text-gray-900 shadow-sm'
                           : 'text-gray-500 hover:text-gray-900'">
@@ -51,8 +55,8 @@ Chart.register(...registerables);
                 </button>
               </div>
 
-              <button (click)="openExportModal()"
-                 class="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium shadow-sm hover:shadow-md transition-all whitespace-nowrap">
+              <button (click)="openExportModal()" [disabled]="!dashboardYears().length"
+                 class="disabled:opacity-50 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium shadow-sm hover:shadow-md transition-all whitespace-nowrap">
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                   <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3"/>
                 </svg>
@@ -69,6 +73,29 @@ Chart.register(...registerables);
         </div>
       </header>
 
+      @if (status() === 'loading') {
+        <section class="max-w-7xl mx-auto px-6 py-14">
+          <app-server-wait class="block mb-6" />
+          <div aria-hidden="true" class="animate-pulse">
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-4 md:gap-6">
+              @for (i of [1, 2, 3, 4]; track i) { <div class="h-40 rounded-2xl bg-gray-100"></div> }
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mt-16">
+              @for (i of [1, 2, 3, 4]; track i) { <div class="h-56 rounded-2xl bg-gray-100"></div> }
+            </div>
+            <div class="mt-16 space-y-3">
+              @for (i of [1, 2, 3, 4, 5]; track i) { <div class="h-14 rounded-xl bg-gray-100"></div> }
+            </div>
+          </div>
+        </section>
+      }
+      @if (loadFailed()) {
+        <app-load-error class="block max-w-3xl mx-auto px-6 py-14" (retry)="load()"
+                        message="Could not load the dashboard." />
+      }
+
+      <!-- Hidden, not removed, so the chart keeps its canvas. -->
+      <div [hidden]="status() !== 'ready'">
       <!-- Hero KPIs -->
       <section class="max-w-7xl mx-auto px-6 py-14">
         <div class="grid grid-cols-2 md:grid-cols-4 gap-4 md:gap-6">
@@ -101,7 +128,8 @@ Chart.register(...registerables);
 
       <!-- Departments -->
       <section class="max-w-7xl mx-auto px-6 py-12">
-        <h2 class="text-2xl font-semibold text-gray-900 mb-8">Departments</h2>
+        <h2 class="text-2xl font-semibold text-gray-900">Departments</h2>
+        <p class="mt-1 mb-8 text-sm text-gray-500">Papers published in {{ scopeYears() }} and their citations to date</p>
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
           <div *ngFor="let d of departments()"
                class="rounded-2xl border border-gray-100 p-6 hover:shadow-lg hover:border-indigo-100 hover:-translate-y-0.5 transition-all cursor-pointer group"
@@ -218,10 +246,6 @@ Chart.register(...registerables);
             <div class="h-2 bg-gray-100 rounded w-full"></div>
           </div>
         </div>
-        <!-- Fetch failed -->
-        <div *ngIf="loadFailed()" class="rounded-2xl border border-gray-100 p-8 text-center text-sm text-gray-500">
-          Couldn't load the dashboard data. Please refresh the page.
-        </div>
       </section>
 
       <!-- Trend chart -->
@@ -235,7 +259,10 @@ Chart.register(...registerables);
       <!-- Researchers -->
       <section class="max-w-7xl mx-auto px-6 py-12">
         <div class="flex flex-col md:flex-row md:items-center md:justify-between mb-8 gap-4">
-          <h2 class="text-2xl font-semibold text-gray-900">Researchers</h2>
+          <div>
+            <h2 class="text-2xl font-semibold text-gray-900">Researchers</h2>
+            <p class="mt-1 text-sm text-gray-500">Papers published in {{ scopeYears() }} and their citations to date</p>
+          </div>
           <div class="flex items-center gap-3">
             <label class="text-sm text-gray-500">Filter by department:</label>
             <select [ngModel]="selectedDepartmentId()"
@@ -316,10 +343,12 @@ Chart.register(...registerables);
         </p>
       </section>
 
+      </div>
+
       <!-- Footer -->
       <footer class="border-t border-gray-100 mt-16">
         <div class="max-w-7xl mx-auto px-6 py-8 text-center text-sm text-gray-400">
-          Litrix Research Analytics · College of Computing & IT · Al-Baha University
+          Litrix Research Analytics · {{ collegeName }} · Al-Baha University
         </div>
       </footer>
 
@@ -343,7 +372,7 @@ Chart.register(...registerables);
             <div class="mt-6">
               <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">Years</p>
               <div class="flex flex-wrap gap-2">
-                <button *ngFor="let y of availableYears"
+                <button *ngFor="let y of dashboardYears()"
                         type="button"
                         (click)="toggleExportYear(y)"
                         class="px-4 py-2 rounded-xl border transition-all text-sm font-medium"
@@ -400,6 +429,7 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
   private readonly destroyRef = inject(DestroyRef);
 
   readonly rankLabel = rankLabel;
+  readonly collegeName = COLLEGE_NAME;
 
   // --- state (signals) -----------------------------------------------
   readonly overview = signal<OverviewResponse | null>(null);
@@ -411,29 +441,31 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
   // never a particular university.
   readonly tenantSlug = signal<string>('');
 
-  // Year filter driving Overview/Departments/Researchers/KPIs.
-  // Mirrors DASHBOARD_YEARS in public_views.py.
+  // Year filter driving Overview/Departments/Researchers/KPIs. The years come
+  // from the server (DASHBOARD_YEARS in public_views.py).
   readonly globalYear = signal<number | 'all'>('all');
-  readonly yearOptions: { label: string; value: number | 'all' }[] = [
-    { label: 'All',  value: 'all' },
-    { label: '2025', value: 2025 },
-    { label: '2026', value: 2026 },
-  ];
-  readonly activeYearLabel = computed(() => {
+  readonly dashboardYears = signal<number[]>([]);
+  readonly yearOptions = computed<{ label: string; value: number | 'all' }[]>(() => [
+    { label: yearRange(this.dashboardYears()), value: 'all' },
+    ...this.dashboardYears().map(y => ({ label: String(y), value: y })),
+  ]);
+  /** The years behind every number on the page: "2025-2026" or "2026". */
+  readonly scopeYears = computed(() => {
     const y = this.globalYear();
-    return y === 'all' ? '2025 - 2026 Biennium' : `${y} Snapshot`;
+    return y === 'all' ? yearRange(this.dashboardYears()) : String(y);
   });
 
-  // KPIs follow globalYear, but need a concrete anchor - they fall back
-  // to 2026 when the filter is 'all'.
   readonly kpis = signal<KpisResponse | null>(null);
-  // Stops the KPI shimmer and shows a "couldn't load" note on fetch failure.
-  readonly loadFailed = signal<boolean>(false);
-  readonly availableYears: number[] = [2026, 2025];
+
+  /** One state for the whole page: an empty section is only shown after a successful answer. */
+  readonly status = signal<'loading' | 'ready' | 'failed'>('loading');
+  readonly loadFailed = computed(() => this.status() === 'failed');
+  private request?: Subscription;
+  private kpisRequest?: Subscription;
 
   // ---- Export modal state ------------------------------------------
   readonly exportModalOpen = signal<boolean>(false);
-  readonly exportYears = signal<number[]>([...this.availableYears]);
+  readonly exportYears = signal<number[]>([]);
   readonly exportSheets = signal<string[]>(
     ['overview', 'summary', 'departments', 'researchers', 'journals', 'conferences'],
   );
@@ -483,10 +515,10 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
     const o = this.overview();
     if (!o) return [];
     return [
-      { label: 'Papers',      value: o.total_papers,      sub: 'confirmed Al-Baha' },
+      { label: 'Papers',      value: o.total_papers,      sub: `confirmed Al-Baha, ${this.scopeYears()}` },
       { label: 'Researchers', value: o.total_researchers, sub: 'active' },
-      { label: 'Citations',   value: o.total_citations,   sub: 'total' },
-      { label: 'Q1 Papers',   value: o.q1_papers,         sub: 'top quartile' },
+      { label: 'Citations',   value: o.total_citations,   sub: 'of these papers, to date' },
+      { label: 'Q1 Papers',   value: o.q1_papers,         sub: `top quartile, ${this.scopeYears()}` },
     ];
   });
 
@@ -526,6 +558,7 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
         // this same component instance before deciding what to do next -
         // never let it linger under a changed/invalid URL.
         this.trendData.set([]);
+        this.dashboardYears.set([]);
         if (!tenantSlug) {
           // No :tenantSlug segment in the URL - there is no default
           // university to fall back to. Don't call the API at all.
@@ -535,51 +568,61 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
           this.departments.set([]);
           this.researchers.set([]);
           this.kpis.set(null);
-          this.loadFailed.set(true);
+          this.request?.unsubscribe();
+          this.kpisRequest?.unsubscribe();
+          this.status.set('failed');
           return;
         }
         this.api.setTenantSlug(tenantSlug);
         this.tenantSlug.set(tenantSlug);
-        this.refreshScopedData();
-        // The trend chart always shows both years - it's a comparison.
-        this.api.trends().subscribe({
-          next: (d) => { this.trendData.set(d.results); this.renderTrendChart(); },
-          error: () => this.loadFailed.set(true),
-        });
+        this.load();
       });
   }
 
-  // Reloads Overview/Departments/Researchers/KPIs for the current
-  // globalYear - on init and on every year-pill click.
-  private refreshScopedData(): void {
+  // Loads the page for the current globalYear - on init, on every year-pill
+  // click and on Try again. A newer load cancels the older one.
+  load(): void {
     const y = this.globalYear();
-    // Clear first so the loading state shows.
+    this.request?.unsubscribe();
     this.overview.set(null);
     this.departments.set([]);
     this.researchers.set([]);
     this.kpis.set(null);
-    this.loadFailed.set(false);
+    this.status.set('loading');
 
-    this.api.overview(y).subscribe({
-      next: (d) => this.overview.set(d), error: () => this.loadFailed.set(true) });
-    this.api.departments(y).subscribe({
-      next: (d) => this.departments.set(d.results), error: () => this.loadFailed.set(true) });
-    this.api.researchers(undefined, y).subscribe({
-      next: (d) => this.researchers.set(d.results), error: () => this.loadFailed.set(true) });
+    this.request = forkJoin({
+      overview: this.api.overview(y),
+      departments: this.api.departments(y),
+      researchers: this.api.researchers(undefined, y),
+      // The trend chart always shows every year - it's a comparison.
+      trends: this.api.trends(),
+    }).subscribe({
+      next: (d) => {
+        this.overview.set(d.overview);
+        this.departments.set(d.departments.results);
+        this.researchers.set(d.researchers.results);
+        this.trendData.set(d.trends.results);
+        this.dashboardYears.set(d.overview.dashboard_years ?? d.trends.results.map(t => t.year));
+        this.status.set('ready');
+        // After the section is visible, so the chart can measure itself.
+        setTimeout(() => this.renderTrendChart());
+      },
+      error: () => this.status.set('failed'),
+    });
     this.loadKpis();
   }
 
   setGlobalYear(value: number | 'all'): void {
     if (this.globalYear() === value) return;
     this.globalYear.set(value);
-    this.refreshScopedData();
+    this.load();
   }
 
   // ---- Export modal handlers ---------------------------------------
   openExportModal(): void {
     // Reset to all years/all sheets on open - remembering prior picks
     // tends to confuse more than it helps.
-    this.exportYears.set([...this.availableYears]);
+    this.exportYears.set([...this.dashboardYears()]);
     this.exportSheets.set(
       this.exportSheetOptions.map((o) => o.id),
     );
@@ -623,14 +666,14 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
     this.closeExportModal();
   }
 
-  // KPIs are per-year, so when the filter is 'all' we anchor to the most
-  // recent year (2026) for the freshest snapshot.
+  // KPIs are per-year; without a year the backend uses the current one. Their
+  // section is hidden, so a failure here must not hide the page.
   private loadKpis(): void {
     const g = this.globalYear();
-    const anchorYear = g === 'all' ? 2026 : g;
-    this.api.kpis(anchorYear).subscribe({
+    this.kpisRequest?.unsubscribe();
+    this.kpisRequest = this.api.kpis(g === 'all' ? undefined : g).subscribe({
       next: (data) => this.kpis.set(data),
-      error: () => this.loadFailed.set(true),
+      error: () => {},
     });
   }
 

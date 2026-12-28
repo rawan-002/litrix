@@ -3,7 +3,8 @@
   <div class="mb-8">
     <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Departments</h1>
     <p class="text-sm text-ink-500 mt-1">
-      Institutional research output by department.
+      Institutional research output by department{{ years() ? ', ' + years() : '' }}.
+      Citations are those received in these years.
     </p>
   </div>
 
@@ -15,15 +16,15 @@
         <div class="text-xs text-ink-400 mt-1 uppercase tracking-wider">Departments</div>
       </div>
       <div class="bg-white rounded-2xl border border-ink-200 p-4">
-        <div class="text-2xl font-semibold text-ink-900">{{ totals().researchers }}</div>
+        <div class="text-2xl font-semibold text-ink-900">{{ totals().researchers ?? '-' }}</div>
         <div class="text-xs text-ink-400 mt-1 uppercase tracking-wider">Researchers</div>
       </div>
       <div class="bg-white rounded-2xl border border-ink-200 p-4">
-        <div class="text-2xl font-semibold text-ink-900">{{ totals().papers | number }}</div>
+        <div class="text-2xl font-semibold text-ink-900">{{ (totals().papers | number) ?? '-' }}</div>
         <div class="text-xs text-ink-400 mt-1 uppercase tracking-wider">Papers</div>
       </div>
       <div class="bg-white rounded-2xl border border-ink-200 p-4">
-        <div class="text-2xl font-semibold text-ink-900">{{ totals().citations | number }}</div>
+        <div class="text-2xl font-semibold text-ink-900">{{ (totals().citations | number) ?? '-' }}</div>
         <div class="text-xs text-ink-400 mt-1 uppercase tracking-wider">Citations</div>
       </div>
     </div>

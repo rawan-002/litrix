@@ -299,10 +299,12 @@ html { scroll-behavior: smooth; }
     align-items: baseline;
   }
 
-  &__plus {
-    font-size: 36px;
-    color: $color-accent;
-    margin-left: 2px;
+  &__skeleton {
+    width: 60%;
+    height: 88px;
+    border-radius: $radius-md;
+    background: $color-line;
+    animation: stat-pulse 1.6s ease-in-out infinite;
   }
 
   &__label {
@@ -310,6 +312,8 @@ html { scroll-behavior: smooth; }
     color: $color-ink-muted;
   }
 }
+
+@keyframes stat-pulse { 50% { opacity: 0.45; } }
 
 // ----------------------------------------------------------------------------
 //  CTA
@@ -434,7 +438,6 @@ html { scroll-behavior: smooth; }
   .cta__title    { font-size: 28px; }
   .cta__actions  { flex-direction: column; }
   .stat__value   { font-size: 44px; }
-  .stat__plus    { font-size: 28px; }
 
   .nav-actions {
     gap: 14px;

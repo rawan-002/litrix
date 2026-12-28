@@ -18,6 +18,8 @@ export interface OverviewResponse {
   /** Attributed papers not yet verified for Al-Baha affiliation (NULL).
    *  Independent data-quality metric — NOT included in total_papers. */
   pending_review?: number;
+  /** Every year the dashboard covers, whatever year was asked for. */
+  dashboard_years?: number[];
 }
 
 export interface DepartmentSummary {
@@ -57,6 +59,8 @@ export interface PaperSummary {
   quartile: string | null;
   citations_by_year?: Record<string, number> | null;
   impact_factor?: number | null;
+  /** Counts in the main numbers: confirmed Al-Baha, not retracted, not excluded. */
+  official?: boolean;
 }
 
 export interface ResearcherProfile extends ResearcherSummary {
@@ -72,6 +76,8 @@ export interface ResearcherProfile extends ResearcherSummary {
     first_year: number | null;
     last_year: number | null;
   };
+  /** Every paper, whatever the affiliation. `stats` has only the official ones. */
+  career?: { total_papers: number; total_citations: number };
   citations_by_year_chart: { year: number; citations: number }[];
   papers: PaperSummary[];
   coauthors: CoAuthor[];

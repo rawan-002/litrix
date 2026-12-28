@@ -1,9 +1,6 @@
 // HTTP calls only -- wraps the manual paper-entry API
 // (backend/analytics/manual_paper_views.py). Every method builds its URL
-// from environment.apiBaseUrl (never a bare relative path -- the
-// hardcoded-URL mistake already found elsewhere in this codebase,
-// welcome.component.ts's '/api/accounts/public-stats/', is deliberately
-// not repeated here). No Authorization header is attached here -- the
+// from environment.apiBaseUrl (never a bare relative path). No Authorization header is attached here -- the
 // existing global jwtInterceptor already does that for every outgoing
 // request. No tenant id is ever sent in a request body: the backend
 // resolves tenant from the JWT alone.

@@ -32,6 +32,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 
 from .ai_tools import TOOLS
+from .college import COLLEGE_NAME
 from .stats import _hod_scope_department_id
 
 logger = logging.getLogger(__name__)
@@ -236,7 +237,7 @@ def _system_prompt(scope_level='all', identity=None):
     )
     return (
         f"You are Litrix AI, a research-analytics assistant for Al-Baha "
-        f"University's College of Computing & IT. Today's date is "
+        f"University's {COLLEGE_NAME}. Today's date is "
         f"{today}.{identity_note} "
         f"Spelled out exactly so there's no ambiguity: 'this year' or 'this "
         f"year's papers' means you MUST call get_overview_stats with "

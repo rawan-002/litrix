@@ -99,6 +99,10 @@ export interface OverviewPayload {
   top_researchers: any[];
   top_papers: any[];
   departments: any[];
+  /** Every year of `by_year`. Starts later than `focus_years`. */
+  chart_years?: number[];
+  /** The whole scope, each paper once. Adding up the departments would count a shared paper twice. */
+  by_year?: { year: number; papers: number; citations: number }[];
 }
 
 /** DRF pagination wrapper - returned by all list endpoints. */

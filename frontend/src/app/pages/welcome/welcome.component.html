@@ -28,6 +28,9 @@
       from papers and citations to journal quartiles and
       department-level trends.
     </p>
+    <a [routerLink]="['/public', collegeSlug, 'dashboard']" class="btn btn--ghost btn--large">
+      View the college dashboard
+    </a>
   </section>
 
   <!-- About us -->
@@ -124,26 +127,22 @@
       visibility in the academic community.
     </p>
 
-    <div class="stats" *ngIf="!loading()">
-      <div class="stat">
-        <div class="stat__value">
-          {{ fmt(displayedStats().researchers) }}<span class="stat__plus">+</span>
-        </div>
-        <div class="stat__label">Active Researchers</div>
+    @if (loading()) {
+      <div class="stats" role="status" aria-label="Loading">
+        @for (i of [1, 2, 3]; track i) {
+          <div class="stat"><div class="stat__skeleton"></div></div>
+        }
       </div>
-      <div class="stat">
-        <div class="stat__value">
-          {{ fmt(displayedStats().papers) }}<span class="stat__plus">+</span>
-        </div>
-        <div class="stat__label">Publications Managed</div>
+    } @else if (stats().length) {
+      <div class="stats">
+        @for (s of stats(); track s.label) {
+          <div class="stat">
+            <div class="stat__value">{{ s.value | number }}</div>
+            <div class="stat__label">{{ s.label }}</div>
+          </div>
+        }
       </div>
-      <div class="stat">
-        <div class="stat__value">
-          {{ fmt(displayedStats().departments) }}<span class="stat__plus">+</span>
-        </div>
-        <div class="stat__label">Departments</div>
-      </div>
-    </div>
+    }
   </section>
 
   <!-- Footer -->

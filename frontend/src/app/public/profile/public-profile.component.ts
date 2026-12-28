@@ -2,17 +2,20 @@
 // cards, a citations chart (2019+), and a papers list. Click a title for
 // the detail modal.
 import {
-  Component, OnInit, signal, computed, inject, ViewChild,
-  ElementRef, AfterViewInit, DestroyRef,
+  Component, OnInit, signal, computed, effect, inject, viewChild,
+  ElementRef, DestroyRef,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { CommonModule } from '@angular/common';
 import { ActivatedRoute, RouterLink } from '@angular/router';
+import { Subscription } from 'rxjs';
 import { Chart, registerables } from 'chart.js';
 import {
   PublicApiService, ResearcherProfile, PaperSummary, PaperDetailResponse,
 } from '../services/public-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { LoadErrorComponent, ServerWaitComponent } from '../../shared/load-state/load-state.component';
+import { COLLEGE_NAME } from '../../core/college';
 import { rankLabel } from '../../shared/utils/rank-label';
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 
@@ -25,7 +28,7 @@ const CHART_MIN_YEAR = 2021;
 @Component({
   selector: 'app-public-profile',
   standalone: true,
-  imports: [WosBadgeComponent, CommonModule, RouterLink],
+  imports: [LoadErrorComponent, ServerWaitComponent, WosBadgeComponent, CommonModule, RouterLink],
   template: `
     <div class="min-h-screen bg-white">
       <!-- Back link -->
@@ -60,7 +63,7 @@ const CHART_MIN_YEAR = 2021;
                   </h1>
                   <p class="text-sm text-gray-600 mt-2">
                     <span *ngIf="p.academic_rank">{{ rankLabel(p.academic_rank) }} · </span>
-                    {{ p.department_name || 'College of Computing & IT' }}
+                    {{ p.department_name || collegeName }}
                     <span class="text-gray-300">·</span> Al-Baha University
                   </p>
 
@@ -100,7 +103,7 @@ const CHART_MIN_YEAR = 2021;
                 </div>
               </div>
 
-              <!-- Four KPIs, grouped together -->
+              <!-- Four KPIs, grouped together: official papers only, like the dashboard. -->
               <div class="flex flex-wrap gap-x-10 gap-y-4 mt-8">
                 <div>
                   <div class="text-2xl sm:text-3xl font-semibold text-gray-900">{{ p.stats.total_papers | number }}</div>
@@ -119,6 +122,10 @@ const CHART_MIN_YEAR = 2021;
                   <div class="text-[11px] uppercase tracking-wide text-gray-500 mt-0.5">Q1 Papers</div>
                 </div>
               </div>
+              <p class="mt-4 text-xs text-gray-500">Confirmed Al-Baha papers, all years</p>
+              <p *ngIf="p.career as c" class="mt-1 text-xs text-gray-500">
+                Full career: {{ c.total_papers | number }} publications, {{ c.total_citations | number }} citations
+              </p>
             </div>
           </header>
 
@@ -128,14 +135,22 @@ const CHART_MIN_YEAR = 2021;
         <div class="max-w-5xl mx-auto px-6 py-8 grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
           <!-- Publications -->
           <section class="lg:col-span-2">
-            <h2 class="text-lg font-semibold text-gray-900 mb-4">
-              Publications
-              <span class="text-gray-400 font-normal">({{ p.papers.length | number }})</span>
-            </h2>
+            <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <h2 class="text-lg font-semibold text-gray-900">Publications</h2>
+              <div role="group" aria-label="Papers to show" class="inline-flex gap-1 p-1 rounded-xl bg-gray-100">
+                @for (v of paperViews(); track v.key) {
+                  <button type="button" (click)="paperView.set(v.key)" [attr.aria-pressed]="paperView() === v.key"
+                          class="px-3 py-1.5 rounded-lg text-sm font-medium transition-all"
+                          [ngClass]="paperView() === v.key ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-900'">
+                    {{ v.label }} ({{ v.count | number }})
+                  </button>
+                }
+              </div>
+            </div>
 
             <div class="rounded-2xl border border-gray-100 overflow-hidden bg-white">
               <ul class="divide-y divide-gray-100">
-                <li *ngFor="let paper of p.papers"
+                <li *ngFor="let paper of visiblePapers()"
                     class="px-5 py-4 hover:bg-gray-50 transition-colors">
                   <div class="flex items-start justify-between gap-4">
                     <div class="flex-1 min-w-0">
@@ -163,8 +178,8 @@ const CHART_MIN_YEAR = 2021;
                   </div>
                 </li>
               </ul>
-              <div *ngIf="p.papers.length === 0" class="text-center py-12 text-gray-400 text-sm">
-                No publications found.
+              <div *ngIf="visiblePapers().length === 0" class="text-center py-12 text-gray-400 text-sm">
+                {{ p.papers.length ? 'No confirmed Al-Baha papers. Select "All papers" to see the full career.' : 'No publications found.' }}
               </div>
             </div>
           </section>
@@ -174,7 +189,7 @@ const CHART_MIN_YEAR = 2021;
             <section class="bg-white rounded-2xl border border-gray-100 shadow-sm p-5">
               <div *ngIf="hasChartData(); else noChart">
                 <h3 class="text-xs font-semibold text-gray-700 mb-2">
-                  Citations by year <span class="text-gray-400 font-normal">{{ CHART_MIN_YEAR }}+</span>
+                  Citations by year <span class="text-gray-400 font-normal">{{ CHART_MIN_YEAR }}+, Al-Baha papers</span>
                 </h3>
                 <canvas #citationsCanvas></canvas>
               </div>
@@ -186,7 +201,7 @@ const CHART_MIN_YEAR = 2021;
             <section *ngIf="p.coauthors?.length"
                      class="bg-white rounded-2xl border border-gray-100 shadow-sm p-5">
               <h2 class="text-sm font-semibold text-gray-900 mb-4">
-                Co-authors <span class="text-gray-400 font-normal">({{ p.coauthors.length }})</span>
+                Co-authors <span class="text-gray-400 font-normal">({{ p.coauthors.length }}, full career)</span>
               </h2>
               <div class="flex flex-wrap gap-2">
                 <ng-container *ngFor="let c of visibleCoauthors()">
@@ -224,9 +239,18 @@ const CHART_MIN_YEAR = 2021;
       </ng-container>
 
       <!-- Loading state -->
-      <div *ngIf="!profile() && !errorMsg()" class="max-w-5xl mx-auto px-6 py-32 text-center">
-        <p class="text-gray-400">Loading…</p>
+      <div *ngIf="!profile() && !errorMsg() && !loadFailed()" class="max-w-5xl mx-auto px-6 py-6">
+        <app-server-wait class="block mb-4" />
+        <div aria-hidden="true" class="animate-pulse">
+          <div class="h-72 rounded-2xl bg-gray-100"></div>
+          <div class="mt-8 space-y-3">
+            @for (i of [1, 2, 3, 4, 5]; track i) { <div class="h-16 rounded-xl bg-gray-100"></div> }
+          </div>
+        </div>
       </div>
+
+      <app-load-error *ngIf="loadFailed()" class="block max-w-3xl mx-auto px-6 py-16"
+                      message="Could not load this profile." (retry)="load()" />
 
       <!-- Error state -->
       <div *ngIf="errorMsg() as err" class="max-w-5xl mx-auto px-6 py-32 text-center">
@@ -240,7 +264,7 @@ const CHART_MIN_YEAR = 2021;
       <!-- Footer -->
       <footer class="border-t border-gray-100 mt-16">
         <div class="max-w-7xl mx-auto px-6 py-8 text-center text-sm text-gray-400">
-          Litrix Research Analytics · College of Computing & IT · Al-Baha University
+          Litrix Research Analytics · {{ collegeName }} · Al-Baha University
         </div>
       </footer>
 
@@ -369,25 +393,42 @@ const CHART_MIN_YEAR = 2021;
     </div>
   `,
 })
-export class PublicProfileComponent implements OnInit, AfterViewInit {
+export class PublicProfileComponent implements OnInit {
   private readonly api = inject(PublicApiService);
   private readonly route = inject(ActivatedRoute);
   private readonly destroyRef = inject(DestroyRef);
 
   readonly CHART_MIN_YEAR = CHART_MIN_YEAR;
   readonly rankLabel = rankLabel;
+  readonly collegeName = COLLEGE_NAME;
 
   readonly profile = signal<ResearcherProfile | null>(null);
+  /** A final answer, such as an unknown researcher. */
   readonly errorMsg = signal<string | null>(null);
+  /** No answer: the page offers Try again. */
+  readonly loadFailed = signal<boolean>(false);
+  private litrixId = '';
+  private request?: Subscription;
   readonly selectedPaper = signal<PaperDetailResponse | null>(null);
   // No default - an empty slug means "no tenant resolved yet / none given",
   // never a particular university.
   readonly tenantSlug = signal<string>('');
 
-  // Web-of-Science-style derived metrics (the public profile is lifetime by
-  // design, so these run off the per-paper lifetime citation counts).
+  // A server that does not send `official` yet gets the old page: every paper.
+  private readonly officialPapers = computed(() =>
+    (this.profile()?.papers ?? []).filter(p => p.official !== false));
+
+  readonly paperView = signal<'official' | 'all'>('official');
+  readonly paperViews = computed(() => [
+    { key: 'official' as const, label: 'Al-Baha papers', count: this.officialPapers().length },
+    { key: 'all' as const, label: 'All papers', count: this.profile()?.papers.length ?? 0 },
+  ]);
+  readonly visiblePapers = computed(() =>
+    this.paperView() === 'official' ? this.officialPapers() : this.profile()?.papers ?? []);
+
+  // Over the official papers of all years, with their total citations.
   readonly hIndex = computed(() => {
-    const cites = (this.profile()?.papers ?? [])
+    const cites = this.officialPapers()
       .map(p => p.citations ?? 0)
       .sort((a, b) => b - a);
     let h = 0;
@@ -395,13 +436,6 @@ export class PublicProfileComponent implements OnInit, AfterViewInit {
       if (cites[i] >= i + 1) h = i + 1; else break;
     }
     return h;
-  });
-
-  readonly avgCitations = computed(() => {
-    const papers = this.profile()?.papers ?? [];
-    if (!papers.length) return 0;
-    const total = papers.reduce((s, p) => s + (p.citations ?? 0), 0);
-    return Math.round((total / papers.length) * 10) / 10;
   });
 
   primaryName(p: ResearcherProfile | null): string {
@@ -427,7 +461,9 @@ export class PublicProfileComponent implements OnInit, AfterViewInit {
     this.coauthorsShown.update(n => n + this.COAUTHOR_BATCH);
   }
 
-  @ViewChild('citationsCanvas') citationsCanvas!: ElementRef<HTMLCanvasElement>;
+  private readonly citationsCanvas = viewChild<ElementRef<HTMLCanvasElement>>('citationsCanvas');
+  /** Draws when both the profile and its canvas are there, in whatever order they come. */
+  private readonly chartEffect = effect(() => this.renderCitationsChart());
   private citationsChart: Chart | null = null;
 
   // Subscribed, not a one-shot snapshot read: Angular's default
@@ -447,8 +483,11 @@ export class PublicProfileComponent implements OnInit, AfterViewInit {
       .subscribe((params) => {
         // Always clear whatever a PREVIOUS researcher/tenant loaded into
         // this same component instance before deciding what to do next.
+        this.request?.unsubscribe();
         this.profile.set(null);
         this.errorMsg.set(null);
+        this.loadFailed.set(false);
+        this.paperView.set('official');
         this.avatarError.set(false);
         this.coauthorsShown.set(this.COAUTHOR_BATCH);
 
@@ -469,25 +508,23 @@ export class PublicProfileComponent implements OnInit, AfterViewInit {
           this.errorMsg.set('Missing researcher ID in URL.');
           return;
         }
-        this.api.researcherProfile(litrixId).subscribe({
-          next: (p) => {
-            this.profile.set(p);
-            this.avatarError.set(false);
-            setTimeout(() => this.renderCitationsChart(), 0);
-          },
-          error: (err) => {
-            this.errorMsg.set(
-              err?.status === 404
-                ? `Researcher "${litrixId}" not found.`
-                : 'Could not load profile. Please try again.',
-            );
-          },
-        });
+        this.litrixId = litrixId;
+        this.load();
       });
   }
 
-  ngAfterViewInit(): void {
-    this.renderCitationsChart();
+  load(): void {
+    this.loadFailed.set(false);
+    this.request = this.api.researcherProfile(this.litrixId).subscribe({
+      next: (p) => {
+        this.profile.set(p);
+        this.avatarError.set(false);
+      },
+      error: (err) => {
+        if (err?.status === 404) this.errorMsg.set(`Researcher "${this.litrixId}" not found.`);
+        else this.loadFailed.set(true);
+      },
+    });
   }
 
   hasChartData(): boolean {
@@ -555,12 +592,13 @@ export class PublicProfileComponent implements OnInit, AfterViewInit {
 
   private renderCitationsChart(): void {
     const p = this.profile();
-    if (!p || !this.citationsCanvas) return;
+    const canvas = this.citationsCanvas()?.nativeElement;
+    if (!p || !canvas) return;
     const data = p.citations_by_year_chart.filter((d) => d.year >= CHART_MIN_YEAR);
     if (data.length === 0) return;
 
     if (this.citationsChart) this.citationsChart.destroy();
-    this.citationsChart = new Chart(this.citationsCanvas.nativeElement, {
+    this.citationsChart = new Chart(canvas, {
       type: 'line',
       data: {
         labels: data.map((d) => d.year.toString()),

@@ -2,15 +2,20 @@
 <main class="max-w-6xl mx-auto">
 
   @if (loading()) {
-    <div class="flex items-center justify-center py-24">
-      <div class="text-ink-400 text-sm">Loading insights…</div>
+    <app-server-wait class="block mb-6" />
+    <div aria-hidden="true" class="animate-pulse">
+      <div class="h-8 w-40 bg-ink-100 rounded mb-8"></div>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6">
+        @for (i of [1, 2, 3]; track i) { <div class="h-36 bg-ink-100 rounded-apple"></div> }
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        @for (i of [1, 2, 3, 4]; track i) { <div class="h-64 bg-ink-100 rounded-apple"></div> }
+      </div>
     </div>
   }
 
   @if (error()) {
-    <div class="bg-red-50 text-red-700 rounded-apple p-4 text-sm">
-      {{ error() }}
-    </div>
+    <app-load-error [message]="error()!" (retry)="loadOverview()" />
   }
 
   @if (data(); as d) {
@@ -22,7 +27,7 @@
           Litrix
         </h1>
         <p class="text-sm text-ink-500 mt-1">
-          College of Computing & Information Technology · Research Analytics
+          {{ collegeName }} · Research Analytics
         </p>
       </div>
 
@@ -155,18 +160,19 @@
       </div>
 
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Publications</div>
+        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Publications <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
         <div class="text-5xl font-semibold text-ink-700">{{ fmt(filteredTotals().papers) }}</div>
         <div class="text-ink-400 text-sm mt-2">
           {{ fmt(filteredTotals().q1_papers) }} in Q1 journals
-          <span class="text-ink-300">· confirmed Al-Baha</span>
+          <span class="text-ink-400">· {{ albahaOnly() ? 'confirmed Al-Baha' : 'any affiliation' }}</span>
         </div>
       </div>
 
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Citations</div>
+        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Citations <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
         <div class="text-5xl font-semibold text-accent">{{ fmt(filteredTotals().citations) }}</div>
-        <div class="text-ink-400 text-sm mt-2">avg h-index: {{ filteredTotals().avg_h_index | number:'1.1-1' }}</div>
+        <div class="text-ink-400 text-sm mt-2">Received in these years, by papers of any year</div>
+        <div class="text-ink-400 text-sm">avg h-index: {{ filteredTotals().avg_h_index | number:'1.1-1' }}</div>
       </div>
 
     </section>
@@ -174,13 +180,13 @@
     <!-- Index cards. A paper can be in both, so the two numbers are never added together. -->
     <section class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
       <div class="bg-white rounded-apple shadow-card p-6" title="Journal papers with a SCImago quartile">
-        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">SCImago Ranked</div>
+        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">SCImago Ranked <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
         <div class="text-5xl font-semibold text-ink-700">{{ fmt(scimagoRanked().total) }}</div>
         <app-quartile-breakdown class="block mt-2" [counts]="scimagoRanked().quartiles" />
       </div>
 
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Web of Science</div>
+        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Web of Science <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
         <div class="text-5xl font-semibold text-ink-700">{{ fmt(filteredTotals().isi_papers) }}</div>
         <app-wos-breakdown class="block mt-2" [counts]="filteredTotals().wos_breakdown" />
       </div>
@@ -273,7 +279,7 @@
       <div class="bg-white rounded-apple shadow-card p-6">
         <div class="flex items-baseline justify-between mb-4">
           <h2 class="text-sm font-semibold text-ink-700">Citations over Time</h2>
-          <div class="text-[10px] text-ink-400">trend by year</div>
+          <div class="text-[10px] text-ink-400">citations received each year</div>
         </div>
         <app-citations-chart [series]="citationSeries()" [height]="200" />
       </div>
@@ -281,7 +287,7 @@
       <!-- Quartile & Indexing donut -->
       <div class="bg-white rounded-apple shadow-card p-6">
         <div class="flex items-baseline justify-between mb-4">
-          <h2 class="text-sm font-semibold text-ink-700">Quartile & Indexing</h2>
+          <h2 class="text-sm font-semibold text-ink-700">Quartile & Indexing <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
           <button type="button" (click)="openClassifiedModal()"
                   class="text-[10px] text-accent hover:underline">
             view all papers
@@ -366,7 +372,7 @@
         @if (selectedDeptId() == null) {
           <div class="flex items-baseline justify-between mb-4">
             <h2 class="text-sm font-semibold text-ink-700">Top Departments</h2>
-            <div class="text-[10px] text-ink-400">by total publications</div>
+            <div class="text-[10px] text-ink-400">publications, {{ chartYears() }}</div>
           </div>
           @if (chartDepartments(); as bars) {
             <ul class="space-y-2.5">
@@ -403,7 +409,7 @@
         } @else {
           <!-- Single-department focus -->
           <div class="flex items-baseline justify-between mb-4">
-            <h2 class="text-sm font-semibold text-ink-700">Department Focus</h2>
+            <h2 class="text-sm font-semibold text-ink-700">Department Focus <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
             <button (click)="setDepartment('all')"
                     class="text-[11px] text-accent hover:text-accent-hover font-medium">
               ← Show all
@@ -451,7 +457,7 @@
     <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
       <div class="bg-white rounded-apple shadow-card p-6">
       <div class="flex items-baseline justify-between mb-4">
-        <h2 class="text-sm font-semibold text-ink-700">Publications by Venue Type</h2>
+        <h2 class="text-sm font-semibold text-ink-700">Publications by Venue Type <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
         <button type="button" (click)="openVenueModal()"
                 class="text-[10px] text-accent hover:underline">
           view all papers
@@ -519,9 +525,12 @@
     <!-- Department Research Statistics -->
     @if (!isHoD()) {
       <section class="bg-white rounded-apple shadow-card p-6 mb-8">
-      <h2 class="text-lg font-semibold text-ink-700 mb-6">
-        Department Research Statistics
+      <h2 class="text-lg font-semibold text-ink-700">
+        Department Research Statistics <span class="text-ink-400 font-normal normal-case tracking-normal">{{ chartYears() }}</span>
       </h2>
+      <p class="text-xs text-ink-500 mt-1 mb-6">
+        Citations are those received in each year. A paper shared by two departments counts in both.
+      </p>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
         @for (dept of visibleDepartments(); track dept.department_id) {
           <div class="border border-ink-200 rounded-lg p-5">
@@ -552,7 +561,7 @@
                     </tr>
                   }
                   <tr class="font-semibold text-ink-900">
-                    <td class="py-2">Total</td>
+                    <td class="py-2">Total {{ chartYears() }}</td>
                     <td class="py-2 text-right">{{ fmt(deptTotalPapers(dept)) }}</td>
                     <td class="py-2 text-right">{{ fmt(deptTotalCitations(dept)) }}</td>
                   </tr>
@@ -572,7 +581,7 @@
     <!-- Top Researchers -->
     @if (!isHoD()) {
       <section class="bg-white rounded-apple shadow-card p-6 mb-12">
-      <h2 class="text-lg font-semibold text-ink-700 mb-4">Top Researchers</h2>
+      <h2 class="text-lg font-semibold text-ink-700 mb-4">Top Researchers <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
       <ol class="divide-y divide-ink-200">
         @for (r of visibleTopResearchers(); track r.user_id) {
           <li class="flex items-center justify-between py-3">
@@ -614,6 +623,10 @@
         <div class="text-ink-400 text-sm py-8 text-center">Loading {{ selectedYear() }}…</div>
       }
 
+      @if (yearlyFailed()) {
+        <app-load-error message="Could not load this year." (retry)="loadYear(selectedYear())" />
+      }
+
       @if (!yearlyLoading() && yearlyData(); as yd) {
         @if (visibleYearlyDepartments().length === 0) {
           <div class="text-ink-400 text-sm py-8 text-center">No publications recorded for {{ yd.year }}.</div>
@@ -634,7 +647,7 @@
                       @if (dept.book_chapter_papers > 0) {
                         <span>{{ dept.book_chapter_papers }} Book Chapter</span><span>·</span>
                       }
-                      <span>{{ fmt(dept.total_citations) }} citations</span>
+                      <span title="Total citations to date of the papers published in this year">{{ fmt(dept.total_citations) }} citations to date</span>
                     </div>
                   </div>
                   <div class="text-2xl font-semibold text-ink-700 ml-4">{{ fmt(dept.total_papers) }}</div>
@@ -812,7 +825,8 @@
     
     @if (!isHoD()) {
       <section class="bg-white rounded-apple shadow-card p-6">
-      <h2 class="text-lg font-semibold text-ink-700 mb-4">Most-cited Papers</h2>
+      <h2 class="text-lg font-semibold text-ink-700">Most-cited Papers</h2>
+      <p class="text-xs text-ink-500 mt-1 mb-4">Published in {{ windowYears() }}, with their total citations to date.</p>
       <ol class="divide-y divide-ink-200">
         @for (p of visibleTopPapers(); track p.paper_id) {
           <li class="py-4">

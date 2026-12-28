@@ -62,6 +62,9 @@ def _resolve_tenant_or_404(tenant_slug):
     return row[0], None
 
 
+# An official paper: confirmed Al-Baha, not retracted, not excluded.
+OFFICIAL_SQL = f'({AFFILIATION_VERIFIED_SQL} AND {NOT_RETRACTED_SQL})'
+
 # Dashboard scope: the current biennium. Every PubYear aggregation is
 # constrained to these so the supervisor sees current output, not the
 # lifetime archive. To add a year later, append here and redeploy.
@@ -194,6 +197,8 @@ def overview(request, tenant_slug=None):
         'q1_papers':          row[3] or 0,
         'avg_h_index':        int(row[4] or 0),
         'pending_review':     row[5] or 0,
+        # Every year the dashboard covers, whatever ?year= asked for.
+        'dashboard_years':    list(DASHBOARD_YEARS),
     })
 
 
@@ -437,9 +442,9 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
         ''', [tenant_id, user_id, tenant_id])
         bio = cur.fetchone()
 
-        # Lifetime stats here, not biennium — a profile page should show the
-        # full career when a supervisor drills into one person.
-        cur.execute('''
+        # All years, not only the dashboard years. The same query gives the
+        # official numbers (the main ones) and the full career.
+        stats_sql = '''
             SELECT
                 COUNT(DISTINCT rp."PaperID")                         AS total_papers,
                 COALESCE(SUM(COALESCE(
@@ -457,11 +462,28 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             WHERE a."UserID" = %s AND rp."TenantID" = %s
               AND rp."ExcludedReason" IS NULL
-        ''', [user_id, tenant_id])
+        '''
+        cur.execute(f'{stats_sql} AND {OFFICIAL_SQL}', [user_id, tenant_id])
         stats_row = cur.fetchone()
+        cur.execute(stats_sql, [user_id, tenant_id])
+        career_row = cur.fetchone()
 
-        # Papers list — lifetime, no year filter, so the whole record shows.
-        cur.execute('''
+        # Citations received per year by the official papers, so the chart
+        # belongs to the main numbers. Researcher.CitationsByYear cannot be
+        # split by affiliation.
+        cur.execute(f'''
+            SELECT kv.key::int, SUM(kv.value::int)
+            FROM "ResearchPaper" rp
+            CROSS JOIN LATERAL jsonb_each_text(COALESCE(rp."CitationsByYear", '{{}}'::jsonb)) AS kv
+            WHERE rp."TenantID" = %s AND {OFFICIAL_SQL}
+              AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID" AND a."UserID" = %s)
+              AND kv.key ~ '^[0-9]{{4}}$' AND kv.value ~ '^[0-9]+$'
+            GROUP BY 1 ORDER BY 1
+        ''', [tenant_id, user_id])
+        citations_by_year_chart = [{'year': y, 'citations': int(n)} for y, n in cur.fetchall()]
+
+        # Papers list: the whole record, official papers first.
+        cur.execute(f'''
             SELECT
                 rp."PaperID",
                 rp."Title",
@@ -475,7 +497,8 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                     0)                                              AS citations,
                 j."JournalName",
                 paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
-                jr."ImpactFactor"
+                jr."ImpactFactor",
+                COALESCE({OFFICIAL_SQL}, FALSE)                     AS official
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
@@ -486,7 +509,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
             ) jr ON TRUE
             WHERE a."UserID" = %s AND rp."TenantID" = %s
               AND rp."ExcludedReason" IS NULL
-            ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
+            ORDER BY official DESC, rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
         ''', [user_id, tenant_id])
         papers = cur.fetchall()
         extra = fetch_paper_enrichment(cur, tenant_id, [p[0] for p in papers])
@@ -537,23 +560,6 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
             for r in cur.fetchall()
         ]
 
-    # Build the citations-by-year series from the researcher row (if any).
-    citations_by_year_chart: list[dict] = []
-    raw_cby = bio[11] if bio else None
-    if raw_cby:
-        import json as _json
-        if isinstance(raw_cby, str):
-            try:
-                raw_cby = _json.loads(raw_cby)
-            except Exception:
-                raw_cby = {}
-        citations_by_year_chart = sorted(
-            ({'year': int(y), 'citations': int(v)}
-             for y, v in (raw_cby or {}).items()
-             if str(y).isdigit()),
-            key=lambda x: x['year'],
-        )
-
     return response.Response({
         'user_id':         bio[0] if bio else None,
         'litrix_id':       bio[1] if bio else litrix_id,
@@ -576,6 +582,10 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
             'first_year':       stats_row[3],
             'last_year':        stats_row[4],
         },
+        'career': {
+            'total_papers':     career_row[0] or 0,
+            'total_citations':  career_row[1] or 0,
+        },
         'citations_by_year_chart': citations_by_year_chart,
         'papers': [
             {
@@ -589,6 +599,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 'journal_name':     p[7],
                 'quartile':         p[8],
                 'impact_factor':    p[9],
+                'official':         p[10],
                 **extra[p[0]],
             }
             for p in papers

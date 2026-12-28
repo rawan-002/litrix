@@ -74,7 +74,7 @@
           @if (invite()?.valid) {
             Complete your details below
           } @else {
-            Step 1 of 2 - Tell us about yourself
+            Step 1 of 3 - Tell us about yourself
           }
         </p>
 
@@ -297,7 +297,7 @@
       @if (step() === 'verify') {
         <h2 class="text-xl font-semibold text-ink-900 mb-1">Verify your email</h2>
         <p class="text-sm text-ink-500 mb-4">
-          Step 2 of 2 - We sent a 6-digit code to
+          Step 2 of 3 - We sent a 6-digit code to
           <span class="text-ink-700 font-medium">{{ registeredEmail() }}</span>
         </p>
 
@@ -356,6 +356,7 @@
           </div>
           <h2 class="text-xl font-semibold text-ink-900 mb-2">Almost there!</h2>
           <p class="text-sm text-ink-500 mb-6">
+            @if (!invite()?.valid) { Step 3 of 3 - }
             Your registration has been submitted for review.
             You'll receive an email once your account is approved.
           </p>

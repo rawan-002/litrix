@@ -9,6 +9,7 @@ import { RouterLink } from '@angular/router';
 import { LitrixApiService } from '../../services/litrix-api.service';
 import { AffiliationService } from '../../core/services/affiliation.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { yearRange } from '../../shared/utils/year-range';
 import { rankLabel } from '../../shared/utils/rank-label';
 
 
@@ -86,6 +87,8 @@ export class DepartmentsComponent {
     papers: number | null;
     citations: number | null;
   }>({ researchers: null, papers: null, citations: null });
+  /** "2011-2026": the years behind the cards and the totals. */
+  readonly years = signal('');
 
   readonly sorted = computed(() => {
     const key = this.sortBy();
@@ -99,26 +102,18 @@ export class DepartmentsComponent {
     return [...list].sort((a, b) => (b[key] ?? 0) - (a[key] ?? 0));
   });
 
-  // Header-strip totals across all departments.
+  // Header-strip totals across all departments. null = not known: adding up
+  // the cards would count a shared paper or person more than once.
   readonly totals = computed(() => {
     const list = this.departments();
+    // A HoD sees one card, already scoped, so its own numbers are the totals.
+    const only = list.length === 1 ? list[0] : null;
     const ov = this.overviewTotals();
-    // The de-duped overview figures only help when several departments show;
-    // a HoD sees one already-scoped card (and the overview endpoint itself
-    // is scoped to that same one department for a HoD), so fall back to the
-    // card's own numbers there.
-    const useOverviewCount = list.length > 1;
     return {
       depts:       list.length,
-      researchers: (useOverviewCount && ov.researchers != null)
-                   ? ov.researchers
-                   : list.reduce((s, d) => s + (d.total_researchers || 0), 0),
-      papers:      (useOverviewCount && ov.papers != null)
-                   ? ov.papers
-                   : list.reduce((s, d) => s + (d.total_papers || 0), 0),
-      citations:   (useOverviewCount && ov.citations != null)
-                   ? ov.citations
-                   : list.reduce((s, d) => s + (d.total_citations || 0), 0),
+      researchers: only ? only.total_researchers : ov.researchers,
+      papers:      only ? only.total_papers      : ov.papers,
+      citations:   only ? only.total_citations   : ov.citations,
     };
   });
 
@@ -137,13 +132,15 @@ export class DepartmentsComponent {
         this.api.getOverview(undefined, albahaOnly).subscribe({
           next: (r: any) => {
             const t = r?.totals || {};
+            this.years.set(yearRange(r?.focus_years));
             this.overviewTotals.set({
               researchers: typeof t.researchers === 'number' ? t.researchers : null,
               papers:      typeof t.papers === 'number' ? t.papers : null,
               citations:   typeof t.citations === 'number' ? t.citations : null,
             });
           },
-          error: () => { /* fall back to the card sum */ },
+          // Drop the totals of the other filter state; the strip shows "-".
+          error: () => this.overviewTotals.set({ researchers: null, papers: null, citations: null }),
         });
       });
     });

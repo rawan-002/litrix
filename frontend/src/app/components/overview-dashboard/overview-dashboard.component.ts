@@ -10,6 +10,7 @@ import {
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient, HttpParams } from '@angular/common/http';
+import { Subscription } from 'rxjs';
 import { LitrixApiService } from '../../services/litrix-api.service';
 import { AuthService } from '../../core/services/auth.service';
 import { AffiliationService } from '../../core/services/affiliation.service';
@@ -18,6 +19,9 @@ import {
 } from '../../models/litrix.models';
 import { environment } from '../../../environments/environment';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { yearRange } from '../../shared/utils/year-range';
+import { COLLEGE_NAME } from '../../core/college';
+import { LoadErrorComponent, ServerWaitComponent } from '../../shared/load-state/load-state.component';
 import { PaperDetailModalComponent } from
   '../paper-detail-modal/paper-detail-modal.component';
 import { CitationsChartComponent } from
@@ -38,7 +42,7 @@ interface DonutSlice {
 @Component({
   selector: 'app-overview-dashboard',
   standalone: true,
-  imports: [WosBadgeComponent, WosBreakdownComponent, QuartileBreakdownComponent, CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
+  imports: [LoadErrorComponent, ServerWaitComponent, WosBadgeComponent, WosBreakdownComponent, QuartileBreakdownComponent, CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
   templateUrl: './overview-dashboard.component.html',
 })
 export class OverviewDashboardComponent implements OnInit {
@@ -78,6 +82,7 @@ export class OverviewDashboardComponent implements OnInit {
     }
   }
 
+  readonly collegeName = COLLEGE_NAME;
   readonly data    = signal<OverviewPayload | null>(null);
   /** First load only - shows the full-screen skeleton. */
   readonly loading = signal<boolean>(true);
@@ -144,15 +149,12 @@ export class OverviewDashboardComponent implements OnInit {
     // institution-wide value for the single-dept case.
     const dept = this.visibleDepartments()[0];
     if (!dept) return d.totals;
-    const papers = (dept.by_year || []).reduce(
-      (a: number, y: any) => a + (y.papers || 0), 0);
-    const citations = (dept.by_year || []).reduce(
-      (a: number, y: any) => a + (y.citations || 0), 0);
     return {
       researchers:        dept.total_researchers   ?? 0,
       active_researchers: dept.active_researchers  ?? 0,
-      papers,
-      citations,
+      // The whole window, as for the college. by_year starts later.
+      papers:             dept.total_papers        ?? 0,
+      citations:          dept.total_citations     ?? 0,
       q1_papers:          dept.total_q1_papers     ?? 0,
       q2_papers:          dept.total_q2_papers     ?? 0,
       q3_papers:          dept.total_q3_papers     ?? 0,
@@ -171,6 +173,10 @@ export class OverviewDashboardComponent implements OnInit {
       pending_review:     d.totals.pending_review ?? 0,
     };
   });
+
+  /** The years behind the totals, and the shorter range of the charts and the department tables. */
+  readonly windowYears = computed(() => yearRange(this.data()?.focus_years));
+  readonly chartYears = computed(() => yearRange(this.data()?.chart_years ?? this.data()?.focus_years));
 
   /** Papers with a SCImago quartile: the same numbers as the Q1-Q4 slices of the quartile donut. */
   readonly scimagoRanked = computed(() => {
@@ -206,25 +212,16 @@ export class OverviewDashboardComponent implements OnInit {
   // Chart geometry below is computed from the filtered data as inline SVG,
   // matching the rest of the app's charts.
 
-  private bucketByYear(): { year: number; papers: number; citations: number }[] {
-    const buckets = new Map<number, { papers: number; citations: number }>();
-    for (const dept of this.visibleDepartments()) {
-      for (const y of dept.by_year || []) {
-        if (y.year == null) continue;
-        const cur = buckets.get(y.year) ?? { papers: 0, citations: 0 };
-        cur.papers    += y.papers    || 0;
-        cur.citations += y.citations || 0;
-        buckets.set(y.year, cur);
-      }
-    }
-    return [...buckets.entries()]
-      .sort(([a], [b]) => a - b)
-      .map(([year, v]) => ({ year, ...v }));
-  }
+  /** Papers and citations per year: of the selected department, or of the
+   *  whole scope as the server counts it (each paper once). */
+  private readonly yearSeries = computed<{ year: number; papers: number; citations: number }[]>(() =>
+    this.selectedDeptId() == null
+      ? this.data()?.by_year ?? []
+      : this.visibleDepartments()[0]?.by_year ?? []);
 
   /** Publications-per-year bar chart. */
   readonly chartPublications = computed(() => {
-    const series = this.bucketByYear();
+    const series = this.yearSeries();
     if (!series.length) return null;
     return this.buildBars(series.map(s => ({ label: s.year, value: s.papers })));
   });
@@ -232,7 +229,7 @@ export class OverviewDashboardComponent implements OnInit {
   /** Series for the shared <app-citations-chart> - that component owns the
    *  geometry + hover so the trend looks identical across pages. */
   readonly citationSeries = computed(() =>
-    this.bucketByYear().map(s => ({ year: s.year, citations: s.citations })),
+    this.yearSeries().map(s => ({ year: s.year, citations: s.citations })),
   );
 
   /** Department comparison: horizontal bars by total papers. */
@@ -475,6 +472,8 @@ export class OverviewDashboardComponent implements OnInit {
   readonly selectedYear = signal<number>(new Date().getFullYear());
   readonly yearlyData     = signal<YearlyBreakdownPayload | null>(null);
   readonly yearlyLoading  = signal<boolean>(false);
+  readonly yearlyFailed   = signal<boolean>(false);
+  private yearlyRequest?: Subscription;
   readonly expandedDeptId = signal<number | null>(null);
 
   /** Yearly breakdown scoped to the page's department filter: when a dept is
@@ -523,6 +522,7 @@ export class OverviewDashboardComponent implements OnInit {
     // data on screen and just flag a background refresh.
     if (this.data()) this.refreshing.set(true);
     else this.loading.set(true);
+    this.error.set(null);
 
     const seq = ++this.reqSeq;
     const years = [...this.selectedYears()];
@@ -533,10 +533,10 @@ export class OverviewDashboardComponent implements OnInit {
         this.loading.set(false);
         this.refreshing.set(false);
       },
-      error: (err) => {
+      error: () => {
         if (seq !== this.reqSeq) return;
         // Keep showing the last good data on a refresh failure.
-        if (!this.data()) this.error.set(`Failed to load: ${err.message}`);
+        if (!this.data()) this.error.set('Could not load the dashboard.');
         this.loading.set(false);
         this.refreshing.set(false);
       },
@@ -595,12 +595,18 @@ export class OverviewDashboardComponent implements OnInit {
     this.selectedYear.set(year);
     this.expandedDeptId.set(null);
     this.yearlyLoading.set(true);
-    this.api.getYearlyBreakdown(year).subscribe({
+    this.yearlyFailed.set(false);
+    this.yearlyData.set(null);
+    this.yearlyRequest?.unsubscribe();
+    this.yearlyRequest = this.api.getYearlyBreakdown(year).subscribe({
       next: (payload) => {
         this.yearlyData.set(payload);
         this.yearlyLoading.set(false);
       },
-      error: () => this.yearlyLoading.set(false),
+      error: () => {
+        this.yearlyFailed.set(true);
+        this.yearlyLoading.set(false);
+      },
     });
   }
 

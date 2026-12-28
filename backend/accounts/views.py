@@ -18,6 +18,7 @@ import academic_rank
 # Imported by name as well: _lookup_existing_for_registration() has a
 # parameter called academic_rank that shadows the module.
 from academic_rank import canonical_rank_or_raw, is_same_rank
+from analytics.kpi_queries import AFFILIATION_VERIFIED_SQL, NOT_RETRACTED_SQL
 from json_utils import as_json
 from wos_export import normalize_researcher_id
 
@@ -361,24 +362,33 @@ def public_departments(request):
 @permission_classes([permissions.AllowAny])
 def public_stats(request):
     """Headline counts for the public landing page — aggregates only, no auth,
-    no PII. Cheap to compute, so it just recomputes on every load."""
+    no PII. Cheap to compute, so it just recomputes on every load.
+
+    A paper counts by the rule of the public dashboard (public_views.overview):
+    official and written by a member. Here it is all years, there the dashboard
+    years."""
+    official = f"""
+        SELECT COUNT(*) FROM "ResearchPaper" rp
+        WHERE rp."TenantID" = 1 AND {AFFILIATION_VERIFIED_SQL} AND {NOT_RETRACTED_SQL}
+          AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID")
+    """
     with connection.cursor() as cur:
-        cur.execute("""
+        # The empty parameter list makes execute() turn the %% of NOT_RETRACTED_SQL into %.
+        cur.execute(f"""
             SELECT
                 (SELECT COUNT(*) FROM "Users"
-                 WHERE "UserType" = 'Researcher')                AS researchers,
-                (SELECT COUNT(*) FROM "ResearchPaper"
-                 WHERE "ExcludedReason" IS NULL)                 AS papers,
+                 WHERE "UserType" = 'Researcher' AND "IsActive" = TRUE
+                   AND "TenantID" = 1)                           AS researchers,
+                ({official})                                     AS papers,
                 (SELECT COUNT(DISTINCT "JournalID")
                  FROM "JournalRankings"
                  WHERE "Quartile" = 'Q1'
                    AND "Source" = 'SCImago')                     AS q1_journals,
                 (SELECT COUNT(*) FROM "Department"
                  WHERE "TenantID" = 1)                           AS departments,
-                (SELECT COUNT(*) FROM "ResearchPaper"
-                 WHERE "PubYear" = EXTRACT(YEAR FROM NOW())::int
-                   AND "ExcludedReason" IS NULL)                  AS papers_this_year
-        """)
+                ({official} AND rp."PubYear" = EXTRACT(YEAR FROM NOW())::int)
+                                                                 AS papers_this_year
+        """, [])
         r = cur.fetchone()
     return Response({
         'researchers':      r[0],

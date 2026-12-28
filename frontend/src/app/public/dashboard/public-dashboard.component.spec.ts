@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { BehaviorSubject } from 'rxjs';
-import { ActivatedRoute, convertToParamMap, ParamMap } from '@angular/router';
+import { ActivatedRoute, convertToParamMap, ParamMap, provideRouter } from '@angular/router';
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { PublicDashboardComponent } from './public-dashboard.component';
@@ -124,5 +124,96 @@ describe('PublicDashboardComponent - tenant switch while component is reused', (
     expect(fixture.componentInstance.overview()).toBeNull();
     expect(fixture.componentInstance.loadFailed()).toBe(true);
     httpMock.expectNone(() => true);
+  });
+});
+
+describe('PublicDashboardComponent - what a visitor sees while and after loading', () => {
+  let http: HttpTestingController;
+
+  function open() {
+    TestBed.configureTestingModule({
+      imports: [PublicDashboardComponent],
+      providers: [
+        provideHttpClient(), provideHttpClientTesting(), provideRouter([]),
+        { provide: ActivatedRoute, useValue: { paramMap: new BehaviorSubject(convertToParamMap({ tenantSlug: 'uni' })) } },
+      ],
+    });
+    http = TestBed.inject(HttpTestingController);
+    const fixture = TestBed.createComponent(PublicDashboardComponent);
+    fixture.detectChanges();
+    return { fixture, el: fixture.nativeElement as HTMLElement };
+  }
+
+  function answer(years = [2025, 2026]) {
+    http.match(r => !r.url.includes('/kpis/')).filter(r => !r.cancelled).forEach(r => r.flush(
+      r.request.url.includes('/overview/')
+        ? { total_papers: 147, total_researchers: 75, total_citations: 10, q1_papers: 3, avg_h_index: 1, dashboard_years: years }
+        : { results: [] }));
+  }
+
+  /** The page as a visitor sees it: without the parts that are hidden. */
+  function visible(el: HTMLElement): string {
+    const copy = el.cloneNode(true) as HTMLElement;
+    copy.querySelectorAll('[hidden]').forEach(e => e.remove());
+    return copy.textContent!.replace(/\s+/g, ' ');
+  }
+  const WAIT = 'Starting the server, this can take up to a minute';
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('shows skeletons, and explains the wait after 5 seconds', () => {
+    const { fixture, el } = open();
+    expect(el.querySelector('.animate-pulse')).not.toBeNull();
+    vi.advanceTimersByTime(4900);
+    fixture.detectChanges();
+    expect(visible(el)).not.toContain(WAIT);
+    vi.advanceTimersByTime(200);
+    fixture.detectChanges();
+    expect(visible(el)).toContain(WAIT);
+    expect(visible(el)).not.toContain('No researchers found');
+  });
+
+  it('says "No researchers found" only after a successful answer', () => {
+    const { fixture, el } = open();
+    answer();
+    fixture.detectChanges();
+    expect(visible(el)).toContain('No researchers found');
+    expect(visible(el)).toContain('147');
+    expect(visible(el)).not.toContain(WAIT);
+  });
+
+  it('shows a message with Try again on failure, and loads again', () => {
+    const { fixture, el } = open();
+    http.match(r => r.url.includes('/overview/'))[0].error(new ProgressEvent('error'));
+    fixture.detectChanges();
+    expect(visible(el)).toContain('Could not load the dashboard.');
+    expect(visible(el)).not.toContain('No researchers found');
+    [...el.querySelectorAll('button')].find(b => b.textContent === 'Try again')!.click();
+    fixture.detectChanges();
+    expect(visible(el)).not.toContain('Could not load');
+    answer();
+    fixture.detectChanges();
+    expect(visible(el)).toContain('147');
+  });
+
+  it('does not fail because of the hidden KPI section', () => {
+    const { fixture, el } = open();
+    http.expectOne(r => r.url.includes('/kpis/')).error(new ProgressEvent('error'));
+    answer();
+    fixture.detectChanges();
+    expect(visible(el)).toContain('147');
+  });
+
+  it('names the years the server sent', () => {
+    const { fixture, el } = open();
+    answer([2026, 2027]);
+    fixture.detectChanges();
+    const pills = () => [...el.querySelectorAll('header button')].map(b => b.textContent!.trim());
+    expect(pills()).toEqual(['2026-2027', '2026', '2027', 'Export Excel']);
+    fixture.componentInstance.setGlobalYear(2026);
+    fixture.detectChanges();
+    expect(pills()[0]).toBe('2026-2027');
+    expect(http.match(r => r.url.includes('/overview/?year=2026')).length).toBe(1);
   });
 });

@@ -124,8 +124,8 @@ describe('OverviewDashboardComponent SCImago Ranked', () => {
       total: b.parentElement!.children[1].textContent!.trim(),
       parts: [...b.querySelectorAll('span')].map(s => s.textContent),
     }));
-  const card = (total: string, parts: string[]) =>
-    ({ title: 'Journal papers with a SCImago quartile', label: 'SCImago Ranked', total, parts });
+  const card = (total: string, parts: string[], label = 'SCImago Ranked 2025') =>
+    ({ title: 'Journal papers with a SCImago quartile', label, total, parts });
 
   function expectSameAsDonut(c: OverviewDashboardComponent) {
     const slices = c.chartQuartile()!.slices.filter(s => s.label !== 'Unranked');
@@ -144,8 +144,8 @@ describe('OverviewDashboardComponent SCImago Ranked', () => {
     const fixture = open();
     fixture.componentInstance.setDepartment(5);
     fixture.detectChanges();
-    const expected = card('10', ['Q1 5', 'Q3 3', 'Q4 2']);
-    expect(ranked(fixture.nativeElement)).toEqual([expected, expected]);
+    const parts = ['Q1 5', 'Q3 3', 'Q4 2'];
+    expect(ranked(fixture.nativeElement)).toEqual([card('10', parts), card('10', parts, 'SCImago Ranked')]);
     expect(fixture.nativeElement.textContent).not.toContain('Scopus');
     expectSameAsDonut(fixture.componentInstance);
   });
@@ -160,5 +160,83 @@ describe('OverviewDashboardComponent SCImago Ranked', () => {
     fixture.detectChanges();
     expect(ranked(fixture.nativeElement)[0]).toEqual(card('3', ['Q3 1', 'Q4 2']));
     expectSameAsDonut(fixture.componentInstance);
+  });
+});
+
+describe('OverviewDashboardComponent numbers per year', () => {
+  const dept = (department_id: number, papers: number, citations: number) => ({
+    ...DEPT, department_id, department_name: `Department ${department_id}`, total_papers: papers + 20, total_citations: citations + 300,
+    by_year: [{ year: 2025, papers: 1, citations: 2 }, { year: 2026, papers, citations }],
+  });
+  const SHARED = {
+    ...PAYLOAD, focus_years: [2024, 2025, 2026], chart_years: [2025, 2026], departments: [dept(5, 80, 40), dept(6, 74, 30)],
+    by_year: [{ year: 2025, papers: 2, citations: 3 }, { year: 2026, papers: 147, citations: 61 }],
+  };
+  let http: HttpTestingController;
+
+  function open() {
+    TestBed.configureTestingModule({
+      imports: [OverviewDashboardComponent],
+      providers: [
+        provideHttpClient(), provideHttpClientTesting(), provideRouter([]),
+        { provide: AuthService, useValue: { hasPermission: () => true, user: () => null } },
+      ],
+    });
+    http = TestBed.inject(HttpTestingController);
+    const fixture = TestBed.createComponent(OverviewDashboardComponent);
+    fixture.detectChanges();
+    return fixture;
+  }
+  const overview = () => http.match(r => r.url.endsWith('/stats/overview/')).filter(r => !r.cancelled);
+  const series = (c: OverviewDashboardComponent) =>
+    [c.chartPublications()!.bars.map(b => b.value), c.citationSeries().map(s => s.citations)];
+  const text = (f: ComponentFixture<unknown>) => (f.nativeElement as HTMLElement).textContent!.replace(/\s+/g, ' ');
+
+  it('uses the distinct papers of the server, not the sum of the departments', () => {
+    const fixture = open();
+    overview().forEach(r => r.flush(SHARED));
+    expect(series(fixture.componentInstance)).toEqual([[2, 147], [3, 61]]);
+    fixture.componentInstance.setDepartment(6);
+    expect(series(fixture.componentInstance)).toEqual([[1, 74], [2, 30]]);
+  });
+
+  it('counts the same years for a selected department as for the college', () => {
+    const fixture = open();
+    overview().forEach(r => r.flush(SHARED));
+    fixture.componentInstance.setDepartment(5);
+    const totals = fixture.componentInstance.filteredTotals();
+    expect([totals.papers, totals.citations]).toEqual([100, 340]);
+  });
+
+  it('says which years the totals and the department tables cover', () => {
+    const fixture = open();
+    overview().forEach(r => r.flush(SHARED));
+    fixture.detectChanges();
+    expect(text(fixture)).toContain('Publications 2024-2026');
+    expect(text(fixture)).toContain('publications, 2025-2026');
+    expect(text(fixture)).toContain('Department Research Statistics 2025-2026');
+    expect(text(fixture)).toContain('Received in these years, by papers of any year');
+  });
+
+  it('offers Try again when the overview or one year cannot be loaded', () => {
+    const fixture = open();
+    const click = () => {
+      [...fixture.nativeElement.querySelectorAll('button')].find((b: HTMLElement) => b.textContent === 'Try again')!.click();
+      fixture.detectChanges();
+    };
+    expect(fixture.nativeElement.querySelector('.animate-pulse')).not.toBeNull();
+    overview().forEach(r => r.error(new ProgressEvent('error')));
+    fixture.detectChanges();
+    expect(text(fixture)).toContain('Could not load the dashboard.');
+    click();
+    expect(text(fixture)).not.toContain('Could not load');
+    overview().forEach(r => r.flush(SHARED));
+    http.expectOne(r => r.url.endsWith('/yearly-breakdown/')).error(new ProgressEvent('error'));
+    fixture.detectChanges();
+    expect(text(fixture)).toContain('Could not load this year.');
+    click();
+    http.expectOne(r => r.url.endsWith('/yearly-breakdown/')).flush({ year: 2026, departments: [], papers: [] });
+    fixture.detectChanges();
+    expect(text(fixture)).toContain('No publications recorded for 2026.');
   });
 });

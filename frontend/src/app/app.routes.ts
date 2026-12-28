@@ -18,18 +18,21 @@ export const routes: Routes = [
 
   {
     path: 'login',
+    title: 'Sign in',
     loadComponent: () =>
       import('./auth/login/login.component').then((m) => m.LoginComponent),
     canActivate: [guestGuard],
   },
   {
     path: 'register',
+    title: 'Create account',
     loadComponent: () =>
       import('./auth/register/register.component').then((m) => m.RegisterComponent),
     canActivate: [guestGuard],
   },
   {
     path: 'forgot-password',
+    title: 'Reset password',
     loadComponent: () =>
       import('./auth/forgot-password/forgot-password.component').then(
         (m) => m.ForgotPasswordComponent,
@@ -42,12 +45,14 @@ export const routes: Routes = [
   // Backed by the AllowAny /api/public/* endpoints.
   {
     path: 'public/:tenantSlug/dashboard',
+    title: 'College dashboard',
     loadComponent: () =>
       import('./public/dashboard/public-dashboard.component')
         .then((m) => m.PublicDashboardComponent),
   },
   {
     path: 'public/:tenantSlug/researcher/:litrixId',
+    title: 'Researcher',
     loadComponent: () =>
       import('./public/profile/public-profile.component')
         .then((m) => m.PublicProfileComponent),
@@ -61,6 +66,7 @@ export const routes: Routes = [
     children: [
       {
         path: '',
+        title: 'Dashboard',
         loadComponent: () =>
           import('./pages/dashboard-router/dashboard-router.component')
             .then((m) => m.DashboardRouterComponent),
@@ -68,6 +74,7 @@ export const routes: Routes = [
       // Canonical profile URL, keyed on the public Lit-NNNNNN id.
       {
         path: 'profile/:litrixId',
+        title: 'Researcher',
         loadComponent: () =>
           import('./components/researcher-profile/researcher-profile.component')
             .then((m) => m.ResearcherProfileComponent),
@@ -75,12 +82,14 @@ export const routes: Routes = [
       // Legacy alias so old links don't 404 - the component reads either param.
       {
         path: 'researcher/:id',
+        title: 'Researcher',
         loadComponent: () =>
           import('./components/researcher-profile/researcher-profile.component')
             .then((m) => m.ResearcherProfileComponent),
       },
       {
         path: 'admin/registrations',
+        title: 'Registrations',
         loadComponent: () =>
           import('./pages/admin/registrations/registrations.component')
             .then((m) => m.RegistrationsComponent),
@@ -88,6 +97,7 @@ export const routes: Routes = [
       },
       {
         path: 'admin/invitations',
+        title: 'Invitations',
         loadComponent: () =>
           import('./pages/admin/invitations/invitations.component')
             .then((m) => m.InvitationsComponent),
@@ -95,12 +105,14 @@ export const routes: Routes = [
       },
       {
         path: 'admin/users',
+        title: 'Users',
         loadComponent: () =>
           import('./pages/admin/users/users.component').then((m) => m.UsersComponent),
         canActivate: [permissionGuard('manage_users')],
       },
       {
         path: 'admin/audit',
+        title: 'Audit log',
         loadComponent: () =>
           import('./pages/admin/audit/audit.component').then((m) => m.AuditComponent),
         canActivate: [permissionGuard('view_audit_log')],
@@ -112,6 +124,7 @@ export const routes: Routes = [
       // guard is a UX convenience only, never the real security boundary.
       {
         path: 'admin/duplicate-papers',
+        title: 'Duplicate papers',
         loadComponent: () =>
           import('./pages/admin/duplicate-papers/candidates-list.component')
             .then((m) => m.CandidatesListComponent),
@@ -119,6 +132,7 @@ export const routes: Routes = [
       },
       {
         path: 'admin/duplicate-papers/plan/:survivorId/:loserId',
+        title: 'Merge plan',
         loadComponent: () =>
           import('./pages/admin/duplicate-papers/plan-review.component')
             .then((m) => m.PlanReviewComponent),
@@ -126,6 +140,7 @@ export const routes: Routes = [
       },
       {
         path: 'admin/duplicate-papers/approvals',
+        title: 'Merge approvals',
         loadComponent: () =>
           import('./pages/admin/duplicate-papers/approvals-list.component')
             .then((m) => m.ApprovalsListComponent),
@@ -133,6 +148,7 @@ export const routes: Routes = [
       },
       {
         path: 'admin/duplicate-papers/approvals/:approvalId',
+        title: 'Merge approval',
         loadComponent: () =>
           import('./pages/admin/duplicate-papers/approval-detail.component')
             .then((m) => m.ApprovalDetailComponent),
@@ -145,6 +161,7 @@ export const routes: Routes = [
       // boundary" posture as the duplicate-papers routes above.
       {
         path: 'admin/affiliation-review',
+        title: 'Affiliation review',
         loadComponent: () =>
           import('./pages/admin/affiliation-review/queue-list.component')
             .then((m) => m.QueueListComponent),
@@ -153,6 +170,7 @@ export const routes: Routes = [
       // Author matches that need a person. The API allows user_type Admin only.
       {
         path: 'admin/author-reconciliation',
+        title: 'Author reconciliation',
         loadComponent: () =>
           import('./admin/author-reconciliation/author-reconciliation.component')
             .then((m) => m.AuthorReconciliationComponent),
@@ -165,6 +183,7 @@ export const routes: Routes = [
       // posture as the affiliation-review/duplicate-papers routes above.
       {
         path: 'admin/paper-submissions',
+        title: 'Paper submissions',
         loadComponent: () =>
           import('./pages/admin/paper-submissions/paper-submissions-queue.component')
             .then((m) => m.PaperSubmissionsQueueComponent),
@@ -172,6 +191,7 @@ export const routes: Routes = [
       },
       {
         path: 'admin/paper-submissions/:submissionId',
+        title: 'Paper submission',
         loadComponent: () =>
           import('./pages/admin/paper-submissions/paper-submission-detail.component')
             .then((m) => m.PaperSubmissionDetailComponent),
@@ -179,12 +199,14 @@ export const routes: Routes = [
       },
       {
         path: 'admin/sync',
+        title: 'Sync',
         loadComponent: () =>
           import('./pages/admin/sync/sync.component').then((m) => m.SyncComponent),
         canActivate: [permissionGuard('trigger_sync')],
       },
       {
         path: 'admin/wos-import',
+        title: 'Web of Science import',
         loadComponent: () =>
           import('./pages/admin/wos-import/wos-import.component').then((m) => m.WosImportComponent),
         canActivate: [permissionGuard('trigger_sync')],
@@ -196,6 +218,7 @@ export const routes: Routes = [
       // the system" action is already gated on it).
       {
         path: 'admin/papers/new',
+        title: 'Add paper',
         loadComponent: () =>
           import('./pages/admin/manual-paper-entry/manual-paper-entry.component')
             .then((m) => m.ManualPaperEntryComponent),
@@ -203,6 +226,7 @@ export const routes: Routes = [
       },
       {
         path: 'admin/roles',
+        title: 'Roles',
         loadComponent: () =>
           import('./pages/admin/roles/roles.component').then((m) => m.RolesComponent),
         canActivate: [permissionGuard('manage_roles')],
@@ -211,6 +235,7 @@ export const routes: Routes = [
       // from the API.
       {
         path: 'admin/kpis',
+        title: 'Accreditation KPIs',
         loadComponent: () =>
           import('./pages/admin/kpis/kpis.component').then((m) => m.KpisComponent),
         canActivate: [permissionGuard('view_all_researchers', 'view_dept_researchers')],
@@ -218,6 +243,7 @@ export const routes: Routes = [
       {
         // Visible to anyone who can manage campaigns or view reports.
         path: 'admin/research-reports',
+        title: 'Research reports',
         loadComponent: () =>
           import('./pages/admin/campaigns/campaigns.component')
             .then((m) => m.CampaignsComponent),
@@ -227,17 +253,20 @@ export const routes: Routes = [
       // when there are no active campaigns, so authGuard alone is enough.
       {
         path: 'my-reports',
+        title: 'My reports',
         loadComponent: () =>
           import('./pages/my-reports/my-reports.component').then((m) => m.MyReportsComponent),
       },
       {
         path: 'my-reports/:id',
+        title: 'My report',
         loadComponent: () =>
           import('./pages/my-reports/my-report-detail.component')
             .then((m) => m.MyReportDetailComponent),
       },
       {
         path: 'departments',
+        title: 'Departments',
         loadComponent: () =>
           import('./pages/departments/departments.component')
             .then((m) => m.DepartmentsComponent),
@@ -249,6 +278,7 @@ export const routes: Routes = [
       // on whoever's viewing by default.
       {
         path: 'network',
+        title: 'Research network',
         loadComponent: () =>
           import('./pages/network/network.component').then((m) => m.NetworkComponent),
       },
@@ -257,6 +287,7 @@ export const routes: Routes = [
       // backend lands later.
       {
         path: 'ai',
+        title: 'Litrix AI',
         loadComponent: () =>
           import('./pages/ai/litrix-ai.component')
             .then(m => m.LitrixAiComponent),
@@ -274,16 +305,19 @@ export const routes: Routes = [
       },
       {
         path: 'settings',
+        title: 'Settings',
         loadComponent: () =>
           import('./pages/settings/settings.component').then((m) => m.SettingsComponent),
       },
       {
         path: 'search',
+        title: 'Search',
         loadComponent: () =>
           import('./pages/search/search.component').then((m) => m.SearchComponent),
       },
       {
         path: 'notifications',
+        title: 'Notifications',
         loadComponent: () =>
           import('./pages/notifications/notifications.component')
             .then((m) => m.NotificationsComponent),
