@@ -42,9 +42,4 @@ describe('WelcomeComponent', () => {
     fixture.detectChanges();
     expect(values()).toEqual(['12']);
   });
-
-  it('links to the public dashboard', () => {
-    const link = [...open().el.querySelectorAll('a')].find(a => a.textContent?.includes('View the college dashboard'));
-    expect(link?.getAttribute('href')).toBe('/public/albaha-ccit/dashboard');
-  });
 });

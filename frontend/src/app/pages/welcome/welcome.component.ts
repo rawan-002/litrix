@@ -6,7 +6,6 @@ import { CommonModule } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
 import { Router, RouterLink } from '@angular/router';
 import { environment } from '../../../environments/environment';
-import { COLLEGE_SLUG } from '../../core/college';
 
 interface PublicStats {
   researchers:      number;
@@ -25,7 +24,6 @@ export class WelcomeComponent implements OnInit {
   private http   = inject(HttpClient);
   private router = inject(Router);
 
-  readonly collegeSlug = COLLEGE_SLUG;
   readonly loading = signal<boolean>(true);
   readonly year    = new Date().getFullYear();
 
