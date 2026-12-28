@@ -4,7 +4,8 @@ classify() puts every record in exactly one group and writes nothing:
 
   stored   already in Litrix: what the import would add to it
   ready    new, and a member is proven: the saved ResearcherID or a printed ORCID is
-           beside a name that fits, and Al-Baha is a printed author address
+           beside a name that fits, and that author's own printed address is Al-Baha
+           and not only another college there
   review   new, but a person must decide. `blocked` ones cannot be imported at all
   skipped  not imported, with the reason
 
@@ -33,8 +34,8 @@ from department_attribution import matcher
 from non_paper_filter import classify_non_paper_title
 from preprint_filter import preprint_doi_needs_review, should_auto_exclude_preprint
 from wos_export import (
-    NEW_PAPER_COLUMNS, REQUIRED_COLUMNS, WosExportError, badge_names, find_author, newest_records, read_export,
-    record_url,
+    MANY_AUTHORS, NEW_PAPER_COLUMNS, REQUIRED_COLUMNS, WosExportError, badge_names, find_author, newest_records,
+    read_export, record_url,
 )
 from wos_service import address_unit, new_papers, stored_papers
 
@@ -124,6 +125,11 @@ def _has_albaha(author):
     return any(map(_is_albaha, author.addresses))
 
 
+def _another_college(author):
+    """Each printed Al-Baha address of this author clearly names another college."""
+    return address_unit.all_other([a for a in author.addresses if _is_albaha(a)])
+
+
 def _split_names(text):
     return [n.strip() for n in text.split(';') if n.strip()]
 
@@ -150,8 +156,9 @@ def _works_from_export(record):
 class _Members:
     """The members of the tenant and how they are found among the printed authors.
 
-    A member who is found by the name alone is not suggested when each Al-Baha address
-    of that author clearly names another college (address_unit.py)."""
+    Web of Science mixes the ResearcherIDs of namesakes, so an identifier proves a member
+    only beside an own Al-Baha address that is not another college (address_unit.py). A
+    member who is found by the name alone is not suggested at another college at all."""
 
     def __init__(self, conn, tenant_id, users):
         self.users, self.everyone = users, list(users.values())
@@ -176,6 +183,10 @@ class _Members:
                 unsure[uid] = author, 'researcher_id_differs'
             elif stored_papers.middle_initial_conflict(author.name, user):      # None: one side has no middle name
                 unsure[uid] = author, author_linking.MIDDLE_INITIAL
+            elif not _has_albaha(author):
+                unsure[uid] = author, 'identifier_not_albaha'
+            elif _another_college(author):
+                unsure[uid] = author, 'identifier_other_college'
             else:
                 proven[uid] = author, basis
         by_name = {a.name: a for a in record.authors}
@@ -189,13 +200,15 @@ class _Members:
 
         # Only the name: worth a question when the author's own address is Al-Baha or
         # not printed, see author_linking.decide(). An author who is proven to be one
-        # member is not suggested to another.
+        # member is not suggested to another. Web of Science cuts off a long address cell,
+        # so in a long author list a missing address says nothing.
         taken = {author.name for author, _ in proven.values()}
-        possible = [a for a in record.authors if a.name not in taken and (not a.addresses or _has_albaha(a))]
+        possible = [a for a in record.authors if a.name not in taken
+                    and (_has_albaha(a) or not a.addresses and len(record.authors) <= MANY_AUTHORS)]
         for user in self.everyone:
             uid = user['UserID']
             same = [] if uid in proven or uid in unsure else [a for a in possible if stored_papers._has_name_of(a, user)]
-            here = [a for a in same if not address_unit.all_other([x for x in a.addresses if _is_albaha(x)])]
+            here = [a for a in same if not _another_college(a)]
             if same and not here:
                 elsewhere[uid] = same[0]
             if not here:

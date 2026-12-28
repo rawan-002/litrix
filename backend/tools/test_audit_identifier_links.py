@@ -393,7 +393,7 @@ class GuardTests(unittest.TestCase):
         # The others come from author_linking.py itself, the paper ones from the rules for new papers.
         self.assertEqual(used | {'lookup_failed', 'unlinked_by_hand', 'decided_in_review', 'scholar_profile_only',
                                  'researcher_id_other_name', 'researcher_id_differs', 'identifier_conflict',
-                                 'middle_initial_differs',
+                                 'middle_initial_differs', 'identifier_not_albaha', 'identifier_other_college',
                                  *author_linking.PAPER_REASONS}, set(tool.REASONS))
 
 

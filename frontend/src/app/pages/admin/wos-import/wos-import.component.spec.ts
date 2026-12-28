@@ -145,6 +145,32 @@ describe('WosImportComponent', () => {
     expect(button('Import selected').disabled).toBe(false);
   });
 
+  it('says that nothing was saved when the preview gets no answer', () => {
+    for (const status of [0, 502, 503, 504]) {
+      fixture.componentInstance.choose([file] as unknown as FileList);
+      const request = http.expectOne(`${BASE}/preview/`);
+      if (status) request.flush('<html>', { status, statusText: 'Gateway' }); else request.error(new ProgressEvent('error'));
+      fixture.detectChanges();
+      expect(el().querySelector('[role=alert]')!.textContent)
+        .toBe('The server took too long. Nothing was saved. Try again, or export fewer records per file.');
+    }
+  });
+
+  it('never says that nothing was saved when the import gets no answer', () => {
+    for (const status of [0, 502, 503, 504]) {
+      upload();
+      fixture.componentInstance.runImport();
+      const request = http.expectOne(`${BASE}/import/`);
+      if (status) request.flush('<html>', { status, statusText: 'Gateway' }); else request.error(new ProgressEvent('error'));
+      fixture.detectChanges();
+      expect(text()).toContain('No answer from the server. Create a new preview to see what was saved.');
+      expect(text()).not.toContain('othing was saved');
+      expect(button('Import selected').disabled).toBe(true);
+    }
+    click('Create a new preview');
+    http.expectOne(`${BASE}/preview/`).flush(preview);
+  });
+
   it('keeps the preview when another import is running', () => {
     upload();
     fixture.componentInstance.runImport();

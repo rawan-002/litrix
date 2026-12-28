@@ -35,6 +35,9 @@ _BADGE_NAMES = (('SCIE', 'SCIE'), ('SSCI', 'SSCI'), ('AHCI', 'AHCI'), ('ESCI', '
 _MONTHS = {m: i for i, m in enumerate(
     ('JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'), 1)}
 _MONTH = '(' + '|'.join(_MONTHS) + ')'
+# In a longer author list names are not compared loosely: comparing every name with every
+# other takes too long there, and a loose match among so many names proves little.
+MANY_AUTHORS = 200
 _RESEARCHER_ID = r'[A-Z]{1,3}-[0-9]{4}-[0-9]{4}'
 _RESEARCHER_ID_LINK = re.compile(
     r'(?:https?://)?(?:www\.)?(?:webofscience\.com/wos/author/(?:record|rid)|researcherid\.com/rid|publons\.com/researcher)'
@@ -163,7 +166,12 @@ def find_author(id_name, names):
     """The printed name an identifier belongs to, or None unless exactly one author
     is possible. WoS prints the name beside an identifier in another form: other
     capitals, no middle name, or without the letters "md" ("Alghai" for
-    "Alghamdi"). The "md" rule is only for printed names that have those letters."""
+    "Alghamdi"). The "md" rule is only for printed names that have those letters.
+    Above MANY_AUTHORS only the same name counts, in any capitals."""
+    if len(names) > MANY_AUTHORS:
+        lower = id_name.lower()
+        possible = {n for n in names if n == id_name} or {n for n in names if n.lower() == lower}
+        return possible.pop() if len(possible) == 1 else None
     lost_md = [] if 'md' in id_name.lower() else [
         n for n in names if 'md' in n.lower() and same_name(id_name, _without_md(n))]
     possible = ([n for n in names if n == id_name] or [n for n in names if n.lower() == id_name.lower()]

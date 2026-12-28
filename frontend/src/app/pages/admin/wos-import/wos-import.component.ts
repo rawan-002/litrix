@@ -7,6 +7,9 @@ import {
 } from './wos-import-api.service';
 
 const PAGE = 50;
+const TOO_SLOW = 'The server took too long. Nothing was saved. Try again, or export fewer records per file.';
+/** No answer from the server itself: the connection or a proxy gave up. */
+const noAnswer = (e: any) => [0, 502, 503, 504].includes(e?.status);
 
 @Component({
   selector: 'app-wos-import',
@@ -21,7 +24,7 @@ export class WosImportComponent implements OnInit {
 
   readonly groups: { key: WosGroup; title: string; text: string }[] = [
     { key: 'stored', title: 'Already in Litrix', text: 'These papers are stored. The import only adds what is listed. Years, citations and member links never change.' },
-    { key: 'ready', title: 'New and ready', text: 'A member is proven by ResearcherID or ORCID and Al-Baha is a printed address. These papers become official.' },
+    { key: 'ready', title: 'New and ready', text: 'A member is proven by ResearcherID or ORCID, and their own printed address is Al-Baha. These papers become official.' },
     { key: 'review', title: 'New, needs review', text: 'Not selected by default. A selected paper goes to Author Reconciliation: not linked and not official until someone decides.' },
     { key: 'skipped', title: 'Not imported', text: 'These records are never imported. The reason is shown for each one.' },
   ];
@@ -43,7 +46,7 @@ export class WosImportComponent implements OnInit {
   readonly confirming = signal(false);
   readonly importing = signal(false);
   readonly importError = signal<string | null>(null);
-  /** The server refused: Litrix is not what the preview showed. */
+  /** Litrix is not, or may not be, what the preview showed: a new preview is needed. */
   readonly outdated = signal<{ message: string; titles: string[] } | null>(null);
   readonly result = signal<WosResult | null>(null);
   readonly openPaper = signal<number | null>(null);
@@ -113,7 +116,7 @@ export class WosImportComponent implements OnInit {
         this.loading.set(false);
       },
       error: e => {
-        this.error.set(this.message(e, 'Could not read the files. Please try again.'));
+        this.error.set(noAnswer(e) ? TOO_SLOW : this.message(e, 'Could not read the files. Please try again.'));
         this.loading.set(false);
       },
     });
@@ -163,8 +166,8 @@ export class WosImportComponent implements OnInit {
         URL.revokeObjectURL(url);
         this.exporting.set(false);
       },
-      error: () => {
-        this.importError.set('Could not create the Excel file. Please try again.');
+      error: e => {
+        this.importError.set(noAnswer(e) ? TOO_SLOW : 'Could not create the Excel file. Please try again.');
         this.exporting.set(false);
       },
     });
@@ -196,6 +199,8 @@ export class WosImportComponent implements OnInit {
         this.confirming.set(false);
         if (e?.error?.error === 'preview_changed') {
           this.outdated.set({ message: e.error.message, titles: e.error.titles ?? [] });
+        } else if (noAnswer(e)) {       // the import may have finished
+          this.outdated.set({ message: 'No answer from the server. Create a new preview to see what was saved.', titles: [] });
         } else {
           this.importError.set(this.message(e, 'The import failed and nothing was saved. Please try again.'));
         }

@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -149,11 +150,11 @@ class GroupTests(PageTest):
     def test_ready_by_researcher_id_and_by_orcid(self):
         a, b = self.preview(
             record(1, 'A study of invented engines', {SAMI_NAME: ALBAHA, 'Berg, Ola': ELSEWHERE}, rids=SAMI_PROOF),
-            record(2, 'Another study of silent rivers', {'Berg, Ola': ALBAHA, LINA_NAME: ELSEWHERE}, orcids=LINA_PROOF))
+            record(2, 'Another study of silent rivers', {'Berg, Ola': ELSEWHERE, LINA_NAME: ALBAHA}, orcids=LINA_PROOF))
         self.assertEqual([a['group'], b['group']], ['ready', 'ready'])
         self.assertEqual([(m['name'], m['matchedBy'], m['addresses']) for m in a['members'] + b['members']],
-                         [('Sami Harbiqui', 'ResearcherID', [ALBAHA]), ('Lina Zahranova', 'ORCID', [ELSEWHERE])])
-        self.assertEqual(b['albahaAuthors'], [{'name': 'Berg, Ola', 'addresses': [ALBAHA]}])    # a co-author's address
+                         [('Sami Harbiqui', 'ResearcherID', [ALBAHA]), ('Lina Zahranova', 'ORCID', [ALBAHA])])
+        self.assertEqual(b['albahaAuthors'], [{'name': LINA_NAME, 'addresses': [ALBAHA]}])
         self.assertTrue(a['selectable'] and b['selectable'])
         self.assertEqual((a['journal'], a['year'], a['documentType'], a['doi']),
                          ('INVENTED JOURNAL OF TESTS', 2025, 'Article', '10.9999/wosup.1'))
@@ -210,14 +211,64 @@ class GroupTests(PageTest):
         item = self.one(107, 'Heart valves of invented patients', {name: '', 'Berg, Ola': ALBAHA})    # no address
         self.assertEqual(item['group'], 'review')
 
-    def test_the_college_does_not_matter_for_an_identifier(self):
-        med = 'Al Baha Univ, Fac Med, Al Baha, Saudi Arabia'
-        item = self.one(108, 'Heart valves of invented patients', {SAMI_NAME: med, 'Qahtanel, Omar': med}, rids=SAMI_PROOF)
-        self.assertEqual((item['group'], [m['name'] for m in item['members']]), ('ready', ['Sami Harbiqui']))
-        item = self.one(109, 'Heart valves of invented patients', {LINA_NAME: med}, orcids=LINA_PROOF)
+    def test_an_identifier_needs_the_authors_own_address(self):
+        """Web of Science gives the ResearcherID of a member to a namesake in a hospital or
+        in another college."""
+        pharm, bare = 'Al Baha Univ, Fac Pharm, Al Baha, Saudi Arabia', 'Al Baha Univ, Al Baha, Saudi Arabia'
+        hospital = 'Prince Invented Bin Saud Hosp, Lab Dept, Al Baha, Saudi Arabia'
+        cases = (([hospital], 'identifier_not_albaha'), ([ELSEWHERE], 'identifier_not_albaha'), ([], 'identifier_not_albaha'),
+                 ([pharm], 'identifier_other_college'), ([ELSEWHERE, pharm], 'identifier_other_college'),
+                 ([bare], None), ([ALBAHA], None), ([pharm, bare], None), ([ELSEWHERE, ALBAHA], None))
+        n = 110
+        for uid, name, proof in ((SAMI, SAMI_NAME, {'rids': SAMI_PROOF}), (LINA, LINA_NAME, {'orcids': LINA_PROOF})):
+            for addresses, reason in cases:
+                n += 1
+                with self.subTest(name=name, addresses=addresses):
+                    # The co-author is at Al-Baha in every case.
+                    row = record(n, 'Heart valves of invented patients', {'Berg, Ola': ALBAHA, name: ''}, **proof, Addresses='; '.join(
+                        [f'[Berg, Ola] {ALBAHA}'] + [f'[{name}] {a}' for a in addresses]))
+                    item, = self.preview(row)
+                    self.assertEqual((item['group'], item['selectable'], [(m['userId'], m['reason']) for m in item['members']]),
+                                     ('review' if reason else 'ready', True, [(uid, author_linking.REASONS.get(reason))]))
+        self.assertEqual(author_linking.REASONS['identifier_not_albaha'],
+                         "The identifier matches, but the author's own printed address is not Al-Baha University")
+        self.assertEqual(author_linking.REASONS['identifier_other_college'],
+                         'The identifier matches, but the printed address is another college')
+        for n, (name, address, reason) in enumerate(((SAMI_NAME, hospital, 'identifier_not_albaha'),
+                                                     (SAMI_NAME, pharm, 'identifier_other_college')), 130):
+            title = ('Blood tests in an invented hospital', 'Tablets from an invented pharmacy')[n - 130]
+            pid = self.imported(record(n, title, {'Berg, Ola': ALBAHA, name: address}, rids=SAMI_PROOF))['papers'][0]['paperId']
+            self.assertEqual((self.links(pid), self.queue(pid)), ({}, [(SAMI, reason, 'PENDING')]))
+            self.assertEqual(self.run_sql('SELECT "AffiliationVerified" FROM "ResearchPaper" WHERE "PaperID"=%s', pid), [(None,)])
+
+    def test_a_proven_member_is_not_held_by_a_mixed_identifier_of_another(self):
+        pharm = 'Al Baha Univ, Fac Pharm, Al Baha, Saudi Arabia'
+        pid = self.imported(record(132, 'One member and one namesake', {SAMI_NAME: pharm, LINA_NAME: ALBAHA}, rids=SAMI_PROOF,
+                                   orcids=LINA_PROOF))['papers'][0]['paperId']
+        self.assertEqual((self.links(pid), self.queue(pid)), ({LINA: 2}, [(SAMI, 'identifier_other_college', 'PENDING')]))
+
+    def test_a_paper_with_very_many_authors(self):
+        def big(n, member, **ids):
+            # As Web of Science prints it: the address cell is cut off, most authors have none.
+            crowd = [f'{a}{b}ov, {c}{d}' for a in ('Bel', 'Dor', 'Kar', 'Mil', 'Pet', 'Ros', 'Tam') for b in ('an', 'es', 'ik', 'ol', 'ur')
+                     for c in ('Al', 'Bo', 'Ce', 'Di', 'Ed', 'Fa', 'Gu') for d in ('ba', 'de', 'fi', 'go', 'lu', 'na', 'ri')][:1699]
+            rids = [f'{name.replace(",", "")}/BBB-{1000 + i}-2021' for i, name in enumerate(crowd)]
+            return record(n, 'Particles seen by an invented detector', {**{name: '' for name in crowd}, 'Berg, Ola': ALBAHA, **member},
+                          rids='; '.join(rids + ids.pop('rids', [])), **ids)
+        start = time.perf_counter()
+        item, = self.preview(big(140, {SAMI_NAME: ALBAHA}, rids=[SAMI_PROOF]))
+        self.assertLess(time.perf_counter() - start, 2)
+        self.assertEqual((item['authorCount'], item['group'], [m['matchedBy'] for m in item['members']]), (1701, 'ready', ['ResearcherID']))
+        item, = self.preview(big(141, {SAMI_NAME: ALBAHA}, rids=[SAMI_PROOF.upper()]))              # other capitals
         self.assertEqual(item['group'], 'ready')
-        item = self.one(110, 'Heart valves of invented patients', {'Tariqson, Walid': med}, rids=f'Tariqson, Walid/{SAMI_RID}')
-        self.assertEqual(item['group'], 'review')
+        item, = self.preview(big(142, {SAMI_NAME: ALBAHA}, rids=[f'Harbiqui, S/{SAMI_RID}']))       # not placed: only the name
+        self.assertEqual((item['group'], self.codes(item)), ('review', ['member_not_proven']))
+        item, = self.preview(big(143, {SAMI_NAME: ''}, rids=[SAMI_PROOF]))
+        self.assertEqual((item['group'], item['members'][0]['reason']), ('review', author_linking.REASONS['identifier_not_albaha']))
+        item, = self.preview(big(144, {'Qahtanel, Omar': ''}))                                      # a name without an address
+        self.assertEqual((item['group'], self.codes(item)), ('skipped', ['no_member']))
+        item, = self.preview(big(145, {'Qahtanel, Omar': ALBAHA}))
+        self.assertEqual((item['group'], self.codes(item)), ('review', ['member_not_proven']))
 
     def test_namesake_with_a_mixed_researcher_id(self):
         """Web of Science put the member's ResearcherID beside somebody else."""

@@ -90,6 +90,8 @@ REASONS = {
     'researcher_id_other_name': "The member's ResearcherID is beside a different name",
     'researcher_id_differs': 'Same name, but Web of Science lists a different ResearcherID than the member\'s',
     'middle_initial_differs': 'The identifier matches, but the middle initial is different',
+    'identifier_not_albaha': "The identifier matches, but the author's own printed address is not Al-Baha University",
+    'identifier_other_college': 'The identifier matches, but the printed address is another college',
     'identifier_conflict': 'The identifiers on the paper belong to different people',
 }
 
