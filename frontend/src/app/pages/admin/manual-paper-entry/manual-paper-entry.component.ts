@@ -12,13 +12,14 @@ import { Router } from '@angular/router';
 import { PaperDetailModalComponent } from '../../../components/paper-detail-modal/paper-detail-modal.component';
 import { ManualPaperEntryApiService } from './manual-paper-entry-api.service';
 import { AuthorInput, DuplicateCandidate } from './manual-paper-entry.models';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
 
 type Step = 'form' | 'duplicateReview' | 'success';
 
 @Component({
   selector: 'app-manual-paper-entry',
   standalone: true,
-  imports: [CommonModule, ReactiveFormsModule, PaperDetailModalComponent],
+  imports: [PageHeaderComponent, CommonModule, ReactiveFormsModule, PaperDetailModalComponent],
   templateUrl: './manual-paper-entry.component.html',
 })
 export class ManualPaperEntryComponent {

@@ -1,16 +1,8 @@
-<div class="network">
+<div class="network page">
 
   <!-- Header -->
-  <header class="network__header">
-    <div>
-      <h1 class="font-sans text-2xl font-semibold text-ink-900 tracking-tight">Collaboration</h1>
-      <p class="font-sans text-sm text-ink-500 mt-1">
-        Explore how researchers collaborate across Al-Baha
-      </p>
-    </div>
-
+  <app-page-header heading="Collaboration" help="Explore how researchers collaborate across Al-Baha">
     @if (data(); as d) {
-      <div class="header-actions">
         <div class="centre-pill" (click)="resetCentre()">
           <span class="centre-pill__label">Centered on</span>
           <span class="centre-pill__name">
@@ -19,17 +11,16 @@
           <span class="centre-pill__dept">{{ d.center.dept }}</span>
         </div>
         @if (!hasOwnGraph()) {
-          <button class="export-btn" type="button" (click)="chooseResearcher()">Change researcher</button>
+          <button class="btn btn-secondary" type="button" (click)="chooseResearcher()">Change researcher</button>
         }
-        <button class="export-btn" type="button" (click)="exportPNG()" title="Download as PNG">
+        <button class="btn btn-secondary" type="button" (click)="exportPNG()" title="Download as PNG">
           ↓ PNG
         </button>
-      </div>
     }
-  </header>
+  </app-page-header>
 
   @if (choosing()) {
-    <section class="chooser bg-white rounded-2xl shadow-card p-6 sm:p-10 max-w-xl mx-auto font-sans">
+    <section class="chooser bg-white rounded-2xl shadow-card p-6 sm:p-10 max-w-xl">
       <h2 class="text-lg font-semibold text-ink-900">Choose a researcher</h2>
       <p class="text-sm text-ink-500 mt-1 mb-5">
         Your account has no papers, so there is no graph of your own. Search for a researcher to see theirs.
@@ -98,21 +89,19 @@
     <!-- Graph -->
     <section class="graph-card">
       <div class="graph-card__legend">
-        <span class="legend-dot legend-dot--self"></span>{{ isSelf() ? 'You' : 'Selected researcher' }}
-        <span class="legend-dot legend-dot--same"></span>Same dept
-        <span class="legend-dot legend-dot--cross"></span>Other dept
-        <span class="legend-dot legend-dot--external"></span>External
+        <span class="whitespace-nowrap"><span class="legend-dot legend-dot--self"></span>{{ isSelf() ? 'You' : 'Selected researcher' }}</span>
+        <span class="whitespace-nowrap"><span class="legend-dot legend-dot--same"></span>Same dept</span>
+        <span class="whitespace-nowrap"><span class="legend-dot legend-dot--cross"></span>Other dept</span>
+        <span class="whitespace-nowrap"><span class="legend-dot legend-dot--external"></span>External</span>
         @if (mode() !== 'coauthors') {
-          <span class="legend-dot legend-dot--interest"></span>Interest match
+          <span class="whitespace-nowrap"><span class="legend-dot legend-dot--interest"></span>Interest match</span>
         }
       </div>
 
       @if (loading()) {
-        <div class="graph-card__state">Loading the network&hellip;</div>
+        <app-loading class="graph-card__state" kind="inline" />
       } @else if (error()) {
-        <div class="graph-card__state graph-card__state--error">
-          {{ error() }}
-        </div>
+        <app-load-error [message]="error()!" (retry)="fetch()" />
       } @else if (data() && data()!.nodes.length <= 1) {
         <div class="graph-card__state">
           @if (mode() === 'interests') {

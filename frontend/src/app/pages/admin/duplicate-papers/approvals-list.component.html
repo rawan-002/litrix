@@ -1,51 +1,38 @@
-<div class="max-w-5xl mx-auto">
-  <div class="mb-8 flex items-start justify-between flex-wrap gap-4">
-    <div>
-      <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Merge Approvals</h1>
-      <p class="text-sm text-ink-500 mt-1">Pending, decided, and executed merge approvals</p>
-    </div>
+<div class="page">
+  <app-page-header heading="Merge Approvals" help="Pending, decided, and executed merge approvals">
     <a routerLink="/admin/duplicate-papers"
-       class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition text-xs">
+       class="btn btn-secondary">
       &larr; Candidates
     </a>
-  </div>
+  </app-page-header>
 
-  <div class="flex items-center gap-2 text-xs mb-6">
+  <div class="flex flex-wrap items-center gap-2 text-xs mb-6">
     @for (s of statuses; track s) {
       <button (click)="setFilter(s)"
-              [class.bg-ink-900]="statusFilter() === s" [class.text-white]="statusFilter() === s"
-              class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition">
+              [class.bg-accent]="statusFilter() === s" [class.text-white]="statusFilter() === s"
+              [class.text-ink-600]="statusFilter() !== s"
+              class="px-3 py-1.5 rounded-lg border border-ink-200 transition">
         {{ s }}
       </button>
     }
   </div>
 
   @if (loading()) {
-    <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
+    <app-loading />
   } @else if (loadFailed()) {
-    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
-      <h3 class="text-base font-medium text-ink-700 mb-1">Couldn't load approvals</h3>
-      @if (loadError()) {
-        <p class="text-sm text-ink-400">{{ loadError()!.message }}</p>
-      }
-      <button (click)="load()"
-              class="mt-4 px-4 py-2 rounded-lg bg-ink-900 text-white text-xs font-medium hover:bg-ink-700 transition">
-        Retry
-      </button>
-    </div>
+    <app-load-error [message]="loadError()?.message || 'Couldn’t load approvals'" (retry)="load()" />
   } @else if (approvals().length === 0) {
-    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
-      <h3 class="text-base font-medium text-ink-700 mb-1">No {{ statusFilter() }} approvals</h3>
+    <app-empty [heading]="'No ' + statusFilter() + ' approvals'">
       <!-- Reachable if the underlying data shrank between page loads,
            landing this offset on an empty page -- never leave the user
            stuck with no way back. -->
       @if (hasPrevPage()) {
         <button (click)="prevPage()"
-                class="mt-4 px-4 py-2 rounded-lg border border-ink-200 text-ink-500 text-xs hover:bg-ink-50 transition">
+                class="btn btn-secondary mt-4">
           &larr; Previous page
         </button>
       }
-    </div>
+    </app-empty>
   } @else {
     <div class="space-y-2">
       @for (a of approvals(); track a.approvalId) {
@@ -65,11 +52,11 @@
 
     <div class="flex items-center justify-end gap-2 mt-6 text-xs">
       <button (click)="prevPage()" [disabled]="loading() || !hasPrevPage()"
-              class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition disabled:opacity-40 disabled:hover:bg-transparent">
+              class="btn btn-secondary">
         &larr; Previous
       </button>
       <button (click)="nextPage()" [disabled]="loading() || !hasNextPage()"
-              class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition disabled:opacity-40 disabled:hover:bg-transparent">
+              class="btn btn-secondary">
         Next &rarr;
       </button>
     </div>

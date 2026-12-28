@@ -5,13 +5,15 @@ import { Subscription } from 'rxjs';
 import {
   KpiFacultyMember, KpiHistoryValue, KpiList, KpiListKind, KpiPaper, KpiRow, KpiSummary, KpisApiService,
 } from './kpis-api.service';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 const PAGE = 100;
 
 @Component({
   selector: 'app-kpis',
   standalone: true,
-  imports: [NgTemplateOutlet, RouterLink],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, NgTemplateOutlet, RouterLink],
   templateUrl: './kpis.component.html',
 })
 export class KpisComponent implements OnInit {

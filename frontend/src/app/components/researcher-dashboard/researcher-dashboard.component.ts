@@ -15,6 +15,11 @@ import { CitationsChartComponent } from '../citations-chart/citations-chart.comp
 import { PaperDetailModalComponent } from '../paper-detail-modal/paper-detail-modal.component';
 import { environment } from '../../../environments/environment';
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
+import { ToastService } from '../../shared/feedback/toast.service';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
+import { CHART_WIDTH, ChartWidthDirective } from '../../shared/chart-width/chart-width.directive';
+import { QuartileBadgeComponent } from '../../shared/quartile-badge/quartile-badge.component';
 
 interface DonutSlice {
   label: string;
@@ -29,10 +34,13 @@ interface DonutSlice {
 @Component({
   selector: 'app-researcher-dashboard',
   standalone: true,
-  imports: [WosBadgeComponent, CommonModule, FormsModule, CitationsChartComponent, PaperDetailModalComponent],
+  imports: [ChartWidthDirective, QuartileBadgeComponent, LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, WosBadgeComponent, CommonModule, FormsModule, CitationsChartComponent, PaperDetailModalComponent],
   templateUrl: './researcher-dashboard.component.html',
 })
 export class ResearcherDashboardComponent implements OnInit {
+  /** Width of the "Publications per Year" chart. */
+  protected readonly pubWidth = signal(CHART_WIDTH);
+  private toast = inject(ToastService);
   private readonly api = inject(LitrixApiService);
   private readonly affiliation = inject(AffiliationService);
   private readonly http = inject(HttpClient);
@@ -176,7 +184,7 @@ export class ResearcherDashboardComponent implements OnInit {
       .join(',');
 
     if (!years) {
-      alert('Please select at least one year');
+      this.toast.error('Please select at least one year');
       return;
     }
 
@@ -203,7 +211,7 @@ export class ResearcherDashboardComponent implements OnInit {
         const msg = err?.error?.detail
                  || err?.message
                  || `Export failed (HTTP ${err?.status ?? '?'})`;
-        alert(msg);
+        this.toast.error(msg);
       },
     });
   }
@@ -333,7 +341,7 @@ export class ResearcherDashboardComponent implements OnInit {
       .sort(([a], [b]) => a - b)
       .map(([year, count]) => ({ year, count }));
     const max = Math.max(...series.map(s => s.count), 1);
-    const W = 500, H = 220, padding = { top: 16, right: 12, bottom: 32, left: 36 };
+    const W = this.pubWidth(), H = 220, padding = { top: 16, right: 12, bottom: 32, left: 36 };
     const innerW = W - padding.left - padding.right;
     const innerH = H - padding.top - padding.bottom;
     const barW = (innerW / series.length) * 0.6;

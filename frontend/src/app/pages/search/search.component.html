@@ -1,13 +1,12 @@
-<div class="max-w-6xl mx-auto">
-  <header class="mb-8">
-    <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Search</h1>
-    <p class="text-sm text-ink-500 mt-1">
+<div class="page">
+  <app-page-header heading="Search">
+    <span help>
       Find publications, books, or researcher profiles
       @if (hasSearched() && activeTab() !== 'researchers' && !hasFullAccess()) {
-        <span class="text-ink-400">  ·  results limited to system-authored papers</span>
+        <span>  ·  results limited to system-authored papers</span>
       }
-    </p>
-  </header>
+    </span>
+  </app-page-header>
 
   <!-- Search input -->
   <div class="bg-white rounded-2xl shadow-card border border-ink-100
@@ -22,11 +21,11 @@
            [value]="query()"
            (input)="onInput($any($event.target).value)"
            placeholder="Search publications, books, or researchers..."
-           class="flex-1 min-w-0 outline-none text-lg text-ink-900
-                  placeholder:text-ink-400 bg-transparent" />
+           class="flex-1 min-w-0 rounded outline-none text-lg text-ink-900
+                  placeholder:text-ink-500 bg-transparent" />
     @if (query()) {
       <button (click)="clear()"
-              class="text-sm text-ink-400 hover:text-ink-700 transition px-3">
+              class="text-sm text-ink-500 hover:text-ink-700 transition px-3">
         Clear
       </button>
     }
@@ -56,7 +55,7 @@
       @for (v of pubTypes; track v.key) {
         <button (click)="setPubType(v.key)"
                 class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors"
-                [class.bg-ink-900]="pubType() === v.key"
+                [class.bg-accent]="pubType() === v.key"
                 [class.text-white]="pubType() === v.key"
                 [class.bg-ink-100]="pubType() !== v.key"
                 [class.text-ink-600]="pubType() !== v.key"
@@ -70,7 +69,7 @@
       @for (v of bookTypes; track v.key) {
         <button (click)="setBookType(v.key)"
                 class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors"
-                [class.bg-ink-900]="bookType() === v.key"
+                [class.bg-accent]="bookType() === v.key"
                 [class.text-white]="bookType() === v.key"
                 [class.bg-ink-100]="bookType() !== v.key"
                 [class.text-ink-600]="bookType() !== v.key"
@@ -105,7 +104,7 @@
         </div>
       }
       @if (monthRange().from || monthRange().to) {
-        <button (click)="clearMonths()" class="h-10 text-ink-400 hover:text-ink-700 transition">Clear dates</button>
+        <button (click)="clearMonths()" class="h-10 text-ink-500 hover:text-ink-700 transition">Clear dates</button>
       }
     </div>
     @if (rangeReversed()) {
@@ -121,29 +120,15 @@
   <!-- Inline error surface - kept above results so it stays visible
        even if a result list is rendering. -->
   @if (error()) {
-    <div class="mb-6 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm
-                text-red-700 flex items-start gap-2">
-      <svg class="w-4 h-4 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor"
-           viewBox="0 0 24 24">
-        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-              d="M12 9v2m0 4h.01M4.93 19h14.14c1.54 0 2.5-1.667 1.732-3L13.732
-                 4c-.77-1.333-2.694-1.333-3.464 0L3.198 16c-.768 1.333.192 3
-                 1.732 3z" />
-      </svg>
-      <span>{{ error() }}</span>
-    </div>
+    <app-load-error class="mb-6" [message]="error()!" (retry)="retry()" />
   }
 
   <!-- Results region -->
   @if (!hasSearched() && !loading()) {
-    <div class="text-center py-28 text-ink-400">
-      <div class="text-base">Start typing to search</div>
-      <div class="mt-3 text-sm text-ink-300">
-        Publications, Books and Researchers tabs filter what you see
-      </div>
-    </div>
+    <app-empty heading="Start typing to search"
+               text="Publications, Books and Researchers tabs filter what you see" />
   } @else if ((loading() && profiles().length === 0 && papers().length === 0) || waiting()) {
-    <div class="text-center py-28 text-base text-ink-400">Searching...</div>
+    <app-loading />
   } @else if (activeTab() === 'researchers') {
 
     <!-- Researchers tab -->
@@ -177,11 +162,11 @@
               <div class="flex items-center gap-2 text-sm text-ink-500 mt-1.5">
                 @if (p.department_name) {
                   <span class="truncate">{{ p.department_name }}</span>
-                  <span class="text-ink-300">·</span>
+                  <span class="text-ink-500">·</span>
                 }
                 <span>{{ p.papers }} {{ p.papers === 1 ? 'paper' : 'papers' }}</span>
               </div>
-              <div class="text-xs font-mono text-ink-400 mt-1.5">
+              <div class="text-xs font-mono text-ink-500 mt-1.5">
                 {{ p.litrix_id }}
               </div>
             </div>
@@ -215,22 +200,20 @@
                               text-ink-500 mt-2">
                     @if (p.pub_year) {
                       <span class="font-medium text-ink-700">{{ p.pub_date_display || p.pub_year }}</span>
-                      <span class="text-ink-300">·</span>
+                      <span class="text-ink-500">·</span>
                     }
                     @if (p.journal_name) {
                       <span class="truncate max-w-lg">{{ p.journal_name }}</span>
                     }
                     @if (activeTab() === 'books' && p.publisher) {
-                      <span class="text-ink-300">·</span>
+                      <span class="text-ink-500">·</span>
                       <span class="truncate">{{ p.publisher }}</span>
                     }
                     @if (p.quartile) {
-                      <span class="px-2 py-0.5 rounded bg-ink-900 text-white text-xs">
-                        {{ p.quartile }}
-                      </span>
+                      <app-quartile-badge [quartile]="p.quartile" />
                     }
                     @if (p.indexing) {
-                      <span class="text-ink-300">·</span>
+                      <span class="text-ink-500">·</span>
                       <span>{{ p.indexing }}</span>
                     }
                     @if (p.venue_type) {
@@ -245,14 +228,14 @@
                     </div>
                   }
                   @if (activeTab() === 'books' && p.doi) {
-                    <div class="text-xs font-mono text-ink-400 mt-1.5">{{ p.doi }}</div>
+                    <div class="text-xs font-mono text-ink-500 mt-1.5">{{ p.doi }}</div>
                   }
                 </div>
                 <div class="text-right flex-shrink-0">
                   <div class="text-3xl font-bold text-ink-900">
                     {{ p.citations }}
                   </div>
-                  <div class="text-xs text-ink-400 uppercase tracking-wider mt-0.5">
+                  <div class="text-xs text-ink-500 uppercase tracking-wider mt-0.5">
                     citations
                   </div>
                 </div>
@@ -268,9 +251,7 @@
       @if (papersHasMore()) {
         <div class="text-center pt-4">
           <button (click)="loadMorePapers()" [disabled]="loadingMore()"
-                  class="text-sm text-accent hover:text-accent-hover font-medium
-                         px-5 py-2 rounded-full hover:bg-accent-light transition-colors
-                         disabled:opacity-50">
+                  class="btn btn-secondary">
             {{ loadingMore() ? 'Loading…' : 'Load More' }}
           </button>
         </div>
@@ -280,8 +261,7 @@
 </div>
 
 <ng-template #nothing>
-  <div class="bg-white rounded-2xl shadow-card px-6 py-16 text-center">
-    <p class="text-lg text-ink-700 font-medium">No matches here</p>
+  <app-empty heading="No matches here">
     <p class="text-sm text-ink-500 mt-2 break-words">
       Nothing found for &ldquo;{{ query() }}&rdquo; in this tab.
       @if (elsewhere().length) { There are results in: }
@@ -290,13 +270,13 @@
       <div class="mt-4 flex flex-wrap justify-center gap-2">
         @for (t of elsewhere(); track t.key) {
           <button type="button" (click)="showResultsIn(t.key)"
-                  class="px-4 py-2 rounded-full text-sm font-medium text-accent hover:bg-accent-light transition-colors">
+                  class="btn btn-secondary">
             {{ t.key === activeTab() ? 'All ' + t.label.toLowerCase() : t.label }} ({{ t.count | number }})
           </button>
         }
       </div>
     }
-  </div>
+  </app-empty>
 </ng-template>
 
 <app-paper-detail-modal

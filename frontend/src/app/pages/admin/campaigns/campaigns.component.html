@@ -1,24 +1,17 @@
-<div class="max-w-6xl mx-auto">
-  <!-- Header -->
-  <div class="flex items-center justify-between flex-wrap gap-3 mb-8">
-    <div>
-      <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Research Reports</h1>
-      <p class="text-sm text-ink-500 mt-1">
-        Open verification windows for researchers to confirm their publications.
-      </p>
-    </div>
+<div class="page">
+  <app-page-header heading="Research Reports"
+                   help="Open verification windows for researchers to confirm their publications.">
     <button (click)="openCreate()"
-            class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
-                   hover:bg-ink-700 transition">
+            class="btn btn-primary">
       + New Report
     </button>
-  </div>
+  </app-page-header>
 
   <!-- Filter pills -->
   <div class="flex flex-wrap gap-2 mb-6">
     @for (f of ['all', 'draft', 'active', 'closed', 'archived']; track f) {
       <button (click)="statusFilter.set($any(f))"
-              [class.bg-ink-900]="statusFilter() === f"
+              [class.bg-accent]="statusFilter() === f"
               [class.text-white]="statusFilter() === f"
               [class.bg-white]="statusFilter() !== f"
               [class.text-ink-600]="statusFilter() !== f"
@@ -32,20 +25,18 @@
 
   <!-- Errors -->
   @if (error()) {
-    <div class="mb-4 px-4 py-3 rounded-lg bg-red-50 border border-red-200
-                text-sm text-red-700">
+    <div role="alert" class="notice-error mb-4">
       {{ error() }}
     </div>
   }
 
   <!-- List -->
   @if (loading()) {
-    <div class="text-center text-ink-400 py-12 text-sm">Loading...</div>
+    <app-loading />
+  } @else if (loadError()) {
+    <app-load-error [message]="loadError()!" (retry)="refresh()" />
   } @else if (filtered().length === 0) {
-    <div class="text-center text-ink-400 py-16 bg-white rounded-2xl border border-ink-200">
-      <div class="text-3xl mb-2">❒</div>
-      <div class="text-sm">No reports in this filter</div>
-    </div>
+    <app-empty heading="No reports in this filter" />
   } @else {
     <div class="space-y-3">
       @for (c of filtered(); track c.campaign_id) {
@@ -58,14 +49,14 @@
                   <h3 class="text-base font-semibold text-ink-900">{{ c.title }}</h3>
                   <!-- Status badge -->
                   <span
-                    class="text-[10px] uppercase tracking-wider font-semibold
+                    class="text-xs uppercase tracking-wider font-semibold
                            px-2 py-0.5 rounded-full"
                     [class.bg-ink-100]="c.status === 'draft'"
                     [class.text-ink-600]="c.status === 'draft'"
                     [class.bg-accent-light]="c.status === 'active'"
                     [class.text-accent]="c.status === 'active'"
                     [class.bg-ink-50]="c.status === 'closed' || c.status === 'archived'"
-                    [class.text-ink-400]="c.status === 'closed' || c.status === 'archived'">
+                    [class.text-ink-500]="c.status === 'closed' || c.status === 'archived'">
                     {{ c.status }}
                   </span>
                   @if (c.status === 'active') {
@@ -77,7 +68,7 @@
                 @if (c.description) {
                   <p class="text-sm text-ink-500 mt-1">{{ c.description }}</p>
                 }
-                <div class="flex flex-wrap gap-x-4 gap-y-1 mt-3 text-xs text-ink-400">
+                <div class="flex flex-wrap gap-x-4 gap-y-1 mt-3 text-xs text-ink-500">
                   <span>Years: {{ c.target_years.join(', ') }}</span>
                   <span>Scope: {{ c.scope_type }}</span>
                   <span>Created: {{ c.created_at | date:'mediumDate' }}</span>
@@ -89,15 +80,13 @@
                 @if (c.status === 'draft') {
                   <button (click)="open(c)"
                           [disabled]="busyId() === c.campaign_id"
-                          class="px-3 py-1.5 rounded-lg bg-accent text-white text-xs
-                                 font-medium hover:bg-accent/90 transition disabled:opacity-50">
+                          class="btn btn-primary">
                     Open Now
                   </button>
                 } @else if (c.status === 'active') {
                   <button (click)="close(c)"
                           [disabled]="busyId() === c.campaign_id"
-                          class="px-3 py-1.5 rounded-lg border border-ink-300 text-ink-700 text-xs
-                                 font-medium hover:bg-ink-50 transition disabled:opacity-50">
+                          class="btn btn-secondary">
                     Close
                   </button>
                 }
@@ -106,14 +95,12 @@
                 @if (c.status !== 'draft' && c.submissions_total > 0) {
                   <button (click)="exportToExcel(c)"
                           [disabled]="busyId() === c.campaign_id"
-                          class="px-3 py-1.5 rounded-lg border border-ink-300 text-ink-700 text-xs
-                                 font-medium hover:bg-ink-50 transition disabled:opacity-50">
+                          class="btn btn-secondary">
                     ↓ Export
                   </button>
                 }
                 <button (click)="toggleExpand(c)"
-                        class="px-3 py-1.5 rounded-lg border border-ink-300 text-ink-700 text-xs
-                               font-medium hover:bg-ink-50 transition">
+                        class="btn btn-secondary">
                   {{ expandedId() === c.campaign_id ? 'Hide' : 'Submissions' }}
                 </button>
                 <!-- Delete (archive): active campaigns must be closed first,
@@ -121,8 +108,7 @@
                 @if (c.status === 'draft' || c.status === 'closed') {
                   <button (click)="archive(c)"
                           [disabled]="busyId() === c.campaign_id"
-                          class="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 text-xs
-                                 font-medium hover:bg-red-50 transition disabled:opacity-50">
+                          class="btn btn-secondary">
                     Delete
                   </button>
                 }
@@ -136,7 +122,7 @@
                   <span class="text-xs text-ink-500">
                     {{ c.submissions_submitted }} / {{ c.submissions_total }} submitted
                     @if (c.submissions_late > 0) {
-                      <span class="text-amber-600">· {{ c.submissions_late }} late</span>
+                      <span class="text-amber-700">· {{ c.submissions_late }} late</span>
                     }
                   </span>
                   <span class="text-xs font-medium text-ink-700">{{ progressPct(c) }}%</span>
@@ -153,11 +139,11 @@
           @if (expandedId() === c.campaign_id) {
             <div class="border-t border-ink-100 bg-ink-50/50 px-5 py-4">
               @if (subsLoading()) {
-                <div class="text-center text-ink-400 py-4 text-sm">Loading submissions...</div>
+                <app-loading kind="inline" />
+              } @else if (subsFailed()) {
+                <app-load-error message="Could not load the submissions." (retry)="loadSubmissions(c)" />
               } @else if (submissions().length === 0) {
-                <div class="text-center text-ink-400 py-4 text-sm">
-                  No submissions yet - report hasn't been opened or no researchers in scope.
-                </div>
+                <app-empty inline heading="No submissions yet - report hasn't been opened or no researchers in scope." />
               } @else {
                 <!-- Below xl: one card per researcher. -->
                 <ul class="xl:hidden grid md:grid-cols-2 gap-3">
@@ -171,15 +157,15 @@
                       </div>
                       <dl class="grid grid-cols-2 gap-3 text-xs">
                         <div class="min-w-0">
-                          <dt class="text-ink-400">Department</dt>
+                          <dt class="text-ink-500">Department</dt>
                           <dd class="text-ink-600 mt-0.5 break-words">{{ s.DepartmentName || '-' }}</dd>
                         </div>
                         <div class="min-w-0">
-                          <dt class="text-ink-400">Submitted</dt>
+                          <dt class="text-ink-500">Submitted</dt>
                           <dd class="text-ink-600 mt-0.5 break-words">{{ s.SubmittedAt ? (s.SubmittedAt | date:'short') : '-' }}</dd>
                         </div>
                         <div class="min-w-0">
-                          <dt class="text-ink-400">Decisions</dt>
+                          <dt class="text-ink-500">Decisions</dt>
                           <dd class="text-ink-600 mt-0.5 break-words"><ng-container *ngTemplateOutlet="subDecisions; context: { $implicit: s }" /></dd>
                         </div>
                       </dl>
@@ -190,7 +176,7 @@
 
                 <!-- From xl up: the table. -->
                 <table class="hidden xl:table w-full table-fixed text-sm">
-                  <thead class="text-xs text-ink-400 uppercase tracking-wider">
+                  <thead class="text-xs text-ink-500 uppercase tracking-wider">
                     <tr>
                       <th class="text-left py-2 pr-3">Researcher</th>
                       <th class="text-left py-2 px-3">Department</th>
@@ -215,7 +201,7 @@
                         <td class="py-2 px-3 text-xs text-ink-500">
                           <ng-container *ngTemplateOutlet="subDecisions; context: { $implicit: s }" />
                         </td>
-                        <td class="py-2 px-3 text-xs text-ink-400">
+                        <td class="py-2 px-3 text-xs text-ink-500">
                           {{ s.SubmittedAt ? (s.SubmittedAt | date:'short') : '-' }}
                         </td>
                         <td class="py-2 pl-3">
@@ -237,7 +223,7 @@
 
 <!-- Researcher-submission pieces shared by the card and table views. -->
 <ng-template #subStatus let-s>
-  <span class="text-[10px] uppercase tracking-wider font-semibold
+  <span class="text-xs uppercase tracking-wider font-semibold
                px-2 py-0.5 rounded-full"
         [class.bg-ink-100]="s.Status === 'pending'"
         [class.text-ink-500]="s.Status === 'pending'"
@@ -248,7 +234,7 @@
     {{ s.Status }}
   </span>
   @if (s.IsLate) {
-    <span class="text-[10px] text-amber-600 ml-1">late</span>
+    <span class="text-xs text-amber-700 ml-1">late</span>
   }
 </ng-template>
 
@@ -314,7 +300,7 @@
           <div class="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto pr-1">
             @for (y of yearOptions(); track y) {
               <button (click)="toggleYear(y)"
-                      [class.bg-ink-900]="isYearSelected(y)"
+                      [class.bg-accent]="isYearSelected(y)"
                       [class.text-white]="isYearSelected(y)"
                       [class.bg-white]="!isYearSelected(y)"
                       [class.text-ink-700]="!isYearSelected(y)"
@@ -325,7 +311,7 @@
               </button>
             }
           </div>
-          <p class="text-[10px] text-ink-400 mt-1">
+          <p class="text-xs text-ink-500 mt-1">
             Anchored at 2011 (College of Computing founding year).
           </p>
         </div>
@@ -370,12 +356,11 @@
 
       <div class="flex gap-2 justify-end mt-6 pt-4 border-t border-ink-100">
         <button (click)="showCreate.set(false)"
-                class="px-4 py-2 rounded-lg text-ink-600 text-sm font-medium hover:bg-ink-50">
+                class="btn btn-secondary">
           Cancel
         </button>
         <button (click)="submitCreate()"
-                class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
-                       hover:bg-ink-700 transition">
+                class="btn btn-primary">
           Save Draft
         </button>
       </div>
@@ -409,43 +394,41 @@
                 <span>· Submitted {{ d.submission.submitted_at | date:'mediumDate' }}</span>
               }
               @if (d.submission.is_late) {
-                <span class="text-amber-600 font-medium">· Late</span>
+                <span class="text-amber-700 font-medium">· Late</span>
               }
             </div>
           }
         </div>
         <button (click)="closeDetail()"
-                class="text-ink-400 hover:text-ink-900 text-xl leading-none">×</button>
+                class="text-ink-500 hover:text-ink-900 text-xl leading-none">×</button>
       </div>
 
       <!-- Scrollable body -->
       <div class="flex-1 overflow-y-auto px-6 py-5">
         @if (detailLoading()) {
-          <div class="text-center text-ink-400 py-12 text-sm">Loading papers...</div>
+          <app-loading kind="inline" />
         } @else {
           <!-- Decision counts strip -->
           <div class="flex gap-6 mb-6 pb-5 border-b border-ink-100 text-sm">
             <div>
-              <div class="text-xl font-semibold text-green-600">
+              <div class="text-xl font-semibold text-green-700">
                 {{ ((d.papers || []).length ? (d.papers || []).length : 0) }}
               </div>
-              <div class="text-xs text-ink-400">Papers in window</div>
+              <div class="text-xs text-ink-500">Papers in window</div>
             </div>
             <div>
               <div class="text-xl font-semibold text-accent">
                 {{ (d.missing || []).length }}
               </div>
-              <div class="text-xs text-ink-400">Missing reported</div>
+              <div class="text-xs text-ink-500">Missing reported</div>
             </div>
           </div>
 
           <!-- Papers list -->
           @if ((d.papers || []).length === 0) {
-            <div class="text-center text-ink-400 py-8 text-sm">
-              No papers found in this submission's window.
-            </div>
+            <app-empty inline heading="No papers found in this submission's window." />
           } @else {
-            <h3 class="text-xs font-semibold text-ink-400 uppercase tracking-wider mb-3">
+            <h3 class="text-xs font-semibold text-ink-500 uppercase tracking-wider mb-3">
               Publications
             </h3>
             <div class="space-y-2 mb-6">
@@ -465,7 +448,7 @@
                         <span>{{ p.pub_date_display || p.pub_year }}</span>
                         @if (p.journal_name) { <span>· {{ p.journal_name }}</span> }
                         @if (p.quartile) {
-                          <span class="text-accent font-medium">· {{ p.quartile }}</span>
+                          <app-quartile-badge [quartile]="p.quartile" />
                         }
                         @if (p.citations > 0) {
                           <span>· {{ p.citations }} cit.</span>
@@ -478,7 +461,7 @@
                         <app-wos-badge [wos]="p.wos" />
                       </div>
                     </div>
-                    <span class="text-[10px] uppercase tracking-wider font-semibold
+                    <span class="text-xs uppercase tracking-wider font-semibold
                                  px-2 py-1 rounded-full flex-shrink-0"
                           [class.bg-green-100]="p.decision?.decision === 'confirmed'"
                           [class.text-green-700]="p.decision?.decision === 'confirmed'"
@@ -498,7 +481,7 @@
 
           <!-- Missing papers section -->
           @if ((d.missing || []).length > 0) {
-            <h3 class="text-xs font-semibold text-ink-400 uppercase tracking-wider mb-3">
+            <h3 class="text-xs font-semibold text-ink-500 uppercase tracking-wider mb-3">
               Missing Papers Reported by Researcher
             </h3>
             <div class="space-y-2">
@@ -509,9 +492,9 @@
                     <span>{{ m.year }}</span>
                     @if (m.doi) { <span class="min-w-0 break-all">· {{ m.doi }}</span> }
                     @if (m.resolved_at) {
-                      <span class="text-green-600">· Resolved</span>
+                      <span class="text-green-700">· Resolved</span>
                     } @else {
-                      <span class="text-amber-600">· Pending</span>
+                      <span class="text-amber-700">· Pending</span>
                     }
                   </div>
                 </div>
@@ -524,7 +507,7 @@
       <!-- Modal footer -->
       <div class="px-6 py-4 border-t border-ink-100 flex justify-end">
         <button (click)="closeDetail()"
-                class="px-4 py-2 rounded-lg text-ink-600 text-sm font-medium hover:bg-ink-50">
+                class="btn btn-secondary">
           Close
         </button>
       </div>

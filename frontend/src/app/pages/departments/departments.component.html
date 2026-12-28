@@ -1,31 +1,29 @@
-<div class="max-w-6xl mx-auto">
-  <!-- Header -->
-  <div class="mb-8">
-    <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Departments</h1>
-    <p class="text-sm text-ink-500 mt-1">
+<div class="page">
+  <app-page-header heading="Departments">
+    <span help>
       Institutional research output by department{{ years() ? ', ' + years() : '' }}.
       Citations are those received in these years.
-    </p>
-  </div>
+    </span>
+  </app-page-header>
 
   <!-- Totals strip -->
   @if (!loading()) {
     <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
       <div class="bg-white rounded-2xl border border-ink-200 p-4">
         <div class="text-2xl font-semibold text-ink-900">{{ totals().depts }}</div>
-        <div class="text-xs text-ink-400 mt-1 uppercase tracking-wider">Departments</div>
+        <div class="text-xs text-ink-500 mt-1 uppercase tracking-wider">Departments</div>
       </div>
       <div class="bg-white rounded-2xl border border-ink-200 p-4">
         <div class="text-2xl font-semibold text-ink-900">{{ totals().researchers ?? '-' }}</div>
-        <div class="text-xs text-ink-400 mt-1 uppercase tracking-wider">Researchers</div>
+        <div class="text-xs text-ink-500 mt-1 uppercase tracking-wider">Researchers</div>
       </div>
       <div class="bg-white rounded-2xl border border-ink-200 p-4">
         <div class="text-2xl font-semibold text-ink-900">{{ (totals().papers | number) ?? '-' }}</div>
-        <div class="text-xs text-ink-400 mt-1 uppercase tracking-wider">Papers</div>
+        <div class="text-xs text-ink-500 mt-1 uppercase tracking-wider">Papers</div>
       </div>
       <div class="bg-white rounded-2xl border border-ink-200 p-4">
         <div class="text-2xl font-semibold text-ink-900">{{ (totals().citations | number) ?? '-' }}</div>
-        <div class="text-xs text-ink-400 mt-1 uppercase tracking-wider">Citations</div>
+        <div class="text-xs text-ink-500 mt-1 uppercase tracking-wider">Citations</div>
       </div>
     </div>
   }
@@ -35,7 +33,7 @@
     <div class="flex gap-2 flex-wrap">
       @for (k of ['total_papers', 'total_citations', 'avg_h_index', 'total_researchers']; track k) {
         <button (click)="setSort($any(k))"
-                [class.bg-ink-900]="sortBy() === k"
+                [class.bg-accent]="sortBy() === k"
                 [class.text-white]="sortBy() === k"
                 [class.bg-white]="sortBy() !== k"
                 [class.text-ink-600]="sortBy() !== k"
@@ -57,22 +55,13 @@
     </div>
   </div>
 
-  <!-- Errors -->
-  @if (error()) {
-    <div class="mb-4 px-4 py-3 rounded-lg bg-red-50 border border-red-200
-                text-sm text-red-700">
-      {{ error() }}
-    </div>
-  }
-
   <!-- List -->
   @if (loading()) {
-    <div class="text-center text-ink-400 py-12 text-sm">Loading...</div>
+    <app-loading />
+  } @else if (error()) {
+    <app-load-error [message]="error()!" (retry)="refresh()" />
   } @else if (sorted().length === 0) {
-    <div class="text-center text-ink-400 py-16 bg-white rounded-2xl border border-ink-200">
-      <div class="text-3xl mb-2">▦</div>
-      <div class="text-sm">No departments match your filter</div>
-    </div>
+    <app-empty heading="No departments match your filter" />
   } @else {
     <div class="space-y-3">
       @for (d of sorted(); track d.department_id) {
@@ -88,31 +77,31 @@
                 <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 sm:gap-6 mt-3 max-w-2xl">
                   <div>
                     <div class="text-lg font-semibold text-ink-900">{{ d.total_researchers }}</div>
-                    <div class="text-[10px] uppercase tracking-wider text-ink-400 mt-0.5">
+                    <div class="text-xs uppercase tracking-wider text-ink-500 mt-0.5">
                       Researchers
                     </div>
                   </div>
                   <div>
                     <div class="text-lg font-semibold text-ink-900">{{ d.total_papers }}</div>
-                    <div class="text-[10px] uppercase tracking-wider text-ink-400 mt-0.5">
+                    <div class="text-xs uppercase tracking-wider text-ink-500 mt-0.5">
                       Papers
                     </div>
                   </div>
                   <div>
                     <div class="text-lg font-semibold text-ink-900">{{ d.total_citations | number }}</div>
-                    <div class="text-[10px] uppercase tracking-wider text-ink-400 mt-0.5">
+                    <div class="text-xs uppercase tracking-wider text-ink-500 mt-0.5">
                       Citations
                     </div>
                   </div>
                   <div>
                     <div class="text-lg font-semibold text-accent">{{ d.total_q1_papers }}</div>
-                    <div class="text-[10px] uppercase tracking-wider text-ink-400 mt-0.5">
+                    <div class="text-xs uppercase tracking-wider text-ink-500 mt-0.5">
                       Q1 papers
                     </div>
                   </div>
                   <div>
                     <div class="text-lg font-semibold text-ink-900">{{ d.avg_h_index | number:'1.1-1' }}</div>
-                    <div class="text-[10px] uppercase tracking-wider text-ink-400 mt-0.5">
+                    <div class="text-xs uppercase tracking-wider text-ink-500 mt-0.5">
                       Avg h-index
                     </div>
                   </div>
@@ -120,28 +109,28 @@
                 <!-- Venue split + full quartile breakdown -->
                 <div class="flex flex-wrap gap-2 mt-3">
                   <span class="px-2.5 py-1 rounded-full bg-ink-50 border border-ink-200
-                               text-[11px] text-ink-600">
+                               text-xs text-ink-600">
                     Journal <span class="font-semibold text-ink-900">{{ d.journal_papers ?? 0 }}</span>
                   </span>
                   <span class="px-2.5 py-1 rounded-full bg-ink-50 border border-ink-200
-                               text-[11px] text-ink-600">
+                               text-xs text-ink-600">
                     Conference <span class="font-semibold text-ink-900">{{ d.conference_papers ?? 0 }}</span>
                   </span>
                   <span class="px-2.5 py-1 rounded-full bg-ink-50 border border-ink-200
-                               text-[11px] text-ink-600">
+                               text-xs text-ink-600">
                     Q2 <span class="font-semibold text-ink-900">{{ d.total_q2_papers ?? 0 }}</span>
                   </span>
                   <span class="px-2.5 py-1 rounded-full bg-ink-50 border border-ink-200
-                               text-[11px] text-ink-600">
+                               text-xs text-ink-600">
                     Q3 <span class="font-semibold text-ink-900">{{ d.total_q3_papers ?? 0 }}</span>
                   </span>
                   <span class="px-2.5 py-1 rounded-full bg-ink-50 border border-ink-200
-                               text-[11px] text-ink-600">
+                               text-xs text-ink-600">
                     Q4 <span class="font-semibold text-ink-900">{{ d.total_q4_papers ?? 0 }}</span>
                   </span>
                 </div>
               </div>
-              <span class="text-ink-300 text-lg flex-shrink-0">
+              <span class="text-ink-500 text-lg flex-shrink-0">
                 {{ expandedId() === d.department_id ? '▾' : '▸' }}
               </span>
             </div>
@@ -151,18 +140,18 @@
           @if (expandedId() === d.department_id) {
             <div class="border-t border-ink-100 bg-ink-50 px-5 py-4">
               @if (resLoading()) {
-                <div class="text-center text-ink-400 py-4 text-sm">Loading researchers...</div>
+                <app-loading kind="inline" />
+              } @else if (resFailed()) {
+                <app-load-error message="Could not load the researchers." (retry)="loadResearchers(d)" />
               } @else if (researchers().length === 0) {
-                <div class="text-center text-ink-400 py-4 text-sm">
-                  No researchers in this department.
-                </div>
+                <app-empty inline heading="No researchers in this department." />
               } @else {
                 <!-- Scrolls inside its own box on narrow screens; the name
                      column stays in place. -->
                 <div class="overflow-x-auto" tabindex="0" role="region"
                      [attr.aria-label]="'Researchers in ' + d.department_name">
                   <table class="w-full min-w-[36rem] text-sm">
-                    <thead class="text-xs text-ink-400 uppercase tracking-wider">
+                    <thead class="text-xs text-ink-500 uppercase tracking-wider">
                       <tr>
                         <th class="text-left py-2 pr-3 sticky left-0 bg-ink-50">Researcher</th>
                         <th class="text-left py-2 px-3">Rank</th>

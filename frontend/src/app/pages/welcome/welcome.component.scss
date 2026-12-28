@@ -4,27 +4,19 @@
 
 $color-ink:        #1d1d1f;
 $color-ink-muted:  #6e6e73;
-$color-ink-faint:  #a8a29e;
 $color-line:       #e5e5e7;
 $color-canvas:     #ffffff;
 $color-surface:    #fbfbfd;
-$color-accent:     #0071e3;
+$color-accent:     theme('colors.accent.DEFAULT');
 
 $radius-md: 12px;
 $radius-sm: 8px;
-
-$font-stack: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
-             "Helvetica Neue", Helvetica, Arial, sans-serif;
-
-$display-stack: -apple-system, BlinkMacSystemFont, "SF Pro Display",
-                "Segoe UI", "Helvetica Neue", sans-serif;
 
 // ----------------------------------------------------------------------------
 //  Page shell
 // ----------------------------------------------------------------------------
 
 .welcome {
-  font-family: $font-stack;
   color: $color-ink;
   background: $color-canvas;
   min-height: 100vh;
@@ -71,7 +63,6 @@ html { scroll-behavior: smooth; }
 }
 
 .brand {
-  font-family: $display-stack;
   font-size: 20px;
   font-weight: 600;
   letter-spacing: -0.01em;
@@ -110,7 +101,6 @@ html { scroll-behavior: smooth; }
 }
 
 .hero__title {
-  font-family: $display-stack;
   font-size: 64px;
   line-height: 1.05;
   letter-spacing: -0.03em;
@@ -177,7 +167,6 @@ html { scroll-behavior: smooth; }
 }
 
 .section__title {
-  font-family: $display-stack;
   font-size: 40px;
   line-height: 1.15;
   letter-spacing: -0.02em;
@@ -242,7 +231,6 @@ html { scroll-behavior: smooth; }
   }
 
   &__title {
-    font-family: $display-stack;
     font-size: 20px;
     font-weight: 600;
     letter-spacing: -0.01em;
@@ -288,7 +276,6 @@ html { scroll-behavior: smooth; }
   padding-left: 24px;
 
   &__value {
-    font-family: $display-stack;
     font-size: 56px;
     font-weight: 600;
     letter-spacing: -0.025em;
@@ -328,7 +315,6 @@ html { scroll-behavior: smooth; }
 }
 
 .cta__title {
-  font-family: $display-stack;
   font-size: 40px;
   line-height: 1.15;
   letter-spacing: -0.02em;
@@ -363,11 +349,10 @@ html { scroll-behavior: smooth; }
   justify-content: space-between;
   align-items: center;
   font-size: 12px;
-  color: $color-ink-faint;
+  color: $color-ink-muted;
 }
 
 .footer__brand {
-  font-family: $display-stack;
   font-weight: 600;
   color: $color-ink-muted;
 }
@@ -376,44 +361,6 @@ html { scroll-behavior: smooth; }
   height: 24px;
   width: auto;
   display: block;
-}
-
-// ----------------------------------------------------------------------------
-//  Buttons
-// ----------------------------------------------------------------------------
-
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-family: $font-stack;
-  font-weight: 500;
-  font-size: 14px;
-  padding: 10px 22px;
-  border-radius: 980px;
-  border: none;
-  cursor: pointer;
-  text-decoration: none;
-  transition: background .15s ease, transform .05s ease;
-
-  &--large {
-    font-size: 16px;
-    padding: 14px 32px;
-  }
-
-  &--primary {
-    background: $color-accent;
-    color: #fff;
-    &:hover { background: darken($color-accent, 6%); }
-    &:active { transform: scale(0.98); }
-  }
-
-  &--ghost {
-    background: transparent;
-    color: $color-ink;
-    border: 1px solid $color-line;
-    &:hover { background: $color-surface; }
-  }
 }
 
 // ----------------------------------------------------------------------------

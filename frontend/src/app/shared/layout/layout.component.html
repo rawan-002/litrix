@@ -14,10 +14,10 @@
     <div class="px-6 py-6 border-b border-ink-100 flex items-start justify-between">
       <div>
         <img src="/LitrixLogo.svg" alt="Litrix" class="h-8 w-auto" />
-        <p class="text-xs text-ink-400 mt-1">Research Analytics</p>
+        <p class="text-xs text-ink-500 mt-1">Research Analytics</p>
       </div>
       <button (click)="closeSidebar()"
-              class="lg:hidden -mr-1 p-1 rounded-lg text-ink-400 hover:bg-ink-100"
+              class="lg:hidden -mr-1 p-1 rounded-lg text-ink-500 hover:bg-ink-100"
               aria-label="Close menu">
         <app-icon name="x"></app-icon>
       </button>
@@ -36,7 +36,7 @@
                          text-xs font-medium text-ink-600 hover:bg-ink-50 transition-colors">
             <span class="flex-1">{{ section.heading }}</span>
             @if (!isOpen(section) && waitingIn(section) > 0) {
-              <span class="min-w-[20px] h-5 px-1.5 rounded-full bg-accent text-white text-[10px] font-semibold
+              <span class="min-w-[20px] h-5 px-1.5 rounded-full bg-accent text-white text-xs font-semibold
                            flex items-center justify-center" title="Waiting for a decision">
                 {{ waitingIn(section) }}
               </span>
@@ -50,7 +50,7 @@
             }
           </button>
         } @else if (section.heading) {
-          <div class="text-[10px] uppercase tracking-wider text-ink-400 px-3 mt-6 mb-2">
+          <div class="text-xs uppercase tracking-wider text-ink-500 px-3 mt-6 mb-2">
             {{ section.heading }}
           </div>
         }
@@ -81,7 +81,7 @@
         <span class="flex-1">{{ item.label }}</span>
         @if (item.badge && item.badge() > 0) {
           <span class="min-w-[20px] h-5 px-1.5 rounded-full bg-accent
-                       text-white text-[10px] font-semibold
+                       text-white text-xs font-semibold
                        flex items-center justify-center">
             {{ item.badge() }}
           </span>
@@ -107,25 +107,25 @@
           <div class="text-sm text-ink-700 font-medium truncate">
             {{ auth.user()?.full_name || auth.user()?.email }}
           </div>
-          <div class="text-xs text-ink-400 truncate">{{ auth.user()?.email }}</div>
+          <div class="text-xs text-ink-500 truncate">{{ auth.user()?.email }}</div>
         </div>
-        <span class="text-ink-400 text-xs">⋯</span>
+        <span class="text-ink-500 text-xs">⋯</span>
       </button>
 
       @if (userMenuOpen()) {
         <div class="absolute bottom-full left-3 right-3 mb-2 bg-white rounded-lg
                     shadow-lg border border-ink-200 py-1 z-50">
           <a routerLink="/me" (click)="closeUserMenu()"
-             class="block px-4 py-2 text-sm text-ink-700 hover:bg-ink-50">
+             class="btn btn-secondary">
             My Profile
           </a>
           <a routerLink="/settings" (click)="closeUserMenu()"
-             class="block px-4 py-2 text-sm text-ink-700 hover:bg-ink-50">
+             class="btn btn-secondary">
             Settings
           </a>
           <div class="border-t border-ink-100 my-1"></div>
           <button (click)="logout()"
-                  class="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50">
+                  class="w-full text-left px-4 py-2 text-sm text-red-700 hover:bg-red-50">
             Sign Out
           </button>
         </div>
@@ -164,7 +164,7 @@
           <app-icon name="bell" class="text-ink-500"></app-icon>
           @if (notifs.unreadCount() > 0) {
             <span class="absolute top-1.5 right-1.5 min-w-[16px] h-[16px] rounded-full
-                         bg-red-500 text-white text-[10px] font-semibold
+                         bg-red-600 text-white text-xs font-semibold
                          flex items-center justify-center px-1">
               {{ notifs.unreadCount() }}
             </span>

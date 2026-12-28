@@ -3,6 +3,10 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
+import { DialogService } from '../../../shared/feedback/dialog.service';
+import { ToastService } from '../../../shared/feedback/toast.service';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 
 interface Role {
@@ -23,10 +27,12 @@ interface Permission {
 @Component({
   selector: 'app-roles',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, FormsModule],
   templateUrl: './roles.component.html',
 })
 export class RolesComponent {
+  private dialog = inject(DialogService);
+  private toast = inject(ToastService);
   private http = inject(HttpClient);
   private API = `${environment.apiBaseUrl}/auth`;
 
@@ -35,6 +41,7 @@ export class RolesComponent {
   readonly selectedRoleId = signal<number | null>(null);
   readonly rolePermIds = signal<Set<number>>(new Set());
   readonly loading = signal(true);
+  readonly loadFailed = signal(false);
   readonly saving = signal(false);
   readonly newRoleName = signal('');
   readonly creating = signal(false);
@@ -60,6 +67,7 @@ export class RolesComponent {
 
   loadRoles() {
     this.loading.set(true);
+    this.loadFailed.set(false);
     this.http.get<{ roles: Role[] }>(`${this.API}/roles/`).subscribe({
       next: r => {
         this.roles.set(r.roles || []);
@@ -68,15 +76,21 @@ export class RolesComponent {
         }
         this.loading.set(false);
       },
-      error: () => this.loading.set(false),
+      error: () => { this.loadFailed.set(true); this.loading.set(false); },
     });
+  }
+
+  retry() {
+    this.loadRoles();
+    this.loadPermissions();
   }
 
   loadPermissions() {
     this.http.get<{ permissions: Permission[] }>(`${this.API}/permissions/`)
       .subscribe({
         next: r => this.permissions.set(r.permissions || []),
-        error: () => this.permissions.set([]),
+        // Without this list the editor would look as if nothing could be granted.
+        error: () => { this.permissions.set([]); this.loadFailed.set(true); },
       });
   }
 
@@ -87,7 +101,7 @@ export class RolesComponent {
         next: r => this.rolePermIds.set(new Set(r.permission_ids || [])),
         // Don't leave the checkboxes silently empty (admin could then save a
         // wiped permission set); clear + surface the failure instead.
-        error: () => { this.rolePermIds.set(new Set()); alert('Failed to load role permissions'); },
+        error: () => { this.rolePermIds.set(new Set()); this.toast.error('Failed to load role permissions'); },
       });
   }
 
@@ -112,7 +126,10 @@ export class RolesComponent {
       permission_ids: Array.from(this.rolePermIds()),
     }).subscribe({
       next: () => this.saving.set(false),
-      error: () => this.saving.set(false),
+      error: err => {
+        this.saving.set(false);
+        this.toast.error(err?.error?.error || 'Failed to save the permissions');
+      },
     });
   }
 
@@ -128,12 +145,18 @@ export class RolesComponent {
         this.loadRoles();
         this.selectRole(r.role_id);
       },
-      error: () => this.creating.set(false),
+      error: err => {
+        this.creating.set(false);
+        this.toast.error(err?.error?.error || 'Failed to create the role');
+      },
     });
   }
 
-  deleteRole(id: number) {
-    if (!confirm('Delete this role?')) return;
+  async deleteRole(id: number) {
+    const name = this.roles().find(r => r.RoleID === id)?.Name ?? `#${id}`;
+    if (!(await this.dialog.confirm({
+      title: `Delete the role "${name}"?`, action: 'Delete', destructive: true,
+    }))) return;
     this.http.delete(`${this.API}/roles/${id}/`).subscribe({
       next: () => {
         if (this.selectedRoleId() === id) this.selectedRoleId.set(null);
@@ -141,7 +164,7 @@ export class RolesComponent {
       },
       error: (err) => {
         // Re-sync so a failed delete doesn't leave the row missing locally.
-        alert(err?.error?.error || 'Failed to delete role');
+        this.toast.error(err?.error?.error || 'Failed to delete role');
         this.loadRoles();
       },
     });

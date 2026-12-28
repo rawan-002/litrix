@@ -34,7 +34,7 @@ interface DeptGroup {
         <h2 class="text-xs uppercase tracking-widest text-ink-500 font-medium mb-1">
           Researchers
         </h2>
-        <p class="text-xs text-ink-400">
+        <p class="text-xs text-ink-500">
           {{ totalFiltered() }} of {{ all().length }}
         </p>
       </div>
@@ -48,7 +48,7 @@ interface DeptGroup {
             placeholder="Search by name or department..."
             class="w-full px-3 py-2 pr-9 text-sm
                    bg-ink-50 border border-ink-200 rounded-apple
-                   placeholder:text-ink-400
+                   placeholder:text-ink-500
                    focus:outline-none focus:ring-2 focus:ring-accent/20
                    focus:border-accent transition-all"
           />
@@ -63,9 +63,9 @@ interface DeptGroup {
       <!-- Department groups (scrollable) -->
       <div class="flex-1 overflow-y-auto px-3 py-3">
         @if (loading()) {
-          <div class="text-xs text-ink-400 text-center py-6">Loading...</div>
+          <div class="text-xs text-ink-500 text-center py-6">Loading...</div>
         } @else if (totalFiltered() === 0) {
-          <div class="text-xs text-ink-400 text-center py-6">
+          <div class="text-xs text-ink-500 text-center py-6">
             No researchers found
           </div>
         } @else {
@@ -76,7 +76,7 @@ interface DeptGroup {
                 <button
                   (click)="toggleGroup(group.department)"
                   class="w-full flex items-center justify-between
-                         px-2 py-1.5 text-[11px] font-semibold uppercase
+                         px-2 py-1.5 text-xs font-semibold uppercase
                          tracking-wider text-ink-600 hover:text-ink-900
                          transition-colors">
                   <span class="flex items-center gap-1.5">
@@ -88,7 +88,7 @@ interface DeptGroup {
                     </svg>
                     <span>{{ group.department }}</span>
                   </span>
-                  <span class="text-ink-400 font-normal normal-case">
+                  <span class="text-ink-500 font-normal normal-case">
                     {{ group.researchers.length }}
                   </span>
                 </button>
@@ -106,7 +106,7 @@ interface DeptGroup {
                                       group-hover:text-ink-900 truncate" dir="auto">
                             {{ primaryName(r) }}
                           </div>
-                          <div class="text-[10px] text-ink-400 mt-0.5">
+                          <div class="text-xs text-ink-500 mt-0.5">
                             {{ r.papers }} pubs
                           </div>
                         </button>

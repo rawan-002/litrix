@@ -11,6 +11,8 @@ import { AffiliationService } from '../../core/services/affiliation.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { yearRange } from '../../shared/utils/year-range';
 import { rankLabel } from '../../shared/utils/rank-label';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
 
 
 interface DeptCard {
@@ -51,7 +53,7 @@ type SortKey = 'total_papers' | 'total_citations' | 'avg_h_index' | 'total_resea
 @Component({
   selector: 'app-departments',
   standalone: true,
-  imports: [CommonModule, RouterLink],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, RouterLink],
   templateUrl: './departments.component.html',
 })
 export class DepartmentsComponent {
@@ -76,6 +78,7 @@ export class DepartmentsComponent {
     return researcherPrimaryName(r, '-');
   }
   readonly resLoading = signal(false);
+  readonly resFailed = signal(false);
 
   // Distinct head-count, and the true university-wide papers/citations
   // (each paper counted once regardless of co-author count), from the
@@ -150,6 +153,7 @@ export class DepartmentsComponent {
     // Keep the cards up while re-fetching (e.g. after toggling the filter) so
     // the page never blanks out.
     if (this.departments().length === 0) this.loading.set(true);
+    this.error.set(null);
     this.api.listDepartments({
       ordering: '-total_papers', albahaOnly: this.albahaOnly(),
     }).subscribe({
@@ -174,7 +178,12 @@ export class DepartmentsComponent {
       return;
     }
     this.expandedId.set(d.department_id);
+    this.loadResearchers(d);
+  }
+
+  loadResearchers(d: DeptCard) {
     this.resLoading.set(true);
+    this.resFailed.set(false);
     this.api.getDepartmentResearchers(d.department_id, this.albahaOnly()).subscribe({
       next: (r: any) => {
         const items = r?.results ?? r ?? [];
@@ -183,6 +192,7 @@ export class DepartmentsComponent {
       },
       error: () => {
         this.researchers.set([]);
+        this.resFailed.set(true);
         this.resLoading.set(false);
       },
     });

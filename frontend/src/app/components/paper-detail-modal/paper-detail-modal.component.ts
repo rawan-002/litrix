@@ -7,11 +7,13 @@ import { LitrixApiService } from '../../services/litrix-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 import { WosEvidence, WosEvidenceComponent } from '../../shared/wos-evidence/wos-evidence.component';
+import { LoadingComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
+import { QuartileBadgeComponent } from '../../shared/quartile-badge/quartile-badge.component';
 
 @Component({
   selector: 'app-paper-detail-modal',
   standalone: true,
-  imports: [WosEvidenceComponent, WosBadgeComponent, CommonModule],
+  imports: [QuartileBadgeComponent, LoadErrorComponent, LoadingComponent, WosEvidenceComponent, WosBadgeComponent, CommonModule],
   templateUrl: './paper-detail-modal.component.html',
 })
 export class PaperDetailModalComponent implements OnChanges {

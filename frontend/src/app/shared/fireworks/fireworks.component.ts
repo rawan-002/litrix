@@ -4,6 +4,7 @@
 import {
   Component, ElementRef, OnDestroy, AfterViewInit, viewChild, signal, input, output,
 } from '@angular/core';
+import { ACCENT } from '../utils/accent';
 
 interface Particle {
   x: number; y: number; vx: number; vy: number;
@@ -56,7 +57,7 @@ export class FireworksComponent implements AfterViewInit, OnDestroy {
   private particles: Particle[] = [];
   private raf = 0;
   private timers: any[] = [];
-  private readonly COLORS = ['#0071e3', '#34c759', '#ff375f', '#ffd60a', '#bf5af2', '#ff9f0a'];
+  private readonly COLORS = [ACCENT, '#34c759', '#ff375f', '#ffd60a', '#bf5af2', '#ff9f0a'];
 
   ngAfterViewInit(): void {
     const canvas = this.cv()?.nativeElement;

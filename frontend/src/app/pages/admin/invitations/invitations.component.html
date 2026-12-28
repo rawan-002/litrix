@@ -1,11 +1,6 @@
-<div class="max-w-6xl mx-auto space-y-6">
-  <div>
-    <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Invitations</h1>
-    <p class="text-sm text-ink-500 mt-1">
-      Issue role-scoped registration links. The recipient registers with the role
-      you choose - no extra approval needed.
-    </p>
-  </div>
+<div class="page space-y-6">
+  <app-page-header heading="Invitations"
+                   help="Issue role-scoped registration links. The recipient registers with the role you choose - no extra approval needed." />
 
   <!-- Create form -->
   <div class="bg-white rounded-2xl shadow-card p-6">
@@ -69,8 +64,7 @@
     <div class="mt-5 flex justify-end">
       <button (click)="create()"
               [disabled]="creating()"
-              class="px-5 py-2.5 rounded-lg bg-ink-900 text-white text-sm font-medium
-                     hover:bg-accent transition disabled:opacity-50">
+              class="btn btn-primary">
         {{ creating() ? 'Sending invitation…' : 'Send invitation' }}
       </button>
     </div>
@@ -91,14 +85,13 @@
                    class="flex-1 min-w-0 px-3 py-2 rounded-lg border border-accent/30
                           bg-white text-xs font-mono text-ink-700" />
             <button (click)="copyLink(jc.token)"
-                    class="px-3 py-2 rounded-lg bg-accent text-white text-xs font-medium
-                           hover:bg-accent-hover">
+                    class="btn btn-primary">
               Copy
             </button>
           </div>
         </div>
         <button (click)="dismissCreated()"
-                class="text-ink-400 hover:text-ink-700 text-xl leading-none">×</button>
+                class="text-ink-500 hover:text-ink-700 text-xl leading-none">×</button>
       </div>
     </div>
   }
@@ -110,11 +103,11 @@
     </div>
 
     @if (loading()) {
-      <div class="text-center py-12 text-sm text-ink-400">Loading...</div>
+      <app-loading kind="inline" />
+    } @else if (loadFailed()) {
+      <app-load-error class="xl:p-4" message="Could not load the invitations." (retry)="load()" />
     } @else if (invitations().length === 0) {
-      <div class="text-center py-12 text-sm text-ink-400">
-        No invitations issued yet.
-      </div>
+      <app-empty inline heading="No invitations issued yet." />
     } @else {
       <!-- Below xl: one card per invitation. -->
       <ul class="xl:hidden grid md:grid-cols-2 gap-3">
@@ -131,16 +124,16 @@
             </div>
             <dl class="grid grid-cols-2 gap-3 text-xs">
               <div class="min-w-0">
-                <dt class="text-ink-400">Department</dt>
+                <dt class="text-ink-500">Department</dt>
                 <dd class="text-ink-600 mt-0.5 break-words">{{ inv.DepartmentName || '-' }}</dd>
               </div>
               <div class="min-w-0">
-                <dt class="text-ink-400">Expires</dt>
+                <dt class="text-ink-500">Expires</dt>
                 <dd class="text-ink-600 mt-0.5 break-words">{{ formatDate(inv.ExpiresAt) }}</dd>
               </div>
               @if (inv.used_by_email) {
                 <div class="col-span-2 min-w-0">
-                  <dt class="text-ink-400">Used by</dt>
+                  <dt class="text-ink-500">Used by</dt>
                   <dd class="text-ink-600 mt-0.5 break-words">{{ inv.used_by_email }}</dd>
                 </div>
               }
@@ -153,13 +146,13 @@
       <!-- From xl up: the table. -->
       <table class="hidden xl:table w-full table-fixed text-sm">
         <thead class="bg-ink-50 border-b border-ink-100">
-          <tr class="text-left text-[10px] uppercase tracking-wider text-ink-500">
+          <tr class="text-left text-xs uppercase tracking-wider text-ink-500">
             <th class="px-4 py-3 font-medium">Email</th>
             <th class="px-4 py-3 font-medium w-28">Role</th>
             <th class="px-4 py-3 font-medium w-40">Department</th>
             <th class="px-4 py-3 font-medium w-36">Status</th>
             <th class="px-4 py-3 font-medium w-28">Expires</th>
-            <th class="px-4 py-3 font-medium text-right w-48">Actions</th>
+            <th class="px-4 py-3 font-medium text-right w-52">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -175,7 +168,7 @@
               <td class="px-4 py-3">
                 <ng-container *ngTemplateOutlet="invStatus; context: { $implicit: inv }" />
                 @if (inv.used_by_email) {
-                  <div class="text-[10px] text-ink-400 mt-1 break-words">by {{ inv.used_by_email }}</div>
+                  <div class="text-xs text-ink-500 mt-1 break-words">by {{ inv.used_by_email }}</div>
                 }
               </td>
               <td class="px-4 py-3 text-xs text-ink-500">
@@ -193,13 +186,13 @@
 
   <!-- Pieces shared by the card and table views. -->
   <ng-template #invRole let-inv>
-    <span class="text-[11px] px-2 py-0.5 rounded bg-accent-light text-accent font-medium">
+    <span class="text-xs px-2 py-0.5 rounded bg-accent-light text-accent font-medium">
       {{ inv.IntendedUserType }}
     </span>
   </ng-template>
 
   <ng-template #invStatus let-inv>
-    <span class="text-[11px] px-2 py-0.5 rounded-full font-medium"
+    <span class="text-xs px-2 py-0.5 rounded-full font-medium"
           [class]="statusBadge(inv.status)">
       {{ inv.status }}
     </span>
@@ -209,16 +202,12 @@
     <div class="flex justify-end gap-1.5">
       @if (inv.status === 'pending') {
         <button (click)="copyLink(inv.Token)"
-                [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
-                class="rounded-lg border border-ink-200
-                       hover:bg-ink-50 transition">
+                [class.flex-1]="card" class="btn btn-secondary px-3">
           Copy link
         </button>
       }
       <button (click)="revoke(inv)"
-              [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
-              class="rounded-lg border border-red-200
-                     text-red-600 hover:bg-red-50 transition">
+              [class.flex-1]="card" class="btn btn-secondary px-3">
         {{ actionLabel(inv) }}
       </button>
     </div>

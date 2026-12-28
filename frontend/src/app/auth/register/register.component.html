@@ -11,7 +11,7 @@
           <div [class.bg-ink-900]="step() === s || isStepDone(s, i)"
                [class.text-white]="step() === s || isStepDone(s, i)"
                [class.bg-ink-200]="step() !== s && !isStepDone(s, i)"
-               [class.text-ink-400]="step() !== s && !isStepDone(s, i)"
+               [class.text-ink-600]="step() !== s && !isStepDone(s, i)"
                class="w-7 h-7 rounded-full flex items-center justify-center text-xs font-semibold">
             {{ i + 1 }}
           </div>
@@ -47,7 +47,7 @@
                     }
                     .
                   </p>
-                  <p class="text-[11px] text-ink-500 mt-1">
+                  <p class="text-xs text-ink-500 mt-1">
                     Email is locked to {{ inv.invited_email }}.
                   </p>
                 </div>
@@ -88,7 +88,7 @@
                  [class.bg-red-50]="highestSeverity() === 'high'"
                  [class.border-amber-300]="highestSeverity() === 'medium'"
                  [class.bg-amber-50]="highestSeverity() === 'medium'"
-                 [class.border-blue-300]="highestSeverity() === 'info'"
+                 [class.border-accent]="highestSeverity() === 'info'"
                  [class.bg-blue-50]="highestSeverity() === 'info'">
               <div class="flex items-start gap-3">
                 <svg class="w-5 h-5 flex-shrink-0 mt-0.5"
@@ -182,7 +182,7 @@
                    class="w-full px-4 py-2.5 rounded-lg border border-ink-200
                           focus:border-accent focus:ring-2 focus:ring-accent/20
                           outline-none transition text-sm" />
-            <p class="text-xs text-ink-400 mt-1">Minimum 8 characters</p>
+            <p class="text-xs text-ink-500 mt-1">Minimum 8 characters</p>
           </div>
 
           <!-- English name - three parts. First + Last REQUIRED, Middle optional. -->
@@ -220,7 +220,7 @@
           <div>
             <label class="block text-xs font-medium text-ink-500 mb-1.5 uppercase tracking-wide">
               Full Name (Ar)
-              <span class="text-ink-300 normal-case tracking-normal">(optional)</span>
+              <span class="text-ink-500 normal-case tracking-normal">(optional)</span>
             </label>
             <input type="text" formControlName="full_name_ar" dir="rtl"
                    placeholder="مثال: محمد عبدالله الزهراني"
@@ -275,19 +275,18 @@
           </div>
 
           @if (error()) {
-            <div class="text-xs text-red-600 bg-red-50 px-3 py-2 rounded-lg">
+            <div class="text-xs text-red-700 bg-red-50 px-3 py-2 rounded-lg">
               {{ error() }}
             </div>
           }
 
           <button type="submit"
                   [disabled]="profileForm.invalid || loading()"
-                  class="w-full py-2.5 rounded-lg bg-ink-900 text-white text-sm font-medium
-                         hover:bg-ink-700 transition disabled:opacity-50">
+                  class="btn btn-primary w-full">
             {{ loading() ? 'Sending verification code...' : 'Continue' }}
           </button>
 
-          <div class="text-center text-xs text-ink-400">
+          <div class="text-center text-xs text-ink-500">
             Already have an account?
             <a routerLink="/login" class="text-ink-700 hover:underline">Sign in</a>
           </div>
@@ -323,15 +322,14 @@
           </div>
 
           @if (error()) {
-            <div class="text-xs text-red-600 bg-red-50 px-3 py-2 rounded-lg">
+            <div class="text-xs text-red-700 bg-red-50 px-3 py-2 rounded-lg">
               {{ error() }}
             </div>
           }
 
           <button type="submit"
                   [disabled]="verifyForm.invalid || loading()"
-                  class="w-full py-2.5 rounded-lg bg-ink-900 text-white text-sm font-medium
-                         hover:bg-ink-700 transition disabled:opacity-50">
+                  class="btn btn-primary w-full">
             {{ loading() ? 'Verifying...' : 'Verify' }}
           </button>
 
@@ -343,7 +341,7 @@
               {{ resending() ? 'Sending…' : "Didn't get it? Resend code" }}
             </button>
             @if (resendNote()) {
-              <p class="text-[11px] text-ink-500 mt-1.5">{{ resendNote() }}</p>
+              <p class="text-xs text-ink-500 mt-1.5">{{ resendNote() }}</p>
             }
           </div>
         </form>
@@ -361,8 +359,7 @@
             You'll receive an email once your account is approved.
           </p>
           <a routerLink="/login"
-             class="inline-block px-6 py-2.5 rounded-lg bg-ink-900 text-white
-                    text-sm font-medium hover:bg-ink-700 transition">
+             class="btn btn-primary">
             Back to Sign In
           </a>
         </div>

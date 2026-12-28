@@ -1,10 +1,6 @@
 <section>
-  <header class="max-w-6xl mx-auto mb-8">
-    <h2 class="text-2xl font-semibold text-ink-900 tracking-tight">My Publications</h2>
-    <p class="text-sm text-ink-500 mt-1">
-      Your research output, citations, and journal classifications
-    </p>
-  </header>
+  <app-page-header class="page" heading="My Publications"
+                   help="Your research output, citations, and journal classifications" />
   @if (auth.user(); as u) {
     <app-researcher-profile [overrideLitrixId]="u.litrix_id"></app-researcher-profile>
   }

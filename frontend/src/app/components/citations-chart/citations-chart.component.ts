@@ -5,6 +5,8 @@
 // the host width: <app-citations-chart [series]="citationsByYear" [height]="200" />.
 import { Component, computed, input, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { CHART_WIDTH, ChartWidthDirective } from '../../shared/chart-width/chart-width.directive';
+import { EmptyComponent } from '../../shared/load-state/load-state.component';
 
 export interface YearCitations {
   year: number;
@@ -26,7 +28,7 @@ function crosses(a: XY, b: XY, box: { x1: number; x2: number; y1: number; y2: nu
 
 /** Where a value can be read: above the point, else below it, else beside the last one. */
 export function placeLabel(points: XY[], i: number, text: string, floor: number): LabelPlace {
-  const p = points[i], width = text.length * 6 + 6;
+  const p = points[i], width = text.length * 7 + 6;
   const places: LabelPlace[] = [{ x: p.x, y: p.y - 10, anchor: 'middle' }];
   if (p.y + 19 < floor) places.push({ x: p.x, y: p.y + 18, anchor: 'middle' });
   if (i === points.length - 1) places.push({ x: p.x + 8, y: p.y + 3, anchor: 'start' });
@@ -40,10 +42,10 @@ export function placeLabel(points: XY[], i: number, text: string, floor: number)
 @Component({
   selector: 'app-citations-chart',
   standalone: true,
-  imports: [CommonModule],
+  imports: [ChartWidthDirective, EmptyComponent, CommonModule],
   template: `
     @if (geometry(); as c) {
-      <svg [attr.viewBox]="'0 0 ' + c.W + ' ' + c.H"
+      <div (chartWidth)="width.set($event)"><svg [attr.viewBox]="'0 0 ' + c.W + ' ' + c.H"
            class="w-full h-auto select-none" preserveAspectRatio="xMidYMid meet"
            (mouseleave)="hovered.set(null)">
 
@@ -56,7 +58,7 @@ export function placeLabel(points: XY[], i: number, text: string, floor: number)
 
         @for (yl of c.yLabels; track yl.v) {
           <text [attr.x]="c.padding.left - 8" [attr.y]="yl.y + 4"
-                text-anchor="end" class="text-[10px] fill-ink-400">
+                text-anchor="end" class="text-[11px] fill-ink-500">
             {{ yl.v }}
           </text>
           <line [attr.x1]="c.padding.left" [attr.x2]="c.W - c.padding.right"
@@ -81,20 +83,20 @@ export function placeLabel(points: XY[], i: number, text: string, floor: number)
             <circle [attr.cx]="p.x" [attr.cy]="p.y"
                     [attr.r]="hovered()?.year === p.year ? 6 : 4"
                     fill="white"
-                    [attr.stroke]="hovered()?.year === p.year ? '#0071e3' : '#1c1917'"
+                    stroke="#1c1917" [class.stroke-accent]="hovered()?.year === p.year"
                     [attr.stroke-width]="hovered()?.year === p.year ? 3 : 2"
                     class="transition-all" />
             <text [attr.x]="p.label.x" [attr.y]="p.label.y"
                   [attr.text-anchor]="p.label.anchor"
                   paint-order="stroke" stroke="white" stroke-width="3" stroke-linejoin="round"
-                  class="text-[10px] font-medium pointer-events-none transition-colors"
+                  class="text-[11px] font-medium pointer-events-none transition-colors"
                   [class.fill-accent]="hovered()?.year === p.year"
                   [class.fill-ink-700]="!hovered() || hovered()?.year === p.year"
-                  [class.fill-ink-400]="hovered() && hovered()?.year !== p.year">
+                  [class.fill-ink-500]="hovered() && hovered()?.year !== p.year">
               {{ p.value }}
             </text>
             <text [attr.x]="p.x" [attr.y]="c.H - c.padding.bottom + 16"
-                  text-anchor="middle" class="text-[10px] fill-ink-500">
+                  text-anchor="middle" class="text-[11px] fill-ink-500">
               {{ p.year }}
             </text>
           </g>
@@ -103,27 +105,28 @@ export function placeLabel(points: XY[], i: number, text: string, floor: number)
         @if (hovered(); as h) {
           <g [attr.transform]="'translate(' + tip(h.x, 40, c.W - 40) + ',' + tip(h.y - 16, 28, c.H) + ')'"
              class="pointer-events-none">
-            <rect x="-38" y="-26" width="76" height="22" rx="4" fill="#0071e3" />
+            <rect x="-38" y="-26" width="76" height="22" rx="4" class="fill-accent" />
             <text text-anchor="middle" y="-11"
-                  class="text-[10px] fill-white font-semibold">
+                  class="text-[11px] fill-white font-semibold">
               {{ h.year }} · {{ h.value }} cit.
             </text>
           </g>
         }
-      </svg>
+      </svg></div>
     } @else {
-      <div class="text-center py-12 text-sm text-ink-400">No citations data</div>
+      <app-empty inline heading="No citations data" />
     }
   `,
 })
 export class CitationsChartComponent {
   /** `{ year, citations }` pairs, any order. */
   readonly series = input<YearCitations[]>([]);
-  /** Chart height in SVG units (width is fixed at 500 and scales to host). */
+  /** Chart height in SVG units (the width follows the host). */
   readonly height = input<number>(200);
   /** Clip years before this for a compact, recent-growth axis. */
   readonly floorYear = input<number>(2019);
 
+  protected readonly width = signal(CHART_WIDTH);
   readonly hovered = signal<ChartPoint | null>(null);
 
   // Unique gradient id so two charts on the same page don't collide.
@@ -140,7 +143,7 @@ export class CitationsChartComponent {
       .sort((a, b) => a.year - b.year);
     if (!series.length) return null;
 
-    const W = 500, H = this.height(),
+    const W = this.width(), H = this.height(),
           padding = { top: 24, right: 34, bottom: 32, left: 36 };
     const innerW = W - padding.left - padding.right;
     const innerH = H - padding.top - padding.bottom;

@@ -5,6 +5,8 @@ import { Component, computed, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterLink } from '@angular/router';
 import { LitrixApiService } from '../../services/litrix-api.service';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
 
 
 interface SubmissionEntry {
@@ -26,7 +28,7 @@ interface SubmissionEntry {
 @Component({
   selector: 'app-my-reports',
   standalone: true,
-  imports: [CommonModule, RouterLink],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, RouterLink],
   templateUrl: './my-reports.component.html',
 })
 export class MyReportsComponent {
@@ -34,6 +36,7 @@ export class MyReportsComponent {
 
   readonly submissions = signal<SubmissionEntry[]>([]);
   readonly loading     = signal(true);
+  readonly loadFailed  = signal(false);
 
   readonly active = computed(() =>
     this.submissions().filter(s =>
@@ -48,12 +51,18 @@ export class MyReportsComponent {
   );
 
   constructor() {
+    this.load();
+  }
+
+  load() {
+    this.loading.set(true);
+    this.loadFailed.set(false);
     this.api.getMyReports().subscribe({
       next: r => {
         this.submissions.set(r.submissions || []);
         this.loading.set(false);
       },
-      error: () => this.loading.set(false),
+      error: () => { this.loadFailed.set(true); this.loading.set(false); },
     });
   }
 

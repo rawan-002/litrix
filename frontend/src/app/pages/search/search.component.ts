@@ -21,12 +21,15 @@ import {
 import { PaperDetailModalComponent } from
   '../../components/paper-detail-modal/paper-detail-modal.component';
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
+import { QuartileBadgeComponent } from '../../shared/quartile-badge/quartile-badge.component';
 
 
 @Component({
   selector: 'app-search',
   standalone: true,
-  imports: [WosBadgeComponent, CommonModule, FormsModule, PaperDetailModalComponent],
+  imports: [QuartileBadgeComponent, LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, WosBadgeComponent, CommonModule, FormsModule, PaperDetailModalComponent],
   templateUrl: './search.component.html',
 })
 export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
@@ -161,6 +164,7 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly selectedPaperId = signal<number | null>(null);
 
   private input$ = new Subject<string>();
+  private attempt = 0;
 
   constructor() {
     // Header's Al-Baha toggle, the active tab, and each tab's own sub-filter
@@ -189,7 +193,7 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
         debounceTime(250),
         // Skip only when nothing changed: a new tab, filter or month range must
         // search again for the same text.
-        map(q => ({ q, key: JSON.stringify([q, this.albahaOnly(), this.venueTypeParam(), this.monthRange()]) })),
+        map(q => ({ q, key: JSON.stringify([this.attempt, q, this.albahaOnly(), this.venueTypeParam(), this.monthRange()]) })),
         distinctUntilChanged((a, b) => a.key === b.key),
         switchMap(({ q }) => {
           if (this.rangeReversed()) return of(null);
@@ -246,6 +250,12 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
       this.query.set(initial);
       this.input$.next(initial.trim());
     }
+  }
+
+  /** "Try again" searches for the same text once more. */
+  retry() {
+    this.attempt++;
+    this.input$.next(this.query().trim());
   }
 
   ngAfterViewInit() {

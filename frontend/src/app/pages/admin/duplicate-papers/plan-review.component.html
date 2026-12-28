@@ -1,24 +1,13 @@
-<div class="max-w-4xl mx-auto">
-  <div class="mb-8">
-    <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Merge Plan Review</h1>
-    <p class="text-sm text-ink-500 mt-1">Inspect the proposed merge before requesting approval</p>
-  </div>
+<div class="page-narrow">
+  <app-page-header heading="Merge Plan Review" help="Inspect the proposed merge before requesting approval" />
 
   @if (loading()) {
-    <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
+    <app-loading />
   } @else if (notFound()) {
-    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
-      <h3 class="text-base font-medium text-ink-700 mb-1">This pair no longer exists or isn't yours</h3>
-      <p class="text-sm text-ink-400">It may have already been merged, or belongs to another tenant.</p>
-    </div>
+    <app-empty heading="This pair no longer exists or isn't yours"
+               text="It may have already been merged, or belongs to another tenant." />
   } @else if (loadFailed()) {
-    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
-      <h3 class="text-base font-medium text-ink-700 mb-1">Couldn't load this merge plan</h3>
-      <button (click)="retry()"
-              class="mt-4 px-4 py-2 rounded-lg bg-ink-900 text-white text-xs font-medium hover:bg-ink-700 transition">
-        Retry
-      </button>
-    </div>
+    <app-load-error message="Couldn't load this merge plan" (retry)="retry()" />
   } @else if (plan()) {
     <div class="bg-white rounded-2xl shadow-card p-6 space-y-6">
       <div class="flex items-center gap-3">
@@ -38,14 +27,14 @@
 
       <div class="grid grid-cols-2 gap-4 text-sm">
         <div>
-          <div class="text-xs text-ink-400 mb-1">Paper to keep</div>
+          <div class="text-xs text-ink-500 mb-1">Paper to keep</div>
           <div class="font-medium text-ink-900">Paper #{{ plan()!.survivor }}</div>
           @if (plan()!.survivor_reason) {
             <div class="text-xs text-ink-500 mt-1">{{ survivorReason(plan()!.survivor_reason!) }}</div>
           }
         </div>
         <div>
-          <div class="text-xs text-ink-400 mb-1">Paper to remove</div>
+          <div class="text-xs text-ink-500 mb-1">Paper to remove</div>
           <div class="font-medium text-ink-900">Paper #{{ plan()!.loser }}</div>
         </div>
       </div>
@@ -53,7 +42,7 @@
       @if (plan()!.unresolved_conflicts.length > 0) {
         <div class="bg-red-50 border border-red-100 rounded-xl p-4">
           <div class="text-sm font-medium text-red-700 mb-2">Cannot be merged yet</div>
-          <ul class="text-xs text-red-600 space-y-1 list-disc pl-4">
+          <ul class="text-xs text-red-700 space-y-1 list-disc pl-4">
             @for (c of plan()!.unresolved_conflicts; track $index) {
               <li>{{ conflict(c) }}</li>
             }
@@ -73,15 +62,15 @@
       }
 
       <details class="text-xs text-ink-500">
-        <summary class="cursor-pointer text-ink-400">Technical details</summary>
+        <summary class="cursor-pointer text-ink-500">Technical details</summary>
         <pre class="mt-2 bg-ink-50 rounded-lg p-3 overflow-x-auto">{{ plan() | json }}</pre>
       </details>
 
       @if (submitError()) {
-        <div class="text-xs text-red-600">
+        <div role="alert" class="notice-error">
           {{ submitError()!.message }}
           @if (submitError()!.code) {
-            <span class="text-red-300">({{ submitError()!.code }})</span>
+            <span class="text-red-700">({{ submitError()!.code }})</span>
           }
         </div>
       }
@@ -89,12 +78,11 @@
       <div class="flex items-center gap-2 pt-2 border-t border-ink-100">
         <button (click)="requestApproval()"
                 [disabled]="!canRequestApproval || isSubmitting()"
-                class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
-                       hover:bg-ink-700 transition disabled:opacity-50">
+                class="btn btn-primary">
           {{ isSubmitting() ? 'Requesting...' : 'Request Approval' }}
         </button>
         @if (!canRequestApproval) {
-          <span class="text-xs text-ink-400">Resolve the conflicts above first</span>
+          <span class="text-xs text-ink-500">Resolve the conflicts above first</span>
         }
       </div>
     </div>

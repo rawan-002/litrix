@@ -7,6 +7,10 @@ import { FormsModule } from '@angular/forms';
 import { LitrixApiService } from '../../../services/litrix-api.service';
 import { researcherPrimaryName } from '../../../shared/utils/researcher-name';
 import { WosBadgeComponent } from '../../../shared/wos-badge/wos-badge.component';
+import { DialogService } from '../../../shared/feedback/dialog.service';
+import { QuartileBadgeComponent } from '../../../shared/quartile-badge/quartile-badge.component';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 
 interface Campaign {
@@ -49,14 +53,16 @@ interface SubmissionRow {
 @Component({
   selector: 'app-admin-campaigns',
   standalone: true,
-  imports: [WosBadgeComponent, CommonModule, FormsModule],
+  imports: [QuartileBadgeComponent, LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, WosBadgeComponent, CommonModule, FormsModule],
   templateUrl: './campaigns.component.html',
 })
 export class CampaignsComponent {
+  private dialog = inject(DialogService);
   private api = inject(LitrixApiService);
 
   readonly campaigns = signal<Campaign[]>([]);
   readonly loading   = signal(true);
+  readonly loadError = signal<string | null>(null);
   readonly error     = signal<string | null>(null);
   readonly busyId    = signal<number | null>(null);
 
@@ -64,6 +70,7 @@ export class CampaignsComponent {
   readonly expandedId  = signal<number | null>(null);
   readonly submissions = signal<SubmissionRow[]>([]);
   readonly subsLoading = signal(false);
+  readonly subsFailed  = signal(false);
 
   // Modal - single researcher's papers
   readonly showDetailFor = signal<any | null>(null);
@@ -104,10 +111,11 @@ export class CampaignsComponent {
     this.api.listCampaigns().subscribe({
       next: r => {
         this.campaigns.set(r.campaigns || []);
+        this.loadError.set(null);
         this.loading.set(false);
       },
       error: e => {
-        this.error.set(this.errMsg(e));
+        this.loadError.set(this.errMsg(e));
         this.loading.set(false);
       },
     });
@@ -168,10 +176,12 @@ export class CampaignsComponent {
     });
   }
 
-  close(c: Campaign) {
-    if (!confirm(`Close "${c.title}"? Researchers will no longer be able to submit.`)) {
-      return;
-    }
+  async close(c: Campaign) {
+    if (!(await this.dialog.confirm({
+      title: `Close "${c.title}"?`,
+      text: 'Researchers will no longer be able to submit.',
+      action: 'Close report', destructive: true,
+    }))) return;
     this.busyId.set(c.campaign_id);
     this.api.closeCampaign(c.campaign_id).subscribe({
       next: () => {
@@ -187,11 +197,12 @@ export class CampaignsComponent {
 
   // Soft-delete: only draft/closed campaigns are eligible (enforced
   // server-side too) - an active one must be closed first.
-  archive(c: Campaign) {
-    if (!confirm(`Delete "${c.title}"? This removes it from the list; the ` +
-                 `submission data is kept, not erased.`)) {
-      return;
-    }
+  async archive(c: Campaign) {
+    if (!(await this.dialog.confirm({
+      title: `Delete "${c.title}"?`,
+      text: 'This removes it from the list; the submission data is kept, not erased.',
+      action: 'Delete', destructive: true,
+    }))) return;
     this.busyId.set(c.campaign_id);
     this.api.archiveCampaign(c.campaign_id).subscribe({
       next: () => {
@@ -211,13 +222,18 @@ export class CampaignsComponent {
       return;
     }
     this.expandedId.set(c.campaign_id);
+    this.loadSubmissions(c);
+  }
+
+  loadSubmissions(c: Campaign) {
     this.subsLoading.set(true);
+    this.subsFailed.set(false);
     this.api.listCampaignSubmissions(c.campaign_id).subscribe({
       next: r => {
         this.submissions.set(r.submissions || []);
         this.subsLoading.set(false);
       },
-      error: () => this.subsLoading.set(false),
+      error: () => { this.subsFailed.set(true); this.subsLoading.set(false); },
     });
   }
 

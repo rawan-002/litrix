@@ -1,22 +1,10 @@
-<div class="max-w-6xl mx-auto">
-  <div class="flex items-baseline justify-between mb-8 flex-wrap gap-3">
-    <div>
-      <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Notifications</h1>
-      <p class="text-sm text-ink-500 mt-1">
-        @if (svc.unreadCount() > 0) {
-          {{ svc.unreadCount() }} unread
-        } @else {
-          You're all caught up
-        }
-      </p>
-    </div>
+<div class="page">
+  <app-page-header heading="Notifications"
+                   [help]="loadFailed() ? '' : svc.unreadCount() > 0 ? svc.unreadCount() + ' unread' : 'You\'re all caught up'">
     @if (svc.unreadCount() > 0) {
-      <button (click)="markAllRead()"
-              class="text-sm text-ink-500 hover:text-ink-900 transition">
-        Mark all as read
-      </button>
+      <button (click)="markAllRead()" class="btn btn-secondary">Mark all as read</button>
     }
-  </div>
+  </app-page-header>
 
   <div class="flex items-center gap-1 bg-ink-100 rounded-full p-1 mb-8 inline-flex">
     <button (click)="setFilter('all')"
@@ -38,22 +26,16 @@
   </div>
 
   @if (loading()) {
-    <div class="text-center py-20 text-ink-400 text-base">Loading...</div>
+    <app-loading />
+  } @else if (loadFailed()) {
+    <app-load-error message="Could not load your notifications." (retry)="load()" />
   } @else if (svc.notifications().length === 0) {
-    <div class="bg-white rounded-2xl shadow-card p-20 text-center">
-      <div class="w-20 h-20 mx-auto rounded-full bg-ink-50 flex items-center justify-center mb-5">
-        <app-icon name="bell" [size]="32" class="text-ink-300"></app-icon>
-      </div>
-      <p class="text-base text-ink-500">No notifications</p>
-      <p class="text-sm text-ink-400 mt-2">
-        You'll see updates about registrations, syncs, and papers here
-      </p>
-    </div>
+    <app-empty heading="No notifications" text="You'll see updates about registrations, syncs, and papers here" />
   } @else {
     <div class="bg-white rounded-2xl shadow-card divide-y divide-ink-100">
       @for (n of svc.notifications(); track n.NotificationID) {
         <div class="group px-7 py-5 hover:bg-accent-light/50 transition cursor-pointer flex items-start gap-4"
-             [class.bg-blue-50]="!n.IsRead"
+             [class.bg-accent-light]="!n.IsRead"
              (click)="open(n)">
           <div class="w-12 h-12 rounded-full bg-ink-900 text-white text-base
                       flex items-center justify-center flex-shrink-0
@@ -61,23 +43,23 @@
             <app-icon [name]="iconFor(n.Type)" [size]="20"></app-icon>
           </div>
           <div class="flex-1 min-w-0">
-            <div class="flex items-baseline justify-between gap-3">
-              <h3 dir="auto" class="text-base font-medium text-ink-900 truncate
+            <div class="flex flex-wrap items-baseline justify-between gap-x-3 sm:flex-nowrap">
+              <h3 dir="auto" class="text-base font-medium text-ink-900 sm:truncate
                          group-hover:text-accent transition-colors">{{ n.Title }}</h3>
-              <span class="text-xs text-ink-400 flex-shrink-0" [title]="absoluteDate(n.CreatedAt)">
+              <span class="text-xs text-ink-600 flex-shrink-0" [title]="absoluteDate(n.CreatedAt)">
                 {{ formatDate(n.CreatedAt) }}
               </span>
             </div>
             @if (n.Message) {
-              <p dir="auto" class="text-sm text-ink-500 mt-1.5 leading-relaxed">{{ n.Message }}</p>
+              <p dir="auto" class="text-sm text-ink-600 mt-1.5 leading-relaxed">{{ n.Message }}</p>
             }
           </div>
           @if (!n.IsRead) {
-            <div class="w-2.5 h-2.5 rounded-full bg-blue-500 flex-shrink-0 mt-2.5"></div>
+            <div class="w-2.5 h-2.5 rounded-full bg-accent flex-shrink-0 mt-2.5"></div>
           }
           <button (click)="delete(n.NotificationID); $event.stopPropagation()"
                   class="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100
-                         text-ink-300 hover:text-red-600
+                         text-ink-600 hover:text-red-700
                          hover:bg-red-50 rounded-full p-1.5 transition flex-shrink-0"
                   title="Delete" aria-label="Delete notification">
             <app-icon name="x" [size]="16"></app-icon>

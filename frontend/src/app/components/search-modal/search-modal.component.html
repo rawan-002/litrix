@@ -22,9 +22,9 @@
              (input)="onInput($any($event.target).value)"
              placeholder="Search profiles or papers..."
              class="flex-1 outline-none text-base text-ink-900
-                    placeholder:text-ink-400 bg-transparent" />
-      <kbd class="hidden sm:inline-flex text-[10px] font-mono px-1.5 py-0.5
-                  rounded border border-ink-200 text-ink-400">
+                    placeholder:text-ink-500 bg-transparent" />
+      <kbd class="hidden sm:inline-flex text-xs font-mono px-1.5 py-0.5
+                  rounded border border-ink-200 text-ink-500">
         Esc
       </kbd>
     </div>
@@ -32,25 +32,25 @@
     <!-- Results -->
     <div class="max-h-[60vh] overflow-y-auto">
       @if (query().length < 2) {
-        <div class="px-5 py-12 text-center text-sm text-ink-400">
+        <div class="px-5 py-12 text-center text-sm text-ink-500">
           Start typing to search
-          <div class="mt-2 text-xs text-ink-300">
+          <div class="mt-2 text-xs text-ink-500">
             Names match profiles  ·  titles match papers
           </div>
         </div>
       } @else if (loading()) {
-        <div class="px-5 py-12 text-center text-sm text-ink-400">
+        <div class="px-5 py-12 text-center text-sm text-ink-500">
           Searching...
         </div>
       } @else if (profiles().length === 0 && papers().length === 0) {
-        <div class="px-5 py-12 text-center text-sm text-ink-400">
+        <div class="px-5 py-12 text-center text-sm text-ink-500">
           No matches for &ldquo;{{ query() }}&rdquo;
         </div>
       } @else {
 
         <!-- Profile cards -->
         @if (profiles().length > 0) {
-          <div class="px-5 pt-4 pb-2 text-[10px] uppercase tracking-widest
+          <div class="px-5 pt-4 pb-2 text-xs uppercase tracking-widest
                       text-ink-500 font-medium">
             Profiles
           </div>
@@ -72,12 +72,12 @@
                     <div class="flex items-center gap-2 text-xs text-ink-500 mt-0.5">
                       @if (p.department_name) {
                         <span class="truncate">{{ p.department_name }}</span>
-                        <span class="text-ink-300">·</span>
+                        <span class="text-ink-500">·</span>
                       }
                       <span>{{ p.papers }} {{ p.papers === 1 ? 'paper' : 'papers' }}</span>
                     </div>
                   </div>
-                  <span class="text-[10px] font-mono text-ink-400 flex-shrink-0">
+                  <span class="text-xs font-mono text-ink-500 flex-shrink-0">
                     {{ p.litrix_id }}
                   </span>
                 </button>
@@ -88,11 +88,11 @@
 
         <!-- Paper cards -->
         @if (papers().length > 0) {
-          <div class="px-5 pt-3 pb-2 text-[10px] uppercase tracking-widest
+          <div class="px-5 pt-3 pb-2 text-xs uppercase tracking-widest
                       text-ink-500 font-medium border-t border-ink-100">
             Papers
             @if (!hasFullAccess()) {
-              <span class="ml-2 normal-case tracking-normal text-ink-400 font-normal">
+              <span class="ml-2 normal-case tracking-normal text-ink-500 font-normal">
                 (system-authored only)
               </span>
             }
@@ -113,13 +113,13 @@
                                   text-ink-500 mt-1.5">
                         @if (p.pub_year) {
                           <span class="font-medium text-ink-700">{{ p.pub_year }}</span>
-                          <span class="text-ink-300">·</span>
+                          <span class="text-ink-500">·</span>
                         }
                         @if (p.journal_name) {
                           <span class="truncate max-w-xs">{{ p.journal_name }}</span>
                         }
                         @if (p.quartile) {
-                          <span class="px-1.5 py-0.5 rounded bg-ink-900 text-white text-[10px]">
+                          <span class="px-1.5 py-0.5 rounded bg-ink-900 text-white text-xs">
                             {{ p.quartile }}
                           </span>
                         }
@@ -134,7 +134,7 @@
                       <div class="text-base font-bold text-ink-900">
                         {{ p.citations }}
                       </div>
-                      <div class="text-[9px] text-ink-400 uppercase tracking-wider">
+                      <div class="text-xs text-ink-500 uppercase tracking-wider">
                         cit.
                       </div>
                     </div>

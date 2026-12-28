@@ -6,6 +6,10 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
+import { DialogService } from '../../../shared/feedback/dialog.service';
+import { ToastService } from '../../../shared/feedback/toast.service';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 
 interface Invitation {
@@ -33,16 +37,19 @@ interface Department {
 @Component({
   selector: 'app-invitations',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, FormsModule],
   templateUrl: './invitations.component.html',
 })
 export class InvitationsComponent {
+  private dialog = inject(DialogService);
+  private toast = inject(ToastService);
   private http = inject(HttpClient);
   private API  = `${environment.apiBaseUrl}/auth`;
 
   readonly invitations = signal<Invitation[]>([]);
   readonly departments = signal<Department[]>([]);
   readonly loading     = signal<boolean>(true);
+  readonly loadFailed  = signal(false);
   readonly creating    = signal<boolean>(false);
 
   // Set after a successful create so the admin can copy the link.
@@ -68,18 +75,19 @@ export class InvitationsComponent {
 
   load() {
     this.loading.set(true);
+    this.loadFailed.set(false);
     this.http.get<{ invitations: Invitation[] }>(`${this.API}/invitations/`).subscribe({
       next: r => {
         this.invitations.set(r.invitations || []);
         this.loading.set(false);
       },
-      error: () => this.loading.set(false),
+      error: () => { this.loadFailed.set(true); this.loading.set(false); },
     });
   }
 
   create() {
     const email = this.formEmail().trim().toLowerCase();
-    if (!email) { alert('Email is required'); return; }
+    if (!email) { this.toast.error('Email is required'); return; }
     this.creating.set(true);
     this.http.post<{
       invitation_id: number; token: string; expires_at: string; email_sent: boolean;
@@ -101,7 +109,7 @@ export class InvitationsComponent {
       },
       error: err => {
         this.creating.set(false);
-        alert(err?.error?.error || 'Failed to create invitation');
+        this.toast.error(err?.error?.error || 'Failed to create invitation');
       },
     });
   }
@@ -109,12 +117,14 @@ export class InvitationsComponent {
   // Pending: soft-revokes (invalidates the token). Any other status: the
   // backend hard-deletes instead, since the row no longer protects anything
   // and would otherwise sit in the list forever - see revoke_invitation().
-  revoke(inv: Invitation) {
+  async revoke(inv: Invitation) {
     const verb = this.actionLabel(inv);
-    if (!confirm(`${verb} invitation for ${inv.InvitedEmail}?`)) return;
+    if (!(await this.dialog.confirm({
+      title: `${verb} invitation for ${inv.InvitedEmail}?`, action: verb, destructive: true,
+    }))) return;
     this.http.delete(`${this.API}/invitations/${inv.InvitationID}/`).subscribe({
       next: () => this.load(),
-      error: err => alert(err?.error?.error || `Failed to ${verb.toLowerCase()}`),
+      error: err => this.toast.error(err?.error?.error || `Failed to ${verb.toLowerCase()}`),
     });
   }
 
@@ -125,8 +135,8 @@ export class InvitationsComponent {
   copyLink(token: string) {
     const url = `${window.location.origin}/register?invite=${encodeURIComponent(token)}`;
     navigator.clipboard.writeText(url).then(
-      () => alert('Link copied to clipboard'),
-      () => prompt('Copy this link:', url),
+      () => this.toast.success('Link copied to clipboard'),
+      () => this.toast.info(`Copy this link: ${url}`),
     );
   }
 

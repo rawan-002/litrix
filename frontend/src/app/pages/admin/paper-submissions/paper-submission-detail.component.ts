@@ -12,11 +12,13 @@ import { firstValueFrom } from 'rxjs';
 import { PaperSubmissionApiService } from '../../../core/paper-submission/paper-submission-api.service';
 import { SubmissionDetail } from '../../../core/paper-submission/paper-submission.models';
 import { PaperSubmissionError, paperSubmissionApiError } from '../../../core/paper-submission/paper-submission-error.util';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 @Component({
   selector: 'app-paper-submission-detail',
   standalone: true,
-  imports: [CommonModule, RouterLink],
+  imports: [LoadErrorComponent, LoadingComponent, PageHeaderComponent, CommonModule, RouterLink],
   templateUrl: './paper-submission-detail.component.html',
 })
 export class PaperSubmissionDetailComponent {

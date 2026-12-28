@@ -1,85 +1,85 @@
-<div class="max-w-3xl mx-auto p-6">
-  <h1 class="text-2xl font-semibold text-gray-900 mb-6">Add Paper</h1>
+<div class="page-narrow">
+  <app-page-header heading="Add Paper" />
 
-  <div *ngIf="apiError()" class="mb-4 rounded-md bg-red-50 border border-red-200 p-4 text-sm text-red-700">
+  <div *ngIf="apiError()" role="alert" class="notice-error mb-4">
     {{ apiError() }}
   </div>
 
   <!-- STEP 1: form -->
   <form *ngIf="step() === 'form'" [formGroup]="form" (ngSubmit)="submitForm()" class="space-y-5">
     <div>
-      <label class="block text-sm font-medium text-gray-700">Title <span class="text-red-500">*</span></label>
+      <label class="block text-sm font-medium text-ink-700">Title <span class="text-red-700">*</span></label>
       <input type="text" formControlName="title"
-             class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
-      <p *ngIf="form.get('title')?.touched && form.get('title')?.invalid" class="mt-1 text-sm text-red-600">
+             class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none" />
+      <p *ngIf="form.get('title')?.touched && form.get('title')?.invalid" class="mt-1 text-sm text-red-700">
         Title is required (at least 5 characters).
       </p>
     </div>
 
-    <div class="grid grid-cols-2 gap-4">
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <div>
-        <label class="block text-sm font-medium text-gray-700">DOI</label>
+        <label class="block text-sm font-medium text-ink-700">DOI</label>
         <input type="text" formControlName="doi" placeholder="10.1000/xyz123" (blur)="prefillYear()"
-               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
+               class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none" />
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700">Publication Year</label>
+        <label class="block text-sm font-medium text-ink-700">Publication Year</label>
         <input type="number" formControlName="pubYear"
-               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
-        <p *ngIf="prefilledYear() && form.value.pubYear === prefilledYear()" class="mt-1 text-xs text-gray-500">
+               class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none" />
+        <p *ngIf="prefilledYear() && form.value.pubYear === prefilledYear()" class="mt-1 text-xs text-ink-500">
           Year of the journal issue, from CrossRef. You can change it.
         </p>
       </div>
     </div>
 
     <div>
-      <label class="block text-sm font-medium text-gray-700">Abstract</label>
+      <label class="block text-sm font-medium text-ink-700">Abstract</label>
       <textarea formControlName="abstract" rows="4"
-                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500"></textarea>
+                class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none"></textarea>
     </div>
 
     <div>
-      <label class="block text-sm font-medium text-gray-700">Journal</label>
+      <label class="block text-sm font-medium text-ink-700">Journal</label>
       <input type="text" formControlName="journalName"
-             class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
+             class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none" />
     </div>
 
     <div class="grid grid-cols-3 gap-4">
       <div>
-        <label class="block text-sm font-medium text-gray-700">Volume</label>
+        <label class="block text-sm font-medium text-ink-700">Volume</label>
         <input type="text" formControlName="volume"
-               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
+               class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none" />
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700">Issue</label>
+        <label class="block text-sm font-medium text-ink-700">Issue</label>
         <input type="text" formControlName="issue"
-               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
+               class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none" />
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700">Pages</label>
+        <label class="block text-sm font-medium text-ink-700">Pages</label>
         <input type="text" formControlName="pages"
-               class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
+               class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none" />
       </div>
     </div>
 
     <div>
-      <label class="block text-sm font-medium text-gray-700">URL</label>
+      <label class="block text-sm font-medium text-ink-700">URL</label>
       <input type="url" formControlName="url" placeholder="https://..."
-             class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500" />
-      <p *ngIf="form.get('url')?.touched && form.get('url')?.invalid" class="mt-1 text-sm text-red-600">
+             class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none" />
+      <p *ngIf="form.get('url')?.touched && form.get('url')?.invalid" class="mt-1 text-sm text-red-700">
         Enter a valid URL.
       </p>
     </div>
 
     <div>
-      <label class="block text-sm font-medium text-gray-700">Authors (one per line)</label>
+      <label class="block text-sm font-medium text-ink-700">Authors (one per line)</label>
       <textarea formControlName="authorsRaw" rows="3" placeholder="Jane Doe&#10;John Smith"
-                class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500"></textarea>
+                class="mt-1 block w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm focus:border-accent outline-none"></textarea>
     </div>
 
     <div class="flex justify-end gap-3">
       <button type="submit" [disabled]="checking() || submitting()"
-              class="inline-flex items-center rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50">
+              class="btn btn-primary">
         {{ checking() ? 'Checking for duplicates…' : 'Continue' }}
       </button>
     </div>
@@ -118,11 +118,11 @@
 
     <div class="flex justify-end gap-3">
       <button type="button" (click)="cancelDuplicateReview()"
-              class="inline-flex items-center rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">
+              class="btn btn-secondary">
         Cancel and edit
       </button>
       <button type="button" *ngIf="!doiExactMatch()" (click)="continueDespiteDuplicates()" [disabled]="submitting()"
-              class="inline-flex items-center rounded-md bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50">
+              class="btn btn-primary">
         {{ submitting() ? 'Creating…' : 'I reviewed these — create a new paper anyway' }}
       </button>
     </div>
@@ -141,11 +141,11 @@
 
     <div class="flex justify-end gap-3">
       <button type="button" (click)="goToSearch()"
-              class="inline-flex items-center rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">
+              class="btn btn-secondary">
         Go to Search
       </button>
       <button type="button" (click)="startAnother()"
-              class="inline-flex items-center rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700">
+              class="btn btn-primary">
         Add Another Paper
       </button>
     </div>

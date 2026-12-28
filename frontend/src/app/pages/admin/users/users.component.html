@@ -1,12 +1,7 @@
-<div class="max-w-6xl mx-auto">
-  <div class="flex items-baseline justify-between mb-8 flex-wrap gap-3">
-    <div>
-      <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Users</h1>
-      <p class="text-sm text-ink-500 mt-1">Manage user accounts, roles, and access</p>
-    </div>
-    <div class="flex flex-col sm:flex-row sm:items-center gap-2 w-full sm:w-auto">
+<div class="page">
+  <app-page-header heading="Users" help="Manage user accounts, roles, and access">
       @if (!loading()) {
-        <span class="text-xs text-ink-400 tabular-nums whitespace-nowrap">
+        <span class="text-xs text-ink-500 tabular-nums whitespace-nowrap">
           {{ filtered().length }} / {{ users().length }}
         </span>
       }
@@ -16,8 +11,7 @@
              placeholder="Search by name or email..."
              class="h-10 px-4 rounded-lg border border-ink-200 text-sm w-full sm:w-64
                     focus:border-accent outline-none" />
-    </div>
-  </div>
+  </app-page-header>
 
   <div class="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center gap-2 mb-5">
     <select [ngModel]="departmentFilter()" (ngModelChange)="departmentFilter.set($event)"
@@ -57,11 +51,11 @@
   </div>
 
   @if (loading()) {
-    <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
+    <app-loading />
+  } @else if (loadFailed()) {
+    <app-load-error message="Could not load the users." (retry)="load()" />
   } @else if (filtered().length === 0) {
-    <div class="bg-white rounded-2xl shadow-card p-12 text-center text-ink-400 text-sm">
-      No users found
-    </div>
+    <app-empty heading="No users found" />
   } @else {
     <!-- Below xl: one card per user. -->
     <ul class="xl:hidden grid md:grid-cols-2 gap-3">
@@ -77,17 +71,17 @@
           </div>
           <dl class="grid grid-cols-3 gap-3 text-xs">
             <div class="min-w-0">
-              <dt class="text-ink-400">Role</dt>
+              <dt class="text-ink-500">Role</dt>
               <dd class="text-ink-600 mt-0.5 break-words">
                 <ng-container *ngTemplateOutlet="role; context: { $implicit: u }" />
               </dd>
             </div>
             <div class="min-w-0">
-              <dt class="text-ink-400">Rank</dt>
+              <dt class="text-ink-500">Rank</dt>
               <dd class="text-ink-600 mt-0.5 break-words">{{ rankLabel(u.AcademicRank) }}</dd>
             </div>
             <div class="min-w-0">
-              <dt class="text-ink-400">Last login</dt>
+              <dt class="text-ink-500">Last login</dt>
               <dd class="text-ink-600 mt-0.5">{{ formatDate(u.LastLoginAt) }}</dd>
             </div>
           </dl>
@@ -102,7 +96,7 @@
     <div class="hidden xl:block bg-white rounded-2xl shadow-card overflow-hidden">
       <table class="w-full table-fixed text-sm">
         <thead class="bg-ink-50 border-b border-ink-100">
-          <tr class="text-left text-[10px] uppercase tracking-wider text-ink-500">
+          <tr class="text-left text-xs uppercase tracking-wider text-ink-500">
             <th class="px-4 py-3 font-medium">User</th>
             <th class="px-4 py-3 font-medium w-36">Role</th>
             <th class="px-4 py-3 font-medium w-36">Rank</th>
@@ -142,8 +136,7 @@
     @if (filtered().length > visibleUsers().length) {
       <div class="text-center pt-4">
         <button (click)="showMoreUsers()"
-                class="text-sm text-accent hover:text-accent-hover font-medium
-                       min-h-10 px-5 py-2 rounded-full hover:bg-accent-light transition-colors">
+                class="btn btn-secondary">
           Load more ({{ filtered().length - visibleUsers().length }} more)
         </button>
       </div>
@@ -155,10 +148,10 @@
     <div class="font-medium text-ink-900 break-words" dir="auto">
       {{ displayName(u) }}
     </div>
-    <div class="text-xs text-ink-400 truncate" [title]="email(u)">{{ email(u) || 'No email yet' }}</div>
+    <div class="text-xs text-ink-500 truncate" [title]="email(u)">{{ email(u) || 'No email yet' }}</div>
     <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
       <!-- UserType pill - quick visual cue for the role tier -->
-      <span class="text-[10px] px-1.5 py-0.5 rounded font-medium"
+      <span class="text-xs px-1.5 py-0.5 rounded font-medium"
             [class.bg-ink-900]="u.UserType === 'Admin'"
             [class.text-white]="u.UserType === 'Admin'"
             [class.bg-accent-light]="u.UserType === 'HoD' || u.UserType === 'Dean'"
@@ -168,12 +161,12 @@
         {{ u.UserType }}
       </span>
       @if (u.DepartmentName) {
-        <span class="text-[10px] text-ink-500 min-w-0 break-words">
+        <span class="text-xs text-ink-500 min-w-0 break-words">
           {{ u.DepartmentName }}
         </span>
       }
     </div>
-    <div class="text-[10px] text-ink-300 mt-0.5 flex gap-x-2 flex-wrap">
+    <div class="text-xs text-ink-500 mt-0.5 flex gap-x-2 flex-wrap">
       @if (u.Scholar_ID) { <span class="min-w-0 break-all">S: {{ u.Scholar_ID }}</span> }
       @if (u.Orcid_ID)   { <span class="min-w-0 break-all">O: {{ u.Orcid_ID }}</span> }
       @if (u.WosResearcherID) {
@@ -184,23 +177,23 @@
 
   <ng-template #accountStatus let-u>
     @if (u.IsActive) {
-      <span class="text-[11px] px-2 py-0.5 rounded-full bg-green-50 text-green-700">
+      <span class="text-xs px-2 py-0.5 rounded-full bg-green-50 text-green-700">
         Active
       </span>
     } @else {
-      <span class="text-[11px] px-2 py-0.5 rounded-full bg-ink-100 text-ink-500">
+      <span class="text-xs px-2 py-0.5 rounded-full bg-ink-100 text-ink-500">
         Inactive
       </span>
     }
     @if (isUnverified(u)) {
-      <span class="text-[10px] text-amber-600">unverified</span>
+      <span class="text-xs text-amber-700">unverified</span>
     }
   </ng-template>
 
   <ng-template #role let-u>
     {{ u.role_name || 'No role' }}
     @if (busyId() === u.UserID) {
-      <span class="text-[10px] text-ink-400">saving…</span>
+      <span class="text-xs text-ink-500">saving…</span>
     }
   </ng-template>
 
@@ -209,9 +202,7 @@
       <button (click)="askEdit(u)"
               [disabled]="isRowBusy(u)"
               title="Edit this user's profile"
-              [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
-              class="rounded-lg border border-ink-200
-                     hover:bg-ink-50 transition disabled:opacity-50">
+              [class.flex-1]="card" class="btn btn-secondary px-3">
         Edit
       </button>
       <button type="button"
@@ -220,9 +211,7 @@
               aria-haspopup="menu"
               [attr.aria-expanded]="menuUser()?.UserID === u.UserID"
               [attr.aria-label]="'More actions for ' + displayName(u)"
-              [ngClass]="card ? 'h-10 w-12' : 'h-8 w-8'"
-              class="rounded-lg border border-ink-200 text-ink-600 leading-none
-                     hover:bg-ink-50 transition disabled:opacity-50">
+              class="btn btn-secondary w-12 px-0">
         ⋯
       </button>
     </div>
@@ -264,7 +253,7 @@
         <div role="separator" class="border-t border-ink-100 my-1"></div>
         <button type="button" role="menuitem" tabindex="-1"
                 (click)="chooseMenuItem(u, 'delete')"
-                class="block w-full min-h-10 px-4 text-left text-red-600 hover:bg-red-50">
+                class="block w-full min-h-10 px-4 text-left text-red-700 hover:bg-red-50">
           Delete
         </button>
       </div>
@@ -283,7 +272,7 @@
           <div class="flex items-start justify-between gap-3 mb-5">
             <div class="min-w-0 break-words">
               <h3 class="text-lg font-semibold text-ink-900">Edit user</h3>
-              <p class="text-xs text-ink-400 mt-1">
+              <p class="text-xs text-ink-500 mt-1">
                 Litrix ID: <span class="font-mono">{{ eu.UserID }}</span>
                 @if (eu.Scholar_ID) {
                   &nbsp;·&nbsp; Scholar: <span class="font-mono">{{ eu.Scholar_ID }}</span>
@@ -291,7 +280,7 @@
               </p>
             </div>
             <button (click)="cancelEdit()"
-                    class="text-ink-400 hover:text-ink-700 text-xl leading-none">×</button>
+                    class="text-ink-500 hover:text-ink-700 text-xl leading-none">×</button>
           </div>
 
           <div class="space-y-4">
@@ -394,7 +383,7 @@
                      (ngModelChange)="patchForm('wos_researcher_id', $event)"
                      class="w-full px-3 py-2 rounded-lg border border-ink-200 text-sm
                             focus:border-accent outline-none">
-              <p id="edit-wos-researcher-id-hint" class="mt-1 text-[11px] text-ink-500">Leave empty to remove it.</p>
+              <p id="edit-wos-researcher-id-hint" class="mt-1 text-xs text-ink-500">Leave empty to remove it.</p>
             </div>
 
             <!-- Active toggle -->
@@ -408,7 +397,7 @@
           </div>
 
           <!-- Note about what's NOT editable here -->
-          <div class="mt-5 rounded-xl bg-ink-50 px-4 py-3 text-[11px] text-ink-500 leading-relaxed">
+          <div class="mt-5 rounded-xl bg-ink-50 px-4 py-3 text-xs text-ink-500 leading-relaxed">
             <strong>Not editable here:</strong> Litrix_ID, Scholar_ID, OpenAlex_AuthorID,
             ORCID, and password. Those need dedicated flows
             (re-sync, profile-claim, or password reset).
@@ -423,14 +412,12 @@
 
           <div class="flex justify-end gap-2 mt-5">
             <button (click)="cancelEdit()"
-                    class="px-4 py-2 rounded-lg text-sm text-ink-700
-                           hover:bg-ink-100 transition">
+                    class="btn btn-secondary">
               Cancel
             </button>
             <button (click)="saveEdit()"
                     [disabled]="savingEdit()"
-                    class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
-                           hover:bg-ink-700 transition disabled:opacity-50">
+                    class="btn btn-primary">
               {{ savingEdit() ? 'Saving…' : confirmingEditRole() ? 'Yes, change role and save' : 'Save changes' }}
             </button>
           </div>
@@ -450,13 +437,13 @@
           <div class="flex items-start justify-between gap-3 mb-5">
             <div class="min-w-0 break-words">
               <h3 class="text-lg font-semibold text-ink-900">Transfer department</h3>
-              <p class="text-xs text-ink-400 mt-1" dir="auto">{{ displayName(tu) }}</p>
+              <p class="text-xs text-ink-500 mt-1" dir="auto">{{ displayName(tu) }}</p>
               <p class="text-xs text-ink-500 mt-1">
                 Current department: {{ (tu.IsCurrentPosition && tu.DepartmentName) || 'None' }}
               </p>
             </div>
             <button (click)="cancelTransfer()"
-                    class="text-ink-400 hover:text-ink-700 text-xl leading-none">×</button>
+                    class="text-ink-500 hover:text-ink-700 text-xl leading-none">×</button>
           </div>
 
           <div class="space-y-4">
@@ -482,13 +469,12 @@
 
           <div class="flex justify-end gap-2 mt-5">
             <button (click)="cancelTransfer()"
-                    class="px-4 py-2 rounded-lg text-sm text-ink-700 hover:bg-ink-100 transition">
+                    class="btn btn-secondary">
               Cancel
             </button>
             <button (click)="confirmTransfer()"
                     [disabled]="savingTransfer() || !f.department_id || f.department_id === currentDepartmentId(tu)"
-                    class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
-                           hover:bg-ink-700 transition disabled:opacity-50">
+                    class="btn btn-primary">
               {{ savingTransfer() ? 'Transferring…' : 'Transfer' }}
             </button>
           </div>
@@ -524,10 +510,9 @@
         </p>
         <div class="flex justify-end gap-2 mt-5">
           <button (click)="roleUser.set(null)"
-                  class="px-4 py-2 rounded-lg text-sm text-ink-700 hover:bg-ink-100 transition">Cancel</button>
+                  class="btn btn-secondary">Cancel</button>
           <button (click)="confirmRoleChange()" [disabled]="newRoleId() === ru.RoleID"
-                  class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
-                         hover:bg-ink-700 transition disabled:opacity-50">Change role</button>
+                  class="btn btn-primary">Change role</button>
         </div>
       </div>
     </div>
@@ -544,10 +529,10 @@
           <div class="flex items-start justify-between gap-3 mb-5">
             <div class="min-w-0 break-words">
               <h3 class="text-lg font-semibold text-ink-900">Change academic rank</h3>
-              <p class="text-xs text-ink-400 mt-1" dir="auto">{{ displayName(ru) }}</p>
+              <p class="text-xs text-ink-500 mt-1" dir="auto">{{ displayName(ru) }}</p>
             </div>
             <button (click)="cancelRankChange()"
-                    class="text-ink-400 hover:text-ink-700 text-xl leading-none">×</button>
+                    class="text-ink-500 hover:text-ink-700 text-xl leading-none">×</button>
           </div>
 
           <div class="space-y-4">
@@ -572,13 +557,12 @@
 
           <div class="flex justify-end gap-2 mt-5">
             <button (click)="cancelRankChange()"
-                    class="px-4 py-2 rounded-lg text-sm text-ink-700 hover:bg-ink-100 transition">
+                    class="btn btn-secondary">
               Cancel
             </button>
             <button (click)="confirmRankChange()"
                     [disabled]="savingRank()"
-                    class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
-                           hover:bg-ink-700 transition disabled:opacity-50">
+                    class="btn btn-primary">
               {{ savingRank() ? 'Saving…' : 'Save' }}
             </button>
           </div>
@@ -610,7 +594,7 @@
               <span class="font-semibold text-ink-900" dir="auto">
                 {{ displayName(target) }}
               </span>
-              - <span class="text-ink-400">{{ email(target) || 'No email yet' }}</span>
+              - <span class="text-ink-500">{{ email(target) || 'No email yet' }}</span>
             </p>
           </div>
         </div>
@@ -626,14 +610,12 @@
 
         <div class="flex justify-end gap-2">
           <button (click)="cancelDelete()"
-                  class="px-4 py-2 rounded-lg text-sm text-ink-700
-                         hover:bg-ink-100 transition">
+                  class="btn btn-secondary">
             Cancel
           </button>
           <button (click)="confirmDelete()"
                   [disabled]="deletingId() !== null"
-                  class="px-4 py-2 rounded-lg bg-red-600 text-white text-sm font-medium
-                         hover:bg-red-700 transition disabled:opacity-50">
+                  class="btn btn-danger">
             {{ deletingId() !== null ? 'Removing…' : 'Remove user' }}
           </button>
         </div>

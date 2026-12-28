@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { ToastService } from '../../../shared/feedback/toast.service';
 import { UsersComponent } from './users.component';
 
 const base = {
@@ -193,15 +194,13 @@ describe('UsersComponent - Web of Science ResearcherID', () => {
   });
 
   it('shows the server message and keeps the form open when the ID is taken', () => {
-    const shown = vi.spyOn(window, 'alert').mockImplementation(() => {});
     const { cmp, http, type } = setup(null);
     type('F-6616-2012');
     cmp.saveEdit();
     const error = 'ResearcherID F-6616-2012 already belongs to another user.';
     http.expectOne(r => r.method === 'PATCH').flush({ error }, { status: 409, statusText: 'Conflict' });
-    expect(shown).toHaveBeenCalledWith(error);
+    expect(TestBed.inject(ToastService).toasts()).toMatchObject([{ kind: 'error', text: error }]);
     expect(cmp.editForm()?.wos_researcher_id).toBe('F-6616-2012');
-    shown.mockRestore();
   });
 });
 

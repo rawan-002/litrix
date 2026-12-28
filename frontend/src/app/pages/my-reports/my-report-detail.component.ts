@@ -8,6 +8,10 @@ import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { LitrixApiService } from '../../services/litrix-api.service';
 import { WosBadgeComponent, WosInfo } from '../../shared/wos-badge/wos-badge.component';
+import { DialogService } from '../../shared/feedback/dialog.service';
+import { QuartileBadgeComponent } from '../../shared/quartile-badge/quartile-badge.component';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
 
 
 interface PaperRow {
@@ -45,10 +49,11 @@ interface MissingEntry {
 @Component({
   selector: 'app-my-report-detail',
   standalone: true,
-  imports: [WosBadgeComponent, CommonModule, FormsModule, RouterLink],
+  imports: [QuartileBadgeComponent, LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, WosBadgeComponent, CommonModule, FormsModule, RouterLink],
   templateUrl: './my-report-detail.component.html',
 })
 export class MyReportDetailComponent {
+  private dialog = inject(DialogService);
   private api = inject(LitrixApiService);
   private route = inject(ActivatedRoute);
   private router = inject(Router);
@@ -62,6 +67,7 @@ export class MyReportDetailComponent {
   readonly loading      = signal(true);
   readonly busyPaperId  = signal<number | null>(null);
   readonly busySubmit   = signal(false);
+  readonly loadError    = signal<string | null>(null);
   readonly error        = signal<string | null>(null);
 
   // Inline form for adding a missing paper.
@@ -89,6 +95,7 @@ export class MyReportDetailComponent {
 
   refresh(id: number) {
     this.loading.set(true);
+    this.loadError.set(null);
     this.api.getMySubmission(id).subscribe({
       next: r => {
         this.submission.set(r.submission);
@@ -105,7 +112,7 @@ export class MyReportDetailComponent {
         }
       },
       error: e => {
-        this.error.set(this.errMsg(e));
+        this.loadError.set(this.errMsg(e));
         this.loading.set(false);
       },
     });
@@ -196,9 +203,11 @@ export class MyReportDetailComponent {
     });
   }
 
-  removeMissing(entry: MissingEntry) {
+  async removeMissing(entry: MissingEntry) {
     if (!this.submission()?.is_editable) return;
-    if (!confirm('Remove this missing-paper entry?')) return;
+    if (!(await this.dialog.confirm({
+      title: `Remove "${entry.title}" from the missing papers?`, action: 'Remove', destructive: true,
+    }))) return;
     this.api.deleteDecision(this.submissionId(), entry.decision_id).subscribe({
       next: () => {
         this.missing.update(list =>
@@ -209,19 +218,23 @@ export class MyReportDetailComponent {
     });
   }
 
-  submit() {
+  async submit() {
     if (this.busySubmit()) return;
     const undecided = this.summary().undecided;
     if (undecided > 0) {
-      const ok = confirm(
-        `You have ${undecided} paper${undecided === 1 ? '' : 's'} ` +
-        `without a decision. Submit anyway?`
-      );
+      const ok = await this.dialog.confirm({
+        title: `Submit "${this.campaign().title}" anyway?`,
+        text: `You have ${undecided} paper${undecided === 1 ? '' : 's'} without a decision.`,
+        action: 'Submit anyway',
+      });
       if (!ok) return;
     } else {
-      if (!confirm('Submit your report? You won\'t be able to change decisions after this.')) {
-        return;
-      }
+      const ok = await this.dialog.confirm({
+        title: `Submit "${this.campaign().title}"?`,
+        text: 'You won\'t be able to change decisions after this.',
+        action: 'Submit report',
+      });
+      if (!ok) return;
     }
 
     this.busySubmit.set(true);

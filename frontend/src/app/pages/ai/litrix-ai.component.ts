@@ -4,21 +4,15 @@ import {
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { AiService, ChatTurn } from './ai.service';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
 
 @Component({
   selector: 'app-litrix-ai',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [PageHeaderComponent, CommonModule, FormsModule],
   template: `
-    <div class="flex flex-col h-[calc(100vh-7rem)] max-w-3xl mx-auto">
-      <div class="flex items-center gap-3 pb-4 border-b border-ink-100">
-        <div class="w-9 h-9 rounded-xl bg-ink-900 text-white flex items-center
-                    justify-center text-lg">✦</div>
-        <div>
-          <h1 class="text-2xl font-semibold text-ink-900 tracking-tight leading-tight">Litrix AI</h1>
-          <p class="text-xs text-ink-400">Smart research assistant</p>
-        </div>
-      </div>
+    <div class="flex flex-col page-narrow h-[calc(100vh-7rem)]">
+      <app-page-header class="border-b border-ink-200" heading="Litrix AI" help="Smart research assistant" />
 
       <div #scroll class="flex-1 overflow-y-auto py-6 space-y-5">
         @for (m of messages(); track $index) {
@@ -34,14 +28,14 @@ import { AiService, ChatTurn } from './ai.service';
         }
         @if (thinking()) {
           <div class="flex">
-            <div class="px-4 py-2.5 rounded-2xl rounded-bl-md bg-ink-50 text-ink-400 text-sm">
+            <div class="px-4 py-2.5 rounded-2xl rounded-bl-md bg-ink-50 text-ink-500 text-sm">
               …
             </div>
           </div>
         }
         @if (error()) {
           <div class="flex">
-            <div class="px-4 py-2.5 rounded-2xl rounded-bl-md bg-red-50 text-red-600 text-sm">
+            <div role="alert" class="notice-error">
               {{ error() }}
             </div>
           </div>
@@ -70,16 +64,15 @@ import { AiService, ChatTurn } from './ai.service';
             rows="1"
             placeholder="Type your question…"
             class="flex-1 bg-transparent resize-none outline-none text-sm
-                   text-ink-800 placeholder:text-ink-400 max-h-32 py-1.5"></textarea>
+                   text-ink-800 placeholder:text-ink-500 max-h-32 py-1.5"></textarea>
           <button
             (click)="send()"
             [disabled]="!canSend()"
-            class="shrink-0 w-9 h-9 rounded-xl bg-ink-900 text-white flex items-center
-                   justify-center hover:bg-ink-700 transition disabled:opacity-40">
+            aria-label="Send" class="btn btn-primary shrink-0 w-10 px-0">
             ↑
           </button>
         </div>
-        <p class="text-[11px] text-ink-300 text-center mt-2">
+        <p class="text-xs text-ink-500 text-center mt-2">
           Litrix AI is under development.
         </p>
       </div>

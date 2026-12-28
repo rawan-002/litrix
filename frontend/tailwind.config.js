@@ -21,15 +21,16 @@ module.exports = {
           100: '#f5f5f7',
           200: '#e8e8ed',
           300: '#d2d2d7',
-          400: '#86868b',
+          400: '#86868b',   // borders and icons only: too light for text
           500: '#6e6e73',
           600: '#424245',
           700: '#1d1d1f',
           900: '#000000',
         },
         accent: {
-          DEFAULT: '#0071e3',
-          hover:   '#0077ed',
+          // Dark enough for text on white and on accent.light, and under white text (4.5:1).
+          DEFAULT: '#0066cc',
+          hover:   '#0055aa',
           light:   '#e8f1fc',
         },
       },

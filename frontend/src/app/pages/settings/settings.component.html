@@ -1,12 +1,6 @@
-<div class="max-w-3xl mx-auto space-y-6">
-  <div>
-    <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Settings</h1>
-    @if (!everSaved()) {
-      <p class="text-sm text-ink-500 mt-1">
-        Update your personal information, academic IDs, and password
-      </p>
-    }
-  </div>
+<div class="page-narrow space-y-6">
+  <app-page-header heading="Settings"
+                   [help]="everSaved() ? '' : 'Update your personal information, academic IDs, and password'" />
 
   <!-- Identity card -->
   <div class="bg-white rounded-2xl shadow-card p-6">
@@ -37,8 +31,7 @@
 
         <!-- Photo actions -->
         <div class="flex flex-wrap items-center gap-2 mt-2.5">
-          <label class="px-3 py-1.5 rounded-lg border border-ink-200 text-xs font-medium
-                        text-ink-700 hover:bg-ink-50 cursor-pointer transition">
+          <label class="btn btn-secondary">
             Choose photo
             <input type="file" accept="image/*" class="hidden"
                    (change)="onPhotoSelected($event)" />
@@ -46,25 +39,22 @@
 
           @if (photoPreview()) {
             <button type="button" (click)="savePhoto()" [disabled]="photoSaving()"
-                    class="px-3 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
-                           hover:bg-ink-700 transition disabled:opacity-50">
+                    class="btn btn-primary">
               {{ photoSaving() ? 'Saving...' : 'Save photo' }}
             </button>
             <button type="button" (click)="photoPreview.set(null)" [disabled]="photoSaving()"
-                    class="px-3 py-1.5 rounded-lg text-xs font-medium text-ink-500
-                           hover:text-ink-800 transition disabled:opacity-50">
+                    class="btn btn-secondary">
               Cancel
             </button>
           } @else if (currentPhoto()) {
             <button type="button" (click)="removePhoto()" [disabled]="photoSaving()"
-                    class="px-3 py-1.5 rounded-lg text-xs font-medium text-red-600
-                           hover:bg-red-50 transition disabled:opacity-50">
+                    class="btn btn-secondary">
               {{ photoSaving() ? 'Removing...' : 'Remove' }}
             </button>
           }
         </div>
         @if (photoError()) {
-          <div class="text-xs text-red-600 mt-2">{{ photoError() }}</div>
+          <div role="alert" class="notice-error mt-2">{{ photoError() }}</div>
         }
       </div>
     </div>
@@ -119,15 +109,14 @@
         </div>
       }
       @if (error()) {
-        <div class="text-xs text-red-600 bg-red-50 px-3 py-2 rounded-lg">
+        <div role="alert" class="notice-error">
           {{ error() }}
         </div>
       }
 
       <button type="submit"
               [disabled]="saving()"
-              class="px-5 py-2.5 rounded-lg bg-ink-900 text-white text-sm font-medium
-                     hover:bg-ink-700 transition disabled:opacity-50">
+              class="btn btn-primary">
         {{ saving() ? 'Saving...' : 'Save Changes' }}
       </button>
     </form>
@@ -154,7 +143,7 @@
         <input type="password" formControlName="new_password"
                class="w-full px-4 py-2.5 rounded-lg border border-ink-200
                       focus:border-accent outline-none text-sm" />
-        <p class="text-xs text-ink-400 mt-1">Minimum 8 characters</p>
+        <p class="text-xs text-ink-500 mt-1">Minimum 8 characters</p>
       </div>
 
       @if (passwordSuccess()) {
@@ -163,15 +152,14 @@
         </div>
       }
       @if (passwordError()) {
-        <div class="text-xs text-red-600 bg-red-50 px-3 py-2 rounded-lg">
+        <div role="alert" class="notice-error">
           {{ passwordError() }}
         </div>
       }
 
       <button type="submit"
               [disabled]="passwordForm.invalid || passwordSaving()"
-              class="px-5 py-2.5 rounded-lg bg-ink-900 text-white text-sm font-medium
-                     hover:bg-ink-700 transition disabled:opacity-50">
+              class="btn btn-primary">
         {{ passwordSaving() ? 'Updating...' : 'Update Password' }}
       </button>
     </form>

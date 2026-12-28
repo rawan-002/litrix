@@ -6,6 +6,8 @@ import { Subject, catchError, firstValueFrom, map, of, switchMap } from 'rxjs';
 import { DuplicatePapersApiService } from './duplicate-papers-api.service';
 import { ExecuteMergeResult, MergeApproval } from './duplicate-papers.models';
 import { FriendlyApiError, friendlyApiError } from './duplicate-papers-error.util';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 type PendingAction = 'approve' | 'reject' | 'execute' | null;
 type ApprovalLoadResult =
@@ -16,7 +18,7 @@ type ApprovalLoadResult =
 @Component({
   selector: 'app-approval-detail',
   standalone: true,
-  imports: [CommonModule, RouterLink],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, RouterLink],
   templateUrl: './approval-detail.component.html',
 })
 export class ApprovalDetailComponent {

@@ -7,6 +7,8 @@ import { DuplicatePapersApiService } from './duplicate-papers-api.service';
 import { MergePlan } from './duplicate-papers.models';
 import { classificationText, conflictText, riskText, survivorReasonText } from './duplicate-papers-text.util';
 import { FriendlyApiError, friendlyApiError } from './duplicate-papers-error.util';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 type PairRequest = { survivorId: number; loserId: number } | 'invalid';
 type PlanLoadResult =
@@ -17,7 +19,7 @@ type PlanLoadResult =
 @Component({
   selector: 'app-plan-review',
   standalone: true,
-  imports: [CommonModule],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule],
   templateUrl: './plan-review.component.html',
 })
 export class PlanReviewComponent {

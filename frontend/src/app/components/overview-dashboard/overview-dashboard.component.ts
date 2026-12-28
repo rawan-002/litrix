@@ -21,7 +21,7 @@ import { environment } from '../../../environments/environment';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { yearRange } from '../../shared/utils/year-range';
 import { COLLEGE_NAME } from '../../core/college';
-import { LoadErrorComponent, ServerWaitComponent } from '../../shared/load-state/load-state.component';
+import { LoadErrorComponent, LoadingComponent, EmptyComponent } from '../../shared/load-state/load-state.component';
 import { PaperDetailModalComponent } from
   '../paper-detail-modal/paper-detail-modal.component';
 import { CitationsChartComponent } from
@@ -29,6 +29,10 @@ import { CitationsChartComponent } from
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 import { WosBreakdownComponent } from '../../shared/wos-breakdown/wos-breakdown.component';
 import { QuartileBreakdownComponent } from '../../shared/quartile-breakdown/quartile-breakdown.component';
+import { ToastService } from '../../shared/feedback/toast.service';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
+import { CHART_WIDTH, ChartWidthDirective } from '../../shared/chart-width/chart-width.directive';
+import { QuartileBadgeComponent } from '../../shared/quartile-badge/quartile-badge.component';
 
 interface DonutSlice {
   label: string;
@@ -42,10 +46,13 @@ interface DonutSlice {
 @Component({
   selector: 'app-overview-dashboard',
   standalone: true,
-  imports: [LoadErrorComponent, ServerWaitComponent, WosBadgeComponent, WosBreakdownComponent, QuartileBreakdownComponent, CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
+  imports: [ChartWidthDirective, QuartileBadgeComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, LoadErrorComponent, WosBadgeComponent, WosBreakdownComponent, QuartileBreakdownComponent, CommonModule, FormsModule, PaperDetailModalComponent, CitationsChartComponent],
   templateUrl: './overview-dashboard.component.html',
 })
 export class OverviewDashboardComponent implements OnInit {
+  /** Width of the "Publications per Year" chart. */
+  protected readonly pubWidth = signal(CHART_WIDTH);
+  private toast = inject(ToastService);
   private readonly api = inject(LitrixApiService);
   /** Used to hide HoD-specific sections from the dashboard. */
   protected readonly auth = inject(AuthService);
@@ -430,7 +437,7 @@ export class OverviewDashboardComponent implements OnInit {
     opts: { fillOpacity?: number } = {},
   ) {
     const max = Math.max(...series.map(s => s.value), 1);
-    const W = 500, H = 200, padding = { top: 16, right: 12, bottom: 32, left: 36 };
+    const W = this.pubWidth(), H = 200, padding = { top: 16, right: 12, bottom: 32, left: 36 };
     const innerW = W - padding.left - padding.right;
     const innerH = H - padding.top - padding.bottom;
     const barW = (innerW / series.length) * 0.6;
@@ -682,11 +689,11 @@ export class OverviewDashboardComponent implements OnInit {
       .join(',');
 
     if (!years) {
-      alert('Please select at least one year');
+      this.toast.error('Please select at least one year');
       return;
     }
     if (!sheets) {
-      alert('Please select at least one sheet');
+      this.toast.error('Please select at least one sheet');
       return;
     }
 
@@ -718,7 +725,7 @@ export class OverviewDashboardComponent implements OnInit {
         const msg = err?.error?.detail
                  || err?.message
                  || `Export failed (HTTP ${err?.status ?? '?'})`;
-        alert(msg);
+        this.toast.error(msg);
       },
     });
   }

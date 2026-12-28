@@ -1,6 +1,5 @@
 <button type="button" (click)="openDialog()"
-        class="px-3 py-1.5 rounded-full bg-ink-900 text-white text-xs font-medium
-               hover:bg-ink-700 transition-colors">
+        class="btn btn-primary">
   + Add paper by DOI
 </button>
 
@@ -21,20 +20,18 @@
           <div class="mt-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
             {{ errorMessage() }}
             @if (errorCode()) {
-              <span class="text-red-500 font-mono ml-1">({{ errorCode() }})</span>
+              <span class="text-red-700 font-mono ml-1">({{ errorCode() }})</span>
             }
           </div>
         }
 
         <div class="flex gap-2 mt-4">
           <button (click)="submitDoi()" [disabled]="!doiInput().trim()"
-                  class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
-                         hover:bg-ink-700 transition-colors disabled:opacity-50">
+                  class="btn btn-primary">
             Continue
           </button>
           <button (click)="closeDialog()"
-                  class="px-4 py-1.5 rounded-lg border border-ink-200 text-ink-500 text-xs
-                         hover:bg-ink-50 transition-colors">
+                  class="btn btn-secondary">
             Cancel
           </button>
         </div>
@@ -42,13 +39,12 @@
 
       @if (step() === 'checking') {
         <h2 class="text-sm font-semibold text-ink-900 mb-3">Looking up this paper…</h2>
-        <div class="text-center py-8 text-sm text-ink-400">
+        <div class="text-center py-8 text-sm text-ink-500">
           @if (pollTimedOut()) {
             <p>This is taking longer than usual.</p>
             <div class="flex gap-2 justify-center mt-4">
               <button (click)="retryAfterTimeout()"
-                      class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
-                             hover:bg-ink-700 transition-colors">
+                      class="btn btn-primary">
                 Try again
               </button>
             </div>
@@ -66,14 +62,14 @@
             <p dir="auto" class="text-sm font-medium text-ink-900 mt-2 line-clamp-2">{{ ep.title }}</p>
             <p class="text-xs text-ink-500 mt-1">
               {{ ep.journal }}
-              @if (ep.year) { <span class="text-ink-300">·</span> {{ ep.year }} }
+              @if (ep.year) { <span class="text-ink-500">·</span> {{ ep.year }} }
             </p>
           }
         } @else if (metadataJob()?.result; as r) {
           <p dir="auto" class="text-sm font-medium text-ink-900 mt-2 line-clamp-2">{{ r.paper_title }}</p>
           <p class="text-xs text-ink-500 mt-1">
             {{ r.journal }}
-            @if (r.year) { <span class="text-ink-300">·</span> {{ r.year }} }
+            @if (r.year) { <span class="text-ink-500">·</span> {{ r.year }} }
           </p>
         }
 
@@ -87,9 +83,9 @@
             @for (a of claimAuthors(); track a.authorId) {
               @if (a.hasUser) {
                 <div class="w-full text-left px-3 py-2 rounded-lg border border-ink-100 bg-ink-50 text-sm
-                            text-ink-400 cursor-default">
+                            text-ink-500 cursor-default">
                   <span dir="auto">{{ a.name }}</span>
-                  <span class="text-ink-300">(position {{ a.authorOrder }} · already linked)</span>
+                  <span class="text-ink-500">(position {{ a.authorOrder }} · already linked)</span>
                 </div>
               } @else {
                 <button (click)="selectClaimedAuthorId(a.authorId)"
@@ -98,7 +94,7 @@
                         [class.bg-accent-light]="isSelectedClaimedId(a.authorId)"
                         [class.border-ink-200]="!isSelectedClaimedId(a.authorId)">
                   <span dir="auto">{{ a.name }}</span>
-                  <span class="text-ink-400">(position {{ a.authorOrder }})</span>
+                  <span class="text-ink-500">(position {{ a.authorOrder }})</span>
                 </button>
               }
             }
@@ -121,7 +117,7 @@
                         [class.bg-accent-light]="isSelectedOrder($index + 1)"
                         [class.border-ink-200]="!isSelectedOrder($index + 1)">
                   <span dir="auto">{{ a.name }}</span>
-                  <span class="text-ink-400">(position {{ $index + 1 }})</span>
+                  <span class="text-ink-500">(position {{ $index + 1 }})</span>
                 </button>
               }
               <button (click)="selectNotListed()"
@@ -143,13 +139,12 @@
                      class="w-40 px-3 py-2 rounded-lg border border-ink-200 text-sm focus:border-accent
                             outline-none" />
               <button (click)="confirmManualOrder()"
-                      class="px-3 py-2 rounded-lg border border-ink-200 text-ink-700 text-xs font-medium
-                             hover:bg-ink-50 transition-colors">
+                      class="btn btn-secondary">
                 Use this position
               </button>
             </div>
             @if (manualOrderError()) {
-              <p class="text-xs text-red-600 mt-1">{{ manualOrderError() }}</p>
+              <p class="text-xs text-red-700 mt-1">{{ manualOrderError() }}</p>
             }
             @if (selectedManualOrder(); as pos) {
               <p class="text-xs text-ink-500 mt-1">Position {{ pos }} selected.</p>
@@ -168,27 +163,25 @@
           <div class="mt-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
             {{ errorMessage() }}
             @if (errorCode()) {
-              <span class="text-red-500 font-mono ml-1">({{ errorCode() }})</span>
+              <span class="text-red-700 font-mono ml-1">({{ errorCode() }})</span>
             }
           </div>
         }
 
         <div class="flex gap-2 mt-4">
           <button (click)="confirmSubmit()" [disabled]="!canSubmit()"
-                  class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
-                         hover:bg-ink-700 transition-colors disabled:opacity-50">
+                  class="btn btn-primary">
             Submit
           </button>
           <button (click)="closeDialog()"
-                  class="px-4 py-1.5 rounded-lg border border-ink-200 text-ink-500 text-xs
-                         hover:bg-ink-50 transition-colors">
+                  class="btn btn-secondary">
             Cancel
           </button>
         </div>
       }
 
       @if (step() === 'submitting') {
-        <div class="text-center py-8 text-sm text-ink-400">Submitting…</div>
+        <div class="text-center py-8 text-sm text-ink-500">Submitting…</div>
       }
 
       @if (step() === 'success') {
@@ -203,8 +196,7 @@
         </p>
         <div class="flex gap-2 mt-4">
           <button (click)="finish()"
-                  class="px-4 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
-                         hover:bg-ink-700 transition-colors">
+                  class="btn btn-primary">
             Close
           </button>
         </div>
@@ -215,13 +207,12 @@
         <p class="text-sm text-red-700">
           {{ errorMessage() }}
           @if (errorCode()) {
-            <span class="text-red-500 font-mono ml-1">({{ errorCode() }})</span>
+            <span class="text-red-700 font-mono ml-1">({{ errorCode() }})</span>
           }
         </p>
         <div class="flex gap-2 mt-4">
           <button (click)="closeDialog()"
-                  class="px-4 py-1.5 rounded-lg border border-ink-200 text-ink-500 text-xs
-                         hover:bg-ink-50 transition-colors">
+                  class="btn btn-secondary">
             Close
           </button>
         </div>

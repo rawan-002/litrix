@@ -21,12 +21,14 @@ import { AddPaperByDoiDialogComponent } from
 import { MySubmissionsListComponent } from
   '../my-submissions-list/my-submissions-list.component';
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
+import { QuartileBadgeComponent } from '../../shared/quartile-badge/quartile-badge.component';
 
 @Component({
   selector: 'app-researcher-profile',
   standalone: true,
   imports: [
-    WosBadgeComponent, CommonModule, RouterLink, PaperDetailModalComponent, CitationsChartComponent,
+    QuartileBadgeComponent, LoadErrorComponent, EmptyComponent, LoadingComponent, WosBadgeComponent, CommonModule, RouterLink, PaperDetailModalComponent, CitationsChartComponent,
     IconComponent, AddPaperByDoiDialogComponent, MySubmissionsListComponent,
   ],
   templateUrl: './researcher-profile.component.html',
@@ -396,6 +398,11 @@ export class ResearcherProfileComponent implements OnInit {
       }
       this.load(litrixId);
     });
+  }
+
+  retry() {
+    const id = this.overrideLitrixId ?? this.route.snapshot.paramMap.get('litrixId') ?? this.route.snapshot.paramMap.get('id');
+    if (id) this.load(id);
   }
 
   load(id: string | number) {

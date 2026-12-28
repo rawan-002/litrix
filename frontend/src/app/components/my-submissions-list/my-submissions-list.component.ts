@@ -10,11 +10,12 @@ import { Component, inject, signal } from '@angular/core';
 import { firstValueFrom } from 'rxjs';
 import { PaperSubmissionApiService } from '../../core/paper-submission/paper-submission-api.service';
 import { SubmissionListItem } from '../../core/paper-submission/paper-submission.models';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
 
 @Component({
   selector: 'app-my-submissions-list',
   standalone: true,
-  imports: [CommonModule],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, CommonModule],
   templateUrl: './my-submissions-list.component.html',
 })
 export class MySubmissionsListComponent {

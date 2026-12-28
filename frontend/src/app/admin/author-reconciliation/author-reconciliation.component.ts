@@ -2,6 +2,8 @@ import { Component, ElementRef, HostListener, computed, effect, inject, signal, 
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
 import { environment } from '../../../environments/environment';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
 
 /** One suggestion, or a link an admin removed by hand (then reviewId is null). */
 export interface ReviewItem {
@@ -52,6 +54,7 @@ const ERRORS: Record<string, string> = {
 @Component({
   selector: 'app-author-reconciliation',
   standalone: true,
+  imports: [PageHeaderComponent, LoadingComponent, EmptyComponent, LoadErrorComponent],
   templateUrl: './author-reconciliation.component.html',
 })
 export class AuthorReconciliationComponent {

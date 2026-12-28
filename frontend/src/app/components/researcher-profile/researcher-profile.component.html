@@ -1,13 +1,8 @@
-<div class="max-w-6xl mx-auto">
+<div class="page">
   @if (loading()) {
-    <div class="text-center text-ink-400 py-20">
-      <div class="text-sm">Loading...</div>
-    </div>
+    <app-loading kind="cards" />
   } @else if (error()) {
-    <div class="text-center py-20">
-      <div class="text-ink-900 text-lg font-semibold mb-2">Error</div>
-      <div class="text-sm text-ink-500">{{ error() }}</div>
-    </div>
+    <app-load-error [message]="error()!" (retry)="retry()" />
   } @else if (data(); as d) {
 
     <!-- Identity card (full width) -->
@@ -31,7 +26,7 @@
               </h1>
               <div class="text-sm text-ink-600 mt-2">
                 {{ d.identity.department_name || 'Researcher' }}
-                <span class="text-ink-300">·</span>
+                <span class="text-ink-500">·</span>
                 Al-Baha University
               </div>
 
@@ -40,7 +35,7 @@
                 <div class="flex flex-wrap gap-1.5 mt-3">
                   @for (tag of d.identity.research_interests; track tag) {
                     <span dir="auto"
-                          class="text-[11px] px-2.5 py-1 rounded-full bg-accent-light text-accent
+                          class="text-xs px-2.5 py-1 rounded-full bg-accent-light text-accent
                                  ring-1 ring-accent/20 font-medium">
                       {{ tag }}
                     </span>
@@ -50,41 +45,41 @@
 
               <!-- Identifier badges -->
               <div class="flex flex-wrap items-center gap-2 mt-4">
-                <span class="text-[11px] px-2.5 py-1 rounded-full bg-ink-100 text-ink-600 font-medium">
+                <span class="text-xs px-2.5 py-1 rounded-full bg-ink-100 text-ink-600 font-medium">
                   {{ d.identity.litrix_id }}
                 </span>
                 @if (d.identity.orcid) {
                   <a [href]="'https://orcid.org/' + d.identity.orcid" target="_blank"
-                     class="text-[11px] px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
+                     class="text-xs px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
                             hover:border-accent hover:text-accent transition inline-flex items-center gap-1">
-                    ORCID <span class="opacity-60">↗</span>
+                    ORCID <span>↗</span>
                   </a>
                 }
                 @if (d.identity.wos_researcher_id) {
                   <a [href]="'https://www.webofscience.com/wos/author/record/' + d.identity.wos_researcher_id"
                      target="_blank" rel="noopener"
-                     class="text-[11px] px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
+                     class="text-xs px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
                             hover:border-accent hover:text-accent transition inline-flex items-center gap-1">
-                    Web of Science <span class="opacity-60">↗</span>
+                    Web of Science <span>↗</span>
                   </a>
                 }
                 @if (d.identity.scholar_id) {
                   <a [href]="'https://scholar.google.com/citations?user=' + d.identity.scholar_id"
                      target="_blank"
-                     class="text-[11px] px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
+                     class="text-xs px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
                             hover:border-accent hover:text-accent transition inline-flex items-center gap-1">
-                    Google Scholar <span class="opacity-60">↗</span>
+                    Google Scholar <span>↗</span>
                   </a>
                 }
                 @if (d.identity.openalex_author_id) {
                   <a [href]="'https://openalex.org/' + d.identity.openalex_author_id" target="_blank"
-                     class="text-[11px] px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
+                     class="text-xs px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
                             hover:border-accent hover:text-accent transition inline-flex items-center gap-1">
-                    OpenAlex <span class="opacity-60">↗</span>
+                    OpenAlex <span>↗</span>
                   </a>
                 }
                 @if (d.identity.last_synced_at) {
-                  <span class="text-[11px] text-ink-400">
+                  <span class="text-xs text-ink-500">
                     Last synced {{ d.identity.last_synced_at | date:'mediumDate' }}
                   </span>
                 }
@@ -98,32 +93,32 @@
             <div>
               <div class="flex items-center gap-2">
                 <span class="text-xl sm:text-2xl font-bold text-ink-900">{{ fmt(kpiPublications()) }}</span>
-                <span class="inline-flex w-7 h-7 rounded-lg bg-ink-50 text-ink-400
+                <span class="inline-flex w-7 h-7 rounded-lg bg-ink-50 text-ink-500
                              items-center justify-center shrink-0">
                   <app-icon name="file-text" [size]="15" />
                 </span>
               </div>
-              <div class="text-[11px] uppercase tracking-wide text-ink-500 mt-0.5">Publications</div>
+              <div class="text-xs uppercase tracking-wide text-ink-500 mt-0.5">Publications</div>
             </div>
             <div class="pl-8 border-l border-ink-200">
               <div class="flex items-center gap-2">
                 <span class="text-xl sm:text-2xl font-bold text-ink-900">{{ fmt(kpiCitations()) }}</span>
-                <span class="inline-flex w-7 h-7 rounded-lg bg-ink-50 text-ink-400
+                <span class="inline-flex w-7 h-7 rounded-lg bg-ink-50 text-ink-500
                              items-center justify-center shrink-0">
                   <app-icon name="quote" [size]="15" />
                 </span>
               </div>
-              <div class="text-[11px] uppercase tracking-wide text-ink-500 mt-0.5">Times Cited</div>
+              <div class="text-xs uppercase tracking-wide text-ink-500 mt-0.5">Times Cited</div>
             </div>
             <div class="pl-8 border-l border-ink-200">
               <div class="flex items-center gap-2">
                 <span class="text-xl sm:text-2xl font-bold text-ink-900">{{ hIndex() }}</span>
-                <span class="inline-flex w-7 h-7 rounded-lg bg-ink-50 text-ink-400
+                <span class="inline-flex w-7 h-7 rounded-lg bg-ink-50 text-ink-500
                              items-center justify-center shrink-0">
                   <app-icon name="trending-up" [size]="15" />
                 </span>
               </div>
-              <div class="text-[11px] uppercase tracking-wide text-ink-500 mt-0.5">H-Index</div>
+              <div class="text-xs uppercase tracking-wide text-ink-500 mt-0.5">H-Index</div>
             </div>
             <div class="pl-8 border-l border-ink-200">
               <div class="flex items-center gap-2">
@@ -133,7 +128,7 @@
                   <app-icon name="award" [size]="15" />
                 </span>
               </div>
-              <div class="text-[11px] uppercase tracking-wide text-ink-500 mt-0.5">Q1 Papers</div>
+              <div class="text-xs uppercase tracking-wide text-ink-500 mt-0.5">Q1 Papers</div>
             </div>
           </div>
           </div>
@@ -157,7 +152,7 @@
       <section class="lg:col-span-2 space-y-4">
         <div class="flex items-center justify-between gap-3 flex-wrap">
           <h2 class="text-lg font-semibold text-ink-900">
-            Publications <span class="text-ink-400 font-normal">({{ statsPapers().length }})</span>
+            Publications <span class="text-ink-500 font-normal">({{ statsPapers().length }})</span>
           </h2>
           <div class="flex items-center gap-3 flex-wrap">
             @if (isOwnProfile()) {
@@ -173,7 +168,7 @@
                       [class.text-ink-500]="sortField() !== 'year'">
                 Year
                 @if (sortField() === 'year') {
-                  <span class="text-[10px]">{{ sortDir() === 'desc' ? '↓' : '↑' }}</span>
+                  <span class="text-xs">{{ sortDir() === 'desc' ? '↓' : '↑' }}</span>
                 }
               </button>
               <button (click)="setSort('citations')"
@@ -184,7 +179,7 @@
                       [class.text-ink-500]="sortField() !== 'citations'">
                 Times Cited
                 @if (sortField() === 'citations') {
-                  <span class="text-[10px]">{{ sortDir() === 'desc' ? '↓' : '↑' }}</span>
+                  <span class="text-xs">{{ sortDir() === 'desc' ? '↓' : '↑' }}</span>
                 }
               </button>
             </div>
@@ -196,13 +191,13 @@
           @for (tab of venueTabs; track tab.key) {
             <button (click)="setVenue(tab.key)"
                     class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors"
-                    [class.bg-ink-900]="activeVenue() === tab.key"
+                    [class.bg-accent]="activeVenue() === tab.key"
                     [class.text-white]="activeVenue() === tab.key"
                     [class.bg-ink-100]="activeVenue() !== tab.key"
                     [class.text-ink-600]="activeVenue() !== tab.key"
                     [class.hover:bg-ink-200]="activeVenue() !== tab.key">
               {{ tab.label }}
-              <span class="ml-1 opacity-60">{{ venueCounts()[tab.key] }}</span>
+              <span class="ml-1">{{ venueCounts()[tab.key] }}</span>
             </button>
           }
           <span class="w-px h-5 bg-ink-200 mx-1"></span>
@@ -225,7 +220,7 @@
         </div>
 
         @if (affiliationFilter() === 'albaha' && hiddenCount() > 0) {
-          <p class="text-[11px] text-ink-400">
+          <p class="text-xs text-ink-500">
             Al-Baha filter on - {{ hiddenCount() }} non-confirmed paper(s) hidden
           </p>
         }
@@ -264,27 +259,25 @@
                     <span class="text-ink-600 italic">{{ p.journal_name }}</span>
                   }
                   @if (p.pub_year) {
-                    <span class="text-ink-400">·</span>
+                    <span class="text-ink-500">·</span>
                     <span class="text-ink-700 font-medium">{{ p.pub_date_display || p.pub_year }}</span>
                   }
                   @if (p.quartile) {
-                    <span class="px-1.5 py-0.5 rounded bg-accent/10 text-accent font-semibold text-[10px]">
-                      {{ p.quartile }}
-                    </span>
+                    <app-quartile-badge [quartile]="p.quartile" />
                   }
                   @if (p.affiliation_verified === null) {
-                    <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-semibold text-[10px]"
+                    <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-semibold text-xs"
                           title="Al-Baha affiliation not yet verified">
                       Unverified (pending review)
                     </span>
                   }
                   @if (p.indexing) {
-                    <span class="text-ink-400">·</span>
+                    <span class="text-ink-500">·</span>
                     <span class="text-ink-500">{{ p.indexing }}</span>
                   }
                   <app-wos-badge [wos]="p.wos" />
                   @if (p.doi) {
-                    <span class="text-ink-400">·</span>
+                    <span class="text-ink-500">·</span>
                     <a [href]="'https://doi.org/' + p.doi" target="_blank"
                        class="text-ink-500 hover:text-accent underline-offset-2 hover:underline">
                       DOI ↗
@@ -292,15 +285,14 @@
                   }
                   <!-- Citations as a compact badge, pushed to the row's end -->
                   <span class="ml-auto shrink-0 px-2 py-0.5 rounded-md bg-ink-100
-                               text-ink-600 font-semibold text-[11px]">
+                               text-ink-600 font-semibold text-xs">
                     {{ fmt(p.citations) }} cited
                   </span>
                 </div>
               </li>
             } @empty {
-              <li class="px-6 py-10 text-center text-sm text-ink-400">
-                No {{ activeVenue() === 'conference' ? 'conference papers' :
-                      activeVenue() === 'journal' ? 'journal papers' : 'papers' }} to show.
+              <li>
+                <app-empty inline [heading]="'No ' + (activeVenue() === 'conference' ? 'conference papers' : activeVenue() === 'journal' ? 'journal papers' : 'papers') + ' to show.'" />
               </li>
             }
           </ul>
@@ -309,8 +301,7 @@
         @if (hasMore()) {
           <div class="text-center pt-1">
             <button (click)="loadMore()"
-                    class="text-xs text-accent hover:text-accent-hover font-medium
-                           px-5 py-2 rounded-full hover:bg-accent-light transition-colors">
+                    class="btn btn-secondary">
               Load More ({{ sortedPapers().length - visibleCount() }} more)
             </button>
           </div>
@@ -322,7 +313,7 @@
         @if (filteredCoauthors().length) {
           <section class="bg-white rounded-2xl border border-ink-100 p-5">
             <h2 class="text-sm font-semibold text-ink-900 mb-4">
-              Co-authors <span class="text-ink-400 font-normal">({{ filteredCoauthors().length }})</span>
+              Co-authors <span class="text-ink-500 font-normal">({{ filteredCoauthors().length }})</span>
             </h2>
             <div class="flex flex-wrap gap-2">
               @for (c of visibleCoauthors(); track c.name) {
@@ -335,20 +326,20 @@
                       <img [src]="c.photo_url" alt="" referrerpolicy="no-referrer"
                            class="w-6 h-6 rounded-full object-cover bg-white shrink-0" />
                     } @else {
-                      <span class="w-6 h-6 rounded-full bg-accent/20 text-accent text-[10px]
+                      <span class="w-6 h-6 rounded-full bg-white text-accent text-xs
                                    font-semibold flex items-center justify-center shrink-0">{{ c.name[0] }}</span>
                     }
                     <span dir="auto" class="pl-1">{{ c.name }}</span>
                     <span class="shrink-0 min-w-[18px] h-[18px] px-1 rounded-full bg-accent text-white
-                                 text-[10px] font-semibold flex items-center justify-center"
+                                 text-xs font-semibold flex items-center justify-center"
                           title="shared papers">{{ c.shared_papers }}</span>
                   </a>
                 } @else {
                   <span class="inline-flex items-center gap-2 pl-3 pr-1.5 py-1 rounded-full text-sm
                                bg-ink-100 text-ink-600">
                     <span dir="auto">{{ c.name }}</span>
-                    <span class="shrink-0 min-w-[18px] h-[18px] px-1 rounded-full bg-ink-300 text-white
-                                 text-[10px] font-semibold flex items-center justify-center"
+                    <span class="shrink-0 min-w-[18px] h-[18px] px-1 rounded-full bg-ink-500 text-white
+                                 text-xs font-semibold flex items-center justify-center"
                           title="shared papers">{{ c.shared_papers }}</span>
                   </span>
                 }
@@ -357,8 +348,7 @@
             @if (filteredCoauthors().length > visibleCoauthors().length) {
               <div class="mt-4">
                 <button (click)="showMoreCoauthors()"
-                        class="text-xs text-accent hover:text-accent-hover font-medium
-                               px-4 py-1.5 rounded-full hover:bg-accent-light transition">
+                        class="btn btn-secondary">
                   Load More ({{ filteredCoauthors().length - visibleCoauthors().length }} more)
                 </button>
               </div>

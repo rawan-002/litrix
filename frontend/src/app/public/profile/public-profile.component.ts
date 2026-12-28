@@ -14,10 +14,12 @@ import {
   PublicApiService, ResearcherProfile, PaperSummary, PaperDetailResponse,
 } from '../services/public-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
-import { LoadErrorComponent, ServerWaitComponent } from '../../shared/load-state/load-state.component';
+import { LoadErrorComponent, LoadingComponent, EmptyComponent } from '../../shared/load-state/load-state.component';
 import { COLLEGE_NAME } from '../../core/college';
+import { ACCENT } from '../../shared/utils/accent';
 import { rankLabel } from '../../shared/utils/rank-label';
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
+import { QuartileBadgeComponent } from '../../shared/quartile-badge/quartile-badge.component';
 
 Chart.register(...registerables);
 
@@ -28,75 +30,75 @@ const CHART_MIN_YEAR = 2021;
 @Component({
   selector: 'app-public-profile',
   standalone: true,
-  imports: [LoadErrorComponent, ServerWaitComponent, WosBadgeComponent, CommonModule, RouterLink],
+  imports: [QuartileBadgeComponent, EmptyComponent, LoadingComponent, LoadErrorComponent, WosBadgeComponent, CommonModule, RouterLink],
   template: `
     <div class="min-h-screen bg-white">
       <!-- Back link -->
-      <div class="max-w-5xl mx-auto px-6 pt-8">
+      <div class="page-public pt-8">
         <a [routerLink]="['/public', tenantSlug(), 'dashboard']"
-           class="inline-flex items-center text-sm text-gray-500 hover:text-indigo-600 transition-colors">
+           class="inline-flex items-center text-sm text-ink-500 hover:text-accent transition-colors">
           <span class="mr-2">←</span> Back to dashboard
         </a>
       </div>
 
       <ng-container *ngIf="profile() as p">
         <!-- Identity card (full width) -->
-        <div class="max-w-5xl mx-auto px-6 mt-6">
-          <header class="bg-white rounded-2xl border border-gray-100 overflow-hidden shadow-sm">
-            <div class="h-1.5 bg-indigo-600"></div>
+        <div class="page-public mt-6">
+          <header class="bg-white rounded-2xl border border-ink-100 overflow-hidden shadow-sm">
+            <div class="h-1.5 bg-accent"></div>
             <div class="p-6 sm:p-8 relative">
-              <img src="litrix-logo.png" alt="Litrix"
+              <img src="/LitrixLogo.svg" alt="Litrix"
                    class="absolute top-6 right-6 h-9 md:h-11 w-auto select-none hidden sm:block"
                    draggable="false" />
               <div class="flex gap-5">
                 <img *ngIf="p.photo_url && !avatarError()" [src]="p.photo_url" alt=""
                      referrerpolicy="no-referrer" (error)="avatarError.set(true)"
-                     class="w-20 h-20 rounded-2xl object-cover shrink-0 bg-gray-100" />
+                     class="w-20 h-20 rounded-2xl object-cover shrink-0 bg-ink-100" />
                 <div *ngIf="!(p.photo_url && !avatarError())"
-                     class="w-20 h-20 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center
+                     class="w-20 h-20 rounded-2xl bg-accent-light text-accent flex items-center
                             justify-center text-2xl font-bold shrink-0">
                   {{ initials() }}
                 </div>
                 <div class="min-w-0 sm:pr-20">
-                  <h1 class="text-2xl sm:text-3xl font-semibold text-gray-900 tracking-tight leading-tight">
+                  <h1 class="text-xl sm:text-2xl font-semibold text-ink-900 tracking-tight leading-snug">
                     {{ primaryName(p) }}
                   </h1>
-                  <p class="text-sm text-gray-600 mt-2">
+                  <p class="text-sm text-ink-600 mt-2">
                     <span *ngIf="p.academic_rank">{{ rankLabel(p.academic_rank) }} · </span>
                     {{ p.department_name || collegeName }}
-                    <span class="text-gray-300">·</span> Al-Baha University
+                    <span class="text-ink-500">·</span> Al-Baha University
                   </p>
 
                   <!-- Research interests (Scholar's areas of interest) -->
                   <div *ngIf="p.research_interests?.length" class="flex flex-wrap gap-1.5 mt-3">
                     <span *ngFor="let tag of p.research_interests" dir="auto"
-                          class="text-[11px] px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700
-                                 ring-1 ring-indigo-100 font-medium">
+                          class="text-xs px-2.5 py-1 rounded-full bg-accent-light text-accent
+                                 ring-1 ring-accent/40 font-medium">
                       {{ tag }}
                     </span>
                   </div>
 
                   <div class="flex flex-wrap items-center gap-2 mt-4">
-                    <span class="text-[11px] px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 font-mono">
+                    <span class="text-xs px-2.5 py-1 rounded-full bg-accent-light text-accent font-mono">
                       {{ p.litrix_id }}
                     </span>
                     <span *ngIf="p.specialization"
-                          class="text-[11px] px-2.5 py-1 rounded-full bg-gray-100 text-gray-600">
+                          class="text-xs px-2.5 py-1 rounded-full bg-ink-100 text-ink-600">
                       {{ p.specialization }}
                     </span>
                     <a *ngIf="p.orcid_id" [href]="'https://orcid.org/' + p.orcid_id" target="_blank"
-                       class="text-[11px] px-2.5 py-1 rounded-full border border-gray-200 text-gray-700
-                              hover:border-indigo-400 hover:text-indigo-600 transition inline-flex items-center gap-1">
-                      ORCID <span class="opacity-60">↗</span>
+                       class="text-xs px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
+                              hover:border-accent hover:text-accent transition inline-flex items-center gap-1">
+                      ORCID <span>↗</span>
                     </a>
                     <a *ngIf="p.wos_researcher_id" target="_blank" rel="noopener"
                        [href]="'https://www.webofscience.com/wos/author/record/' + p.wos_researcher_id"
-                       class="text-[11px] px-2.5 py-1 rounded-full border border-gray-200 text-gray-700
-                              hover:border-indigo-400 hover:text-indigo-600 transition inline-flex items-center gap-1">
-                      Web of Science <span class="opacity-60">↗</span>
+                       class="text-xs px-2.5 py-1 rounded-full border border-ink-200 text-ink-700
+                              hover:border-accent hover:text-accent transition inline-flex items-center gap-1">
+                      Web of Science <span>↗</span>
                     </a>
                     <span *ngIf="p.scopus_id"
-                          class="text-[11px] px-2.5 py-1 rounded-full border border-gray-200 text-gray-700">
+                          class="text-xs px-2.5 py-1 rounded-full border border-ink-200 text-ink-700">
                       Scopus {{ p.scopus_id }}
                     </span>
                   </div>
@@ -106,24 +108,24 @@ const CHART_MIN_YEAR = 2021;
               <!-- Four KPIs, grouped together: official papers only, like the dashboard. -->
               <div class="flex flex-wrap gap-x-10 gap-y-4 mt-8">
                 <div>
-                  <div class="text-2xl sm:text-3xl font-semibold text-gray-900">{{ p.stats.total_papers | number }}</div>
-                  <div class="text-[11px] uppercase tracking-wide text-gray-500 mt-0.5">Publications</div>
+                  <div class="text-2xl sm:text-3xl font-semibold text-ink-900">{{ p.stats.total_papers | number }}</div>
+                  <div class="text-xs uppercase tracking-wide text-ink-500 mt-0.5">Publications</div>
                 </div>
                 <div>
-                  <div class="text-2xl sm:text-3xl font-semibold text-gray-900">{{ p.stats.total_citations | number }}</div>
-                  <div class="text-[11px] uppercase tracking-wide text-gray-500 mt-0.5">Times Cited</div>
+                  <div class="text-2xl sm:text-3xl font-semibold text-ink-900">{{ p.stats.total_citations | number }}</div>
+                  <div class="text-xs uppercase tracking-wide text-ink-500 mt-0.5">Times Cited</div>
                 </div>
                 <div>
-                  <div class="text-2xl sm:text-3xl font-semibold text-gray-900">{{ hIndex() }}</div>
-                  <div class="text-[11px] uppercase tracking-wide text-gray-500 mt-0.5">H-Index</div>
+                  <div class="text-2xl sm:text-3xl font-semibold text-ink-900">{{ hIndex() }}</div>
+                  <div class="text-xs uppercase tracking-wide text-ink-500 mt-0.5">H-Index</div>
                 </div>
                 <div>
-                  <div class="text-2xl sm:text-3xl font-semibold text-indigo-600">{{ p.stats.q1_papers | number }}</div>
-                  <div class="text-[11px] uppercase tracking-wide text-gray-500 mt-0.5">Q1 Papers</div>
+                  <div class="text-2xl sm:text-3xl font-semibold text-accent">{{ p.stats.q1_papers | number }}</div>
+                  <div class="text-xs uppercase tracking-wide text-ink-500 mt-0.5">Q1 Papers</div>
                 </div>
               </div>
-              <p class="mt-4 text-xs text-gray-500">Confirmed Al-Baha papers, all years</p>
-              <p *ngIf="p.career as c" class="mt-1 text-xs text-gray-500">
+              <p class="mt-4 text-xs text-ink-500">Confirmed Al-Baha papers, all years</p>
+              <p *ngIf="p.career as c" class="mt-1 text-xs text-ink-500">
                 Full career: {{ c.total_papers | number }} publications, {{ c.total_citations | number }} citations
               </p>
             </div>
@@ -132,104 +134,98 @@ const CHART_MIN_YEAR = 2021;
         </div>
 
         <!-- Publications (left) + right rail (chart + co-authors), Clarivate-style -->
-        <div class="max-w-5xl mx-auto px-6 py-8 grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+        <div class="page-public py-8 grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
           <!-- Publications -->
           <section class="lg:col-span-2">
             <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-              <h2 class="text-lg font-semibold text-gray-900">Publications</h2>
-              <div role="group" aria-label="Papers to show" class="inline-flex gap-1 p-1 rounded-xl bg-gray-100">
+              <h2 class="text-lg font-semibold text-ink-900">Publications</h2>
+              <div role="group" aria-label="Papers to show" class="inline-flex gap-1 p-1 rounded-xl bg-ink-100">
                 @for (v of paperViews(); track v.key) {
                   <button type="button" (click)="paperView.set(v.key)" [attr.aria-pressed]="paperView() === v.key"
                           class="px-3 py-1.5 rounded-lg text-sm font-medium transition-all"
-                          [ngClass]="paperView() === v.key ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-900'">
+                          [ngClass]="paperView() === v.key ? 'bg-white text-ink-900 shadow-sm' : 'text-ink-500 hover:text-ink-900'">
                     {{ v.label }} ({{ v.count | number }})
                   </button>
                 }
               </div>
             </div>
 
-            <div class="rounded-2xl border border-gray-100 overflow-hidden bg-white">
-              <ul class="divide-y divide-gray-100">
+            <div class="rounded-2xl border border-ink-100 overflow-hidden bg-white">
+              <ul class="divide-y divide-ink-100">
                 <li *ngFor="let paper of visiblePapers()"
-                    class="px-5 py-4 hover:bg-gray-50 transition-colors">
+                    class="px-5 py-4 hover:bg-ink-50 transition-colors">
                   <div class="flex items-start justify-between gap-4">
                     <div class="flex-1 min-w-0">
                       <button (click)="openPaperDetail(paper)"
-                              class="text-sm font-semibold text-gray-900 leading-snug text-left
-                                     hover:text-indigo-600 transition-colors">
+                              class="text-sm font-semibold text-ink-900 leading-snug text-left
+                                     hover:text-accent transition-colors">
                         {{ paper.title }}
                       </button>
-                      <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-gray-500">
+                      <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-500">
                         <span *ngIf="paper.journal_name" class="italic">{{ paper.journal_name }}</span>
-                        <span *ngIf="paper.pub_year" class="text-gray-300">·</span>
-                        <span *ngIf="paper.pub_year" class="font-medium text-gray-700">{{ paper.pub_date_display || paper.pub_year }}</span>
-                        <span *ngIf="paper.quartile"
-                              class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold"
-                              [ngClass]="quartileClass(paper.quartile)">
-                          {{ paper.quartile }}
-                        </span>
+                        <span *ngIf="paper.pub_year" class="text-ink-500">·</span>
+                        <span *ngIf="paper.pub_year" class="font-medium text-ink-700">{{ paper.pub_date_display || paper.pub_year }}</span>
+                        <app-quartile-badge [quartile]="paper.quartile" />
                         <app-wos-badge [wos]="paper.wos" />
                       </div>
                     </div>
                     <div class="text-right flex-shrink-0">
-                      <p class="text-xl font-bold text-gray-900">{{ paper.citations | number }}</p>
-                      <p class="text-[10px] text-gray-400 uppercase tracking-wide">cited</p>
+                      <p class="text-xl font-bold text-ink-900">{{ paper.citations | number }}</p>
+                      <p class="text-xs text-ink-500 uppercase tracking-wide">cited</p>
                     </div>
                   </div>
                 </li>
               </ul>
-              <div *ngIf="visiblePapers().length === 0" class="text-center py-12 text-gray-400 text-sm">
-                {{ p.papers.length ? 'No confirmed Al-Baha papers. Select "All papers" to see the full career.' : 'No publications found.' }}
-              </div>
+              <app-empty *ngIf="visiblePapers().length === 0" inline
+                         [heading]="p.papers.length ? 'No confirmed Al-Baha papers. Select &quot;All papers&quot; to see the full career.' : 'No publications found.'" />
             </div>
           </section>
 
           <!-- Right rail: citations chart + co-authors, stacked -->
           <aside class="lg:col-span-1 space-y-6">
-            <section class="bg-white rounded-2xl border border-gray-100 shadow-sm p-5">
+            <section class="bg-white rounded-2xl border border-ink-100 shadow-sm p-5">
               <div *ngIf="hasChartData(); else noChart">
-                <h3 class="text-xs font-semibold text-gray-700 mb-2">
-                  Citations by year <span class="text-gray-400 font-normal">{{ CHART_MIN_YEAR }}+, Al-Baha papers</span>
+                <h3 class="text-xs font-semibold text-ink-700 mb-2">
+                  Citations by year <span class="text-ink-500 font-normal">{{ CHART_MIN_YEAR }}+, Al-Baha papers</span>
                 </h3>
                 <canvas #citationsCanvas></canvas>
               </div>
               <ng-template #noChart>
-                <p class="text-xs text-gray-400 text-center py-6">No citation data yet</p>
+                <p class="text-xs text-ink-500 text-center py-6">No citation data yet</p>
               </ng-template>
             </section>
 
             <section *ngIf="p.coauthors?.length"
-                     class="bg-white rounded-2xl border border-gray-100 shadow-sm p-5">
-              <h2 class="text-sm font-semibold text-gray-900 mb-4">
-                Co-authors <span class="text-gray-400 font-normal">({{ p.coauthors.length }}, full career)</span>
+                     class="bg-white rounded-2xl border border-ink-100 shadow-sm p-5">
+              <h2 class="text-sm font-semibold text-ink-900 mb-4">
+                Co-authors <span class="text-ink-500 font-normal">({{ p.coauthors.length }}, full career)</span>
               </h2>
               <div class="flex flex-wrap gap-2">
                 <ng-container *ngFor="let c of visibleCoauthors()">
                   <a *ngIf="c.is_albaha && c.litrix_id"
                      [routerLink]="['/public', tenantSlug(), 'researcher', c.litrix_id]"
                      class="inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-sm
-                            bg-indigo-50 text-indigo-700 ring-1 ring-indigo-300
-                            hover:ring-indigo-500 hover:bg-indigo-100 transition">
+                            bg-accent-light text-accent ring-1 ring-accent/40
+                            hover:ring-accent hover:bg-accent-light transition">
                     <img *ngIf="c.photo_url" [src]="c.photo_url" alt="" referrerpolicy="no-referrer"
                          class="w-6 h-6 rounded-full object-cover bg-white shrink-0" />
                     <span *ngIf="!c.photo_url"
-                          class="w-6 h-6 rounded-full bg-indigo-200 text-indigo-700 text-[10px]
+                          class="w-6 h-6 rounded-full bg-accent-light text-accent text-xs
                                  font-semibold flex items-center justify-center shrink-0">{{ c.name[0] }}</span>
                     <span dir="auto" class="pl-0.5">{{ c.name }}</span>
-                    <span class="text-[10px] opacity-70">· {{ c.shared_papers }}</span>
+                    <span class="text-xs">· {{ c.shared_papers }}</span>
                   </a>
                   <span *ngIf="!(c.is_albaha && c.litrix_id)"
                         class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm
-                               bg-gray-100 text-gray-600">
+                               bg-ink-100 text-ink-600">
                     {{ c.name }}
-                    <span class="text-[10px] opacity-60">· {{ c.shared_papers }}</span>
+                    <span class="text-xs">· {{ c.shared_papers }}</span>
                   </span>
                 </ng-container>
               </div>
               <div *ngIf="p.coauthors.length > visibleCoauthors().length" class="mt-4">
                 <button (click)="showMoreCoauthors()"
-                        class="text-xs text-indigo-600 hover:text-indigo-700 font-medium
-                               px-4 py-1.5 rounded-full hover:bg-indigo-50 transition">
+                        class="btn btn-secondary">
                   Load More ({{ p.coauthors.length - visibleCoauthors().length }} more)
                 </button>
               </div>
@@ -239,31 +235,25 @@ const CHART_MIN_YEAR = 2021;
       </ng-container>
 
       <!-- Loading state -->
-      <div *ngIf="!profile() && !errorMsg() && !loadFailed()" class="max-w-5xl mx-auto px-6 py-6">
-        <app-server-wait class="block mb-4" />
-        <div aria-hidden="true" class="animate-pulse">
-          <div class="h-72 rounded-2xl bg-gray-100"></div>
-          <div class="mt-8 space-y-3">
-            @for (i of [1, 2, 3, 4, 5]; track i) { <div class="h-16 rounded-xl bg-gray-100"></div> }
-          </div>
-        </div>
+      <div *ngIf="!profile() && !errorMsg() && !loadFailed()" class="page-public py-6">
+        <app-loading />
       </div>
 
-      <app-load-error *ngIf="loadFailed()" class="block max-w-3xl mx-auto px-6 py-16"
+      <app-load-error *ngIf="loadFailed()" class="page-public block py-16"
                       message="Could not load this profile." (retry)="load()" />
 
       <!-- Error state -->
-      <div *ngIf="errorMsg() as err" class="max-w-5xl mx-auto px-6 py-32 text-center">
-        <p class="text-gray-500">{{ err }}</p>
+      <div *ngIf="errorMsg() as err" class="page-public py-32 text-center">
+        <p class="text-ink-500">{{ err }}</p>
         <a [routerLink]="['/public', tenantSlug(), 'dashboard']"
-           class="mt-4 inline-block text-indigo-600 hover:underline">
+           class="mt-4 inline-block text-accent hover:underline">
           ← Back to dashboard
         </a>
       </div>
 
       <!-- Footer -->
-      <footer class="border-t border-gray-100 mt-16">
-        <div class="max-w-7xl mx-auto px-6 py-8 text-center text-sm text-gray-400">
+      <footer class="border-t border-ink-100 mt-16">
+        <div class="page-public py-8 text-center text-sm text-ink-500">
           Litrix Research Analytics · {{ collegeName }} · Al-Baha University
         </div>
       </footer>
@@ -272,12 +262,12 @@ const CHART_MIN_YEAR = 2021;
       <div *ngIf="selectedPaper() as detail"
            class="fixed inset-0 z-50 flex items-center justify-center px-4 py-8"
            (click)="closePaperDetail()">
-        <div class="absolute inset-0 bg-gray-900/60 backdrop-blur-sm"></div>
+        <div class="absolute inset-0 bg-ink-900/60 backdrop-blur-sm"></div>
 
         <div class="relative bg-white rounded-3xl shadow-2xl max-w-3xl w-full max-h-[85vh] overflow-y-auto"
              (click)="$event.stopPropagation()">
           <button (click)="closePaperDetail()"
-                  class="absolute top-4 right-4 w-9 h-9 rounded-full bg-gray-100 hover:bg-gray-200 flex items-center justify-center text-gray-500 transition-colors"
+                  class="absolute top-4 right-4 w-9 h-9 rounded-full bg-ink-100 hover:bg-ink-200 flex items-center justify-center text-ink-500 transition-colors"
                   aria-label="Close">
             ✕
           </button>
@@ -285,78 +275,74 @@ const CHART_MIN_YEAR = 2021;
           <div class="p-8 md:p-10">
             <!-- Quartile + Year header -->
             <div class="flex flex-wrap items-center gap-3 mb-3 pr-10">
-              <span *ngIf="detail.quartile"
-                    class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold"
-                    [ngClass]="quartileClass(detail.quartile)">
-                {{ detail.quartile }}
-              </span>
-              <span *ngIf="detail.pub_year" class="text-sm text-gray-500 font-medium">
+              <app-quartile-badge [quartile]="detail.quartile" />
+              <span *ngIf="detail.pub_year" class="text-sm text-ink-500 font-medium">
                 {{ detail.pub_date_display || detail.pub_year }}
               </span>
               <app-wos-badge [wos]="detail.wos" />
             </div>
 
             <!-- Title -->
-            <h2 class="text-2xl md:text-3xl font-semibold text-gray-900 leading-tight pr-8">
+            <h2 class="text-2xl md:text-3xl font-semibold text-ink-900 leading-tight pr-8">
               {{ detail.title }}
             </h2>
 
             <!-- Journal info -->
-            <div *ngIf="detail.journal_name" class="mt-4 text-gray-700">
+            <div *ngIf="detail.journal_name" class="mt-4 text-ink-700">
               <p class="text-base">{{ detail.journal_name }}</p>
-              <p *ngIf="detail.publisher" class="text-sm text-gray-400 mt-0.5">{{ detail.publisher }}</p>
+              <p *ngIf="detail.publisher" class="text-sm text-ink-500 mt-0.5">{{ detail.publisher }}</p>
             </div>
 
             <!-- Stats row -->
             <div class="mt-6 grid grid-cols-3 gap-4">
-              <div class="rounded-xl bg-gray-50 p-4 text-center">
-                <p class="text-2xl font-semibold text-gray-900">{{ detail.citations | number }}</p>
-                <p class="text-xs text-gray-500 uppercase tracking-wider mt-1">Citations</p>
+              <div class="rounded-xl bg-ink-50 p-4 text-center">
+                <p class="text-2xl font-semibold text-ink-900">{{ detail.citations | number }}</p>
+                <p class="text-xs text-ink-500 uppercase tracking-wider mt-1">Citations</p>
               </div>
-              <div class="rounded-xl bg-gray-50 p-4 text-center">
-                <p class="text-2xl font-semibold text-gray-900">
+              <div class="rounded-xl bg-ink-50 p-4 text-center">
+                <p class="text-2xl font-semibold text-ink-900">
                   {{ detail.impact_factor != null ? (detail.impact_factor | number:'1.1-2') : '-' }}
                 </p>
-                <p class="text-xs text-gray-500 uppercase tracking-wider mt-1">Impact Factor</p>
+                <p class="text-xs text-ink-500 uppercase tracking-wider mt-1">Impact Factor</p>
               </div>
-              <div class="rounded-xl bg-gray-50 p-4 text-center">
-                <p class="text-2xl font-semibold text-gray-900">
+              <div class="rounded-xl bg-ink-50 p-4 text-center">
+                <p class="text-2xl font-semibold text-ink-900">
                   {{ (detail.internal_authors.length + detail.external_authors.length) }}
                 </p>
-                <p class="text-xs text-gray-500 uppercase tracking-wider mt-1">Authors</p>
+                <p class="text-xs text-ink-500 uppercase tracking-wider mt-1">Authors</p>
               </div>
             </div>
 
             <!-- Real prose only - skip the Scopus-URL placeholder -->
             <div *ngIf="hasRealAbstract(detail)" class="mt-8">
-              <h3 class="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-2">Abstract</h3>
-              <p class="text-gray-700 leading-relaxed">{{ detail.abstract }}</p>
+              <h3 class="text-sm font-semibold text-ink-500 uppercase tracking-wider mb-2">Abstract</h3>
+              <p class="text-ink-700 leading-relaxed">{{ detail.abstract }}</p>
             </div>
 
             <!-- Conference papers with no abstract - link out to Scopus -->
             <div *ngIf="!hasRealAbstract(detail) && abstractIsUrl(detail.abstract)" class="mt-8">
-              <h3 class="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-2">Abstract</h3>
-              <p class="text-gray-500 text-sm italic mb-2">
+              <h3 class="text-sm font-semibold text-ink-500 uppercase tracking-wider mb-2">Abstract</h3>
+              <p class="text-ink-500 text-sm italic mb-2">
                 Abstract not provided. View the full record on Scopus:
               </p>
               <a [href]="detail.abstract" target="_blank"
-                 class="inline-flex items-center text-indigo-600 hover:underline text-sm font-medium break-all">
+                 class="inline-flex items-center text-accent hover:underline text-sm font-medium break-all">
                 Open Scopus record ↗
               </a>
             </div>
 
             <!-- Authors -->
             <div *ngIf="detail.internal_authors.length || detail.external_authors.length" class="mt-8">
-              <h3 class="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">Authors</h3>
+              <h3 class="text-sm font-semibold text-ink-500 uppercase tracking-wider mb-3">Authors</h3>
               <div class="flex flex-wrap gap-2">
                 <a *ngFor="let a of detail.internal_authors"
                    [routerLink]="['/public', tenantSlug(), 'researcher', a.litrix_id]"
-                   class="inline-flex items-center px-3 py-1.5 rounded-full bg-indigo-50 text-sm text-indigo-700 hover:bg-indigo-100 transition-colors">
+                   class="btn btn-secondary">
                   {{ a.name }}
-                  <span *ngIf="a.is_corresponding" class="ml-1 text-xs text-indigo-500">✉</span>
+                  <span *ngIf="a.is_corresponding" class="ml-1 text-xs text-accent">✉</span>
                 </a>
                 <span *ngFor="let a of detail.external_authors"
-                      class="inline-flex items-center px-3 py-1.5 rounded-full bg-gray-100 text-sm text-gray-600">
+                      class="inline-flex items-center px-3 py-1.5 rounded-full bg-ink-100 text-sm text-ink-600">
                   {{ a.name }}
                 </span>
               </div>
@@ -364,24 +350,24 @@ const CHART_MIN_YEAR = 2021;
 
             <!-- Publication metadata -->
             <div *ngIf="detail.doi || detail.volume || detail.issue || detail.pages"
-                 class="mt-8 pt-6 border-t border-gray-100">
+                 class="mt-8 pt-6 border-t border-ink-100">
               <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
                 <div *ngIf="detail.volume">
-                  <p class="text-xs text-gray-400 uppercase tracking-wider">Volume</p>
-                  <p class="text-gray-700 mt-0.5">{{ detail.volume }}</p>
+                  <p class="text-xs text-ink-500 uppercase tracking-wider">Volume</p>
+                  <p class="text-ink-700 mt-0.5">{{ detail.volume }}</p>
                 </div>
                 <div *ngIf="detail.issue">
-                  <p class="text-xs text-gray-400 uppercase tracking-wider">Issue</p>
-                  <p class="text-gray-700 mt-0.5">{{ detail.issue }}</p>
+                  <p class="text-xs text-ink-500 uppercase tracking-wider">Issue</p>
+                  <p class="text-ink-700 mt-0.5">{{ detail.issue }}</p>
                 </div>
                 <div *ngIf="detail.pages">
-                  <p class="text-xs text-gray-400 uppercase tracking-wider">Pages</p>
-                  <p class="text-gray-700 mt-0.5">{{ detail.pages }}</p>
+                  <p class="text-xs text-ink-500 uppercase tracking-wider">Pages</p>
+                  <p class="text-ink-700 mt-0.5">{{ detail.pages }}</p>
                 </div>
                 <div *ngIf="detail.doi" class="col-span-2 md:col-span-1">
-                  <p class="text-xs text-gray-400 uppercase tracking-wider">DOI</p>
+                  <p class="text-xs text-ink-500 uppercase tracking-wider">DOI</p>
                   <a [href]="'https://doi.org/' + detail.doi" target="_blank"
-                     class="text-indigo-600 hover:underline mt-0.5 block break-all">
+                     class="text-accent hover:underline mt-0.5 block break-all">
                     {{ detail.doi }}
                   </a>
                 </div>
@@ -580,16 +566,6 @@ export class PublicProfileComponent implements OnInit {
     return /^https?:\/\/\S+$/i.test(t);
   }
 
-  quartileClass(q: string | null): string {
-    switch (q) {
-      case 'Q1': return 'bg-emerald-100 text-emerald-700';
-      case 'Q2': return 'bg-blue-100 text-blue-700';
-      case 'Q3': return 'bg-amber-100 text-amber-700';
-      case 'Q4': return 'bg-gray-200 text-gray-700';
-      default:   return 'bg-gray-100 text-gray-500';
-    }
-  }
-
   private renderCitationsChart(): void {
     const p = this.profile();
     const canvas = this.citationsCanvas()?.nativeElement;
@@ -606,13 +582,13 @@ export class PublicProfileComponent implements OnInit {
           {
             label: 'Citations',
             data: data.map((d) => d.citations),
-            borderColor: 'rgba(99, 102, 241, 1)',
-            backgroundColor: 'rgba(99, 102, 241, 0.08)',
+            borderColor: ACCENT,
+            backgroundColor: `${ACCENT}14`,
             fill: true,
             tension: 0.4,
             pointRadius: 3,
             pointHoverRadius: 5,
-            pointBackgroundColor: 'rgba(99, 102, 241, 1)',
+            pointBackgroundColor: ACCENT,
             borderWidth: 2,
           },
         ],
@@ -631,11 +607,11 @@ export class PublicProfileComponent implements OnInit {
           },
         },
         scales: {
-          x: { grid: { display: false }, ticks: { font: { size: 11 } } },
+          x: { grid: { display: false }, ticks: { font: { size: 11 }, color: '#6e6e73' } },
           y: {
             beginAtZero: true,
             grid: { color: '#f3f4f6' },
-            ticks: { font: { size: 11 }, color: '#9ca3af' },
+            ticks: { font: { size: 11 }, color: '#6e6e73' },
           },
         },
       },

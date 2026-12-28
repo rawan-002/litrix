@@ -10,7 +10,7 @@ export type QuartileBreakdown = Record<'Q1' | 'Q2' | 'Q3' | 'Q4', number>;
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     @if (parts.length) {
-      <div class="text-ink-400 text-xs flex flex-wrap gap-x-2 gap-y-0.5">
+      <div class="text-ink-500 text-xs flex flex-wrap gap-x-2 gap-y-0.5">
         @for (p of parts; track p) { <span class="whitespace-nowrap">{{ p }}</span> }
       </div>
     }

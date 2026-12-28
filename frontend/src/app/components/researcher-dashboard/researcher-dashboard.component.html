@@ -1,34 +1,16 @@
-<div class="max-w-6xl mx-auto">
+<div class="page">
   @if (loading()) {
-    <div class="text-center text-ink-400 py-20">
-      <div class="text-sm">Loading...</div>
-    </div>
+    <app-loading kind="cards" />
   } @else if (error()) {
-    <div class="text-center py-20">
-      <div class="text-ink-900 text-lg font-semibold mb-2">Error</div>
-      <div class="text-sm text-ink-500">{{ error() }}</div>
-    </div>
+    <app-load-error [message]="error()!" (retry)="load()" />
   } @else if (data(); as d) {
 
     <!-- Identity strip (no full profile chrome) -->
-    <header class="mb-8 flex items-start justify-between gap-4 flex-wrap">
-      <div>
-        <div class="text-xs uppercase tracking-widest text-ink-500 font-medium mb-1">
-          {{ d.identity.department_name || 'Researcher' }}
-        </div>
-        <h1 class="text-3xl font-bold text-ink-900 leading-tight" dir="auto">
-          {{ identityName() }}
-        </h1>
-        <div class="text-xs text-ink-400 mt-2 font-mono">
-          {{ d.identity.litrix_id }}
-        </div>
-      </div>
-
+    <app-page-header [heading]="identityName()"
+                     [help]="(d.identity.department_name || 'Researcher') + ' · ' + d.identity.litrix_id">
       <!-- Same Export button as the admin dashboard. -->
       <button (click)="openExportModal()"
-              class="bg-ink-700 hover:bg-ink-900 text-white text-sm font-medium
-                     px-5 py-2.5 rounded-full transition-colors flex items-center
-                     gap-2 shadow-card">
+              class="btn btn-primary">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
              stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -37,7 +19,7 @@
         </svg>
         Export
       </button>
-    </header>
+    </app-page-header>
 
     <!-- 2x2 grid of dashboard cards -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -47,7 +29,7 @@
         <h2 class="text-sm font-semibold text-ink-900 mb-4">Key Metrics</h2>
         <div class="grid grid-cols-2 gap-3">
           <div class="rounded-xl bg-ink-50 p-4">
-            <div class="text-[10px] uppercase tracking-widest text-ink-500 font-medium">
+            <div class="text-xs uppercase tracking-widest text-ink-500 font-medium">
               Publications
             </div>
             <div class="text-3xl font-bold text-ink-900 mt-1">
@@ -55,7 +37,7 @@
             </div>
           </div>
           <div class="rounded-xl bg-ink-50 p-4">
-            <div class="text-[10px] uppercase tracking-widest text-ink-500 font-medium">
+            <div class="text-xs uppercase tracking-widest text-ink-500 font-medium">
               Citations
             </div>
             <div class="text-3xl font-bold text-ink-900 mt-1">
@@ -63,7 +45,7 @@
             </div>
           </div>
           <div class="rounded-xl bg-ink-50 p-4">
-            <div class="text-[10px] uppercase tracking-widest text-ink-500 font-medium">
+            <div class="text-xs uppercase tracking-widest text-ink-500 font-medium">
               H-Index
             </div>
             <div class="text-3xl font-bold text-ink-900 mt-1">
@@ -71,7 +53,7 @@
             </div>
           </div>
           <div class="rounded-xl bg-ink-50 p-4">
-            <div class="text-[10px] uppercase tracking-widest text-ink-500 font-medium">
+            <div class="text-xs uppercase tracking-widest text-ink-500 font-medium">
               Q1 Papers
             </div>
             <div class="text-3xl font-bold text-ink-900 mt-1">
@@ -83,9 +65,9 @@
 
       <!-- Citations over Time -->
       <section class="bg-white rounded-2xl border border-ink-100 p-6">
-        <div class="flex items-baseline justify-between mb-4">
+        <div class="flex items-baseline justify-between gap-3 mb-4">
           <h2 class="text-sm font-semibold text-ink-900">Citations over Time</h2>
-          <div class="text-[10px] text-ink-400">trend by year</div>
+          <div class="text-xs text-ink-500">trend by year</div>
         </div>
         <app-citations-chart
           [series]="data()?.citations_by_year ?? []"
@@ -95,17 +77,17 @@
       <!-- Publications per Year - hover-only (clicks disabled per UX
            request), matching the admin dashboard's equivalent chart. -->
       <section class="bg-white rounded-2xl border border-ink-100 p-6">
-        <div class="flex items-baseline justify-between mb-4">
+        <div class="flex items-baseline justify-between gap-3 mb-4">
           <h2 class="text-sm font-semibold text-ink-900">Publications per Year</h2>
-          <div class="text-[10px] text-ink-400">papers published each year</div>
+          <div class="text-xs text-ink-500">papers published each year</div>
         </div>
         @if (publicationsChart(); as p) {
-          <svg [attr.viewBox]="'0 0 ' + p.W + ' ' + p.H"
+          <div (chartWidth)="pubWidth.set($event)"><svg [attr.viewBox]="'0 0 ' + p.W + ' ' + p.H"
                class="w-full h-auto select-none" preserveAspectRatio="xMidYMid meet"
                (mouseleave)="hoveredPubYear.set(null)">
             @for (yl of p.yLabels; track yl.v) {
               <text [attr.x]="p.padding.left - 8" [attr.y]="yl.y + 4"
-                    text-anchor="end" class="text-[10px] fill-ink-400">
+                    text-anchor="end" class="text-[11px] fill-ink-500">
                 {{ yl.v }}
               </text>
               <line [attr.x1]="p.padding.left" [attr.x2]="p.W - p.padding.right"
@@ -117,28 +99,28 @@
                 <rect [attr.x]="b.x" [attr.y]="b.y"
                       [attr.width]="b.w" [attr.height]="b.h"
                       rx="3"
-                      [attr.fill]="hoveredPubYear() === b.year ? '#0071e3' : '#1c1917'"
+                      fill="#1c1917" [class.fill-accent]="hoveredPubYear() === b.year"
                       [attr.opacity]="hoveredPubYear() === b.year ? 1 : 0.65"
                       class="transition-all" />
                 <text [attr.x]="b.x + b.w / 2"
                       [attr.y]="p.H - p.padding.bottom + 16"
                       text-anchor="middle"
-                      class="text-[10px] fill-ink-500">
+                      class="text-[11px] fill-ink-500">
                   {{ b.year }}
                 </text>
                 @if (b.h > 18) {
                   <text [attr.x]="b.x + b.w / 2"
                         [attr.y]="b.y + 12"
                         text-anchor="middle"
-                        class="text-[10px] fill-white font-medium pointer-events-none">
+                        class="text-[11px] fill-white font-medium pointer-events-none">
                     {{ b.count }}
                   </text>
                 }
               </g>
             }
-          </svg>
+          </svg></div>
         } @else {
-          <div class="text-center py-12 text-sm text-ink-400">
+          <div class="text-center py-12 text-sm text-ink-500">
             No publication data yet
           </div>
         }
@@ -148,10 +130,10 @@
            overview dashboard: click a slice (or "view all papers") to open
            the classified-papers modal. -->
       <section class="bg-white rounded-2xl border border-ink-100 p-6">
-        <div class="flex items-baseline justify-between mb-4">
+        <div class="flex items-baseline justify-between gap-3 mb-4">
           <h2 class="text-sm font-semibold text-ink-900">Quartile Distribution</h2>
           <button type="button" (click)="openClassifiedModal()"
-                  class="text-[10px] text-accent hover:underline">
+                  class="text-xs text-accent hover:underline">
             view all papers
           </button>
         </div>
@@ -182,7 +164,7 @@
                   {{ q.total }}
                 </text>
                 <text x="0" y="14" text-anchor="middle"
-                      class="text-[9px] fill-ink-500 uppercase tracking-widest">
+                      class="text-[11px] fill-ink-500 uppercase tracking-widest">
                   Papers
                 </text>
               </g>
@@ -199,7 +181,7 @@
                   </div>
                   <div class="text-ink-500 tabular-nums">
                     {{ s.value }}
-                    <span class="text-ink-400 ml-1">
+                    <span class="text-ink-500 ml-1">
                       ({{ (s.pct * 100).toFixed(0) }}%)
                     </span>
                   </div>
@@ -208,9 +190,7 @@
             </ul>
           </div>
         } @else {
-          <div class="text-center py-12 text-sm text-ink-400">
-            No quartile data yet
-          </div>
+          <app-empty inline heading="No quartile data yet" />
         }
       </section>
 
@@ -229,12 +209,12 @@
         <div class="flex items-center justify-between mb-6">
           <h2 class="text-lg font-semibold text-ink-700">Export My Papers</h2>
           <button (click)="closeExportModal()"
-                  class="text-ink-400 hover:text-ink-700 text-2xl leading-none">×</button>
+                  class="text-ink-500 hover:text-ink-700 text-2xl leading-none">×</button>
         </div>
 
         <div class="mb-6">
           <div class="flex items-center justify-between mb-3">
-            <label class="text-xs uppercase tracking-wider text-ink-400">
+            <label class="text-xs uppercase tracking-wider text-ink-500">
               Years
             </label>
             <div class="flex gap-3 text-xs">
@@ -242,7 +222,7 @@
                       class="text-accent hover:text-accent-hover">
                 Select all
               </button>
-              <span class="text-ink-300">·</span>
+              <span class="text-ink-500">·</span>
               <button (click)="clearExportYears()"
                       class="text-ink-500 hover:text-ink-700">
                 Clear
@@ -250,7 +230,7 @@
             </div>
           </div>
           @if (availableExportYears().length === 0) {
-            <div class="text-sm text-ink-400">No publications to export</div>
+            <div class="text-sm text-ink-500">No publications to export</div>
           } @else {
             <div class="grid grid-cols-3 gap-2">
               @for (y of availableExportYears(); track y) {
@@ -265,7 +245,7 @@
         </div>
 
         <div class="mb-6">
-          <label class="text-xs uppercase tracking-wider text-ink-400 mb-3 block">
+          <label class="text-xs uppercase tracking-wider text-ink-500 mb-3 block">
             Format
           </label>
           <div class="flex gap-2">
@@ -276,9 +256,9 @@
             ]; track f.key) {
               <button type="button" (click)="exportFormat.set($any(f.key))"
                       class="flex-1 text-xs font-medium px-3 py-2.5 rounded-lg border transition-colors"
-                      [class.bg-ink-900]="exportFormat() === f.key"
+                      [class.bg-accent]="exportFormat() === f.key"
                       [class.text-white]="exportFormat() === f.key"
-                      [class.border-ink-900]="exportFormat() === f.key"
+                      [class.border-accent]="exportFormat() === f.key"
                       [class.border-ink-200]="exportFormat() !== f.key"
                       [class.text-ink-700]="exportFormat() !== f.key"
                       [class.hover:bg-ink-50]="exportFormat() !== f.key">
@@ -290,12 +270,12 @@
 
         <div class="flex justify-end gap-2">
           <button (click)="closeExportModal()"
-                  class="px-5 py-2.5 rounded-full text-sm font-medium text-ink-700 hover:bg-ink-100 transition-colors">
+                  class="btn btn-secondary">
             Cancel
           </button>
           <button (click)="triggerExport()"
                   [disabled]="exporting()"
-                  class="bg-ink-700 hover:bg-ink-900 text-white text-sm font-medium px-5 py-2.5 rounded-full transition-colors flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed">
+                  class="btn btn-primary">
             @if (exporting()) {
               <svg class="animate-spin w-4 h-4" fill="none" viewBox="0 0 24 24">
                 <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"
@@ -330,18 +310,18 @@
         <div class="flex items-center justify-between mb-4">
           <div>
             <h2 class="text-lg font-semibold text-ink-700">Classified Papers</h2>
-            <div class="text-xs text-ink-400 mt-0.5">
+            <div class="text-xs text-ink-500 mt-0.5">
               {{ classifiedTier() ? (classifiedTier() === 'Other' ? 'Unranked' : classifiedTier()) : 'All tiers' }}
             </div>
           </div>
           <button (click)="closeClassifiedModal()"
-                  class="text-ink-400 hover:text-ink-700 text-2xl leading-none">×</button>
+                  class="text-ink-500 hover:text-ink-700 text-2xl leading-none">×</button>
         </div>
 
         <div class="flex items-center gap-2 mb-4">
           <select [ngModel]="classifiedTier()"
                   (ngModelChange)="openClassifiedModal($event || undefined)"
-                  class="text-xs border border-ink-200 rounded-full px-3 py-1.5 text-ink-700">
+                  class="text-xs border border-ink-200 rounded-lg px-3 py-1.5 text-ink-700">
             <option [ngValue]="null">All tiers</option>
             <option value="Q1">Q1</option>
             <option value="Q2">Q2</option>
@@ -351,16 +331,16 @@
           </select>
           <input type="text" [(ngModel)]="classifiedSearch"
                  placeholder="Search title or journal…"
-                 class="flex-1 text-xs border border-ink-200 rounded-full px-3 py-1.5
-                        text-ink-700 placeholder:text-ink-400" />
-          <span class="text-xs text-ink-400 tabular-nums whitespace-nowrap">
+                 class="flex-1 text-xs border border-ink-200 rounded-lg px-3 py-1.5
+                        text-ink-700 placeholder:text-ink-500" />
+          <span class="text-xs text-ink-500 tabular-nums whitespace-nowrap">
             {{ filteredClassifiedPapers().length }} / {{ classifiedTierPapers().length }}
           </span>
         </div>
 
         <div class="overflow-y-auto flex-1 -mx-2 px-2">
           @if (filteredClassifiedPapers().length === 0) {
-            <div class="text-center py-16 text-sm text-ink-400">No papers match</div>
+            <app-empty inline heading="No papers match" />
           } @else {
             <ul class="divide-y divide-ink-100">
               @for (p of visibleClassifiedPapers(); track p.paper_id) {
@@ -372,25 +352,19 @@
                       <div class="text-xs text-ink-500 mt-1 flex items-center gap-2 flex-wrap">
                         <span>{{ p.pub_date_display || p.pub_year }}</span>
                         @if (p.journal_name) {
-                          <span class="text-ink-300">·</span>
+                          <span class="text-ink-500">·</span>
                           <span class="truncate">{{ p.journal_name }}</span>
                         }
                         @if (p.venue_type) {
-                          <span class="text-ink-300">·</span>
+                          <span class="text-ink-500">·</span>
                           <span>{{ p.venue_type }}</span>
                         }
                         <app-wos-badge [wos]="p.wos" />
                       </div>
                     </div>
                     <div class="flex flex-col items-end gap-1 flex-shrink-0">
-                      <span class="px-2 py-0.5 rounded text-[10px] font-medium"
-                            [class.bg-ink-900]="p.quartile === 'Q1'"
-                            [class.text-white]="p.quartile === 'Q1'"
-                            [class.bg-accent-light]="p.quartile !== 'Q1'"
-                            [class.text-accent]="p.quartile !== 'Q1'">
-                        {{ p.quartile || 'Unranked' }}
-                      </span>
-                      <span class="text-[10px] text-ink-400">{{ p.citations }} cites</span>
+                      <app-quartile-badge [quartile]="p.quartile || 'Unranked'" />
+                      <span class="text-xs text-ink-500">{{ p.citations }} cites</span>
                     </div>
                   </div>
                 </li>

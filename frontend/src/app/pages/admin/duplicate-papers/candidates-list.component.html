@@ -1,62 +1,48 @@
-<div class="max-w-6xl mx-auto">
-  <div class="mb-8 flex items-start justify-between flex-wrap gap-4">
-    <div>
-      <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Duplicate Paper Candidates</h1>
-      <p class="text-sm text-ink-500 mt-1">Review groups of papers the system believes are duplicates</p>
-    </div>
-    <div class="flex items-center gap-2 text-xs">
+<div class="page">
+  <app-page-header heading="Duplicate Paper Candidates" help="Review groups of papers the system believes are duplicates">
+      <a routerLink="/admin/duplicate-papers/approvals"
+         class="btn btn-secondary">
+        Approvals &rarr;
+      </a>
+  </app-page-header>
+
+  <div class="flex flex-wrap items-center gap-2 text-xs mb-6">
       <button (click)="setFilter('')"
-              [class.bg-ink-900]="confidenceFilter() === ''" [class.text-white]="confidenceFilter() === ''"
-              class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition">
+              [class.bg-accent]="confidenceFilter() === ''" [class.text-white]="confidenceFilter() === ''"
+              [class.text-ink-600]="confidenceFilter() !== ''"
+              class="px-3 py-1.5 rounded-lg border border-ink-200 transition">
         All
       </button>
       <button (click)="setFilter('high')"
-              [class.bg-ink-900]="confidenceFilter() === 'high'" [class.text-white]="confidenceFilter() === 'high'"
-              class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition">
+              [class.bg-accent]="confidenceFilter() === 'high'" [class.text-white]="confidenceFilter() === 'high'"
+              [class.text-ink-600]="confidenceFilter() !== 'high'"
+              class="px-3 py-1.5 rounded-lg border border-ink-200 transition">
         High confidence
       </button>
       <button (click)="setFilter('review')"
-              [class.bg-ink-900]="confidenceFilter() === 'review'" [class.text-white]="confidenceFilter() === 'review'"
-              class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition">
+              [class.bg-accent]="confidenceFilter() === 'review'" [class.text-white]="confidenceFilter() === 'review'"
+              [class.text-ink-600]="confidenceFilter() !== 'review'"
+              class="px-3 py-1.5 rounded-lg border border-ink-200 transition">
         Needs review
       </button>
-      <a routerLink="/admin/duplicate-papers/approvals"
-         class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition">
-        Approvals &rarr;
-      </a>
-    </div>
   </div>
 
   @if (loading()) {
-    <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
+    <app-loading />
   } @else if (loadFailed()) {
-    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
-      <h3 class="text-base font-medium text-ink-700 mb-1">Couldn't load duplicate candidates</h3>
-      <p class="text-sm text-ink-400 mb-4">
-        {{ loadError()?.message ?? 'Something went wrong talking to the server.' }}
-      </p>
-      <button (click)="load()"
-              class="px-4 py-2 rounded-lg bg-ink-900 text-white text-xs font-medium hover:bg-ink-700 transition">
-        Retry
-      </button>
-    </div>
+    <app-load-error [message]="loadError()?.message ?? 'Something went wrong talking to the server.'" (retry)="load()" />
   } @else if (groups().length === 0) {
-    <div class="bg-white rounded-2xl shadow-card p-12 text-center">
-      <div class="w-16 h-16 mx-auto rounded-full bg-ink-50 flex items-center justify-center mb-4">
-        <span class="text-2xl text-ink-300">○</span>
-      </div>
-      <h3 class="text-base font-medium text-ink-700 mb-1">No duplicate candidates found</h3>
-      <p class="text-sm text-ink-400">Nothing currently matches this filter</p>
+    <app-empty heading="No duplicate candidates found" text="Nothing currently matches this filter">
       <!-- Reachable if the underlying data shrank between page loads,
            landing this offset on an empty page -- never leave the user
            stuck with no way back. -->
       @if (hasPrevPage()) {
         <button (click)="prevPage()"
-                class="mt-4 px-4 py-2 rounded-lg border border-ink-200 text-ink-500 text-xs hover:bg-ink-50 transition">
+                class="btn btn-secondary mt-4">
           &larr; Previous page
         </button>
       }
-    </div>
+    </app-empty>
   } @else {
     <div class="space-y-3">
       @for (group of groups(); track group.group_id) {
@@ -69,7 +55,7 @@
                   [class.text-amber-700]="group.confidence === 'review'">
               {{ group.confidence === 'high' ? 'High confidence' : 'Needs review' }}
             </span>
-            <span class="text-xs text-ink-400">{{ matchReasons(group) }}</span>
+            <span class="text-xs text-ink-500">{{ matchReasons(group) }}</span>
           </div>
 
           <div class="text-sm text-ink-900 font-medium mb-1">
@@ -82,8 +68,7 @@
               <div class="flex items-center justify-between gap-3 text-sm bg-ink-50 rounded-lg px-4 py-2.5">
                 <span class="text-ink-600 truncate">{{ title(loser.title) }}</span>
                 <button (click)="reviewPair(group.kept.paper_id, loser.paper_id)"
-                        class="px-3 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
-                               hover:bg-ink-700 transition shrink-0">
+                        class="btn btn-primary shrink-0">
                   Review merge plan
                 </button>
               </div>
@@ -93,15 +78,15 @@
       }
     </div>
 
-    <div class="flex items-center justify-between mt-6 text-xs text-ink-400">
+    <div class="flex items-center justify-between mt-6 text-xs text-ink-500">
       <span>{{ pageLabel() }}</span>
       <div class="flex items-center gap-2">
         <button (click)="prevPage()" [disabled]="loading() || !hasPrevPage()"
-                class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition disabled:opacity-40 disabled:hover:bg-transparent">
+                class="btn btn-secondary">
           &larr; Previous
         </button>
         <button (click)="nextPage()" [disabled]="loading() || !hasNextPage()"
-                class="px-3 py-1.5 rounded-lg border border-ink-200 text-ink-500 hover:bg-ink-50 transition disabled:opacity-40 disabled:hover:bg-transparent">
+                class="btn btn-secondary">
           Next &rarr;
         </button>
       </div>

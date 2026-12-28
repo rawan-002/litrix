@@ -3,12 +3,14 @@ import { CommonModule } from '@angular/common';
 import { Router } from '@angular/router';
 import { NotificationsService, Notification } from '../../core/services/notifications.service';
 import { IconComponent } from '../../shared/icon/icon.component';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
 
 
 @Component({
   selector: 'app-notifications',
   standalone: true,
-  imports: [CommonModule, IconComponent],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, IconComponent],
   templateUrl: './notifications.component.html',
 })
 export class NotificationsComponent {
@@ -16,6 +18,7 @@ export class NotificationsComponent {
   private router = inject(Router);
 
   readonly loading = signal(true);
+  readonly loadFailed = signal(false);
   readonly filter = signal<'all' | 'unread'>('all');
 
   constructor() {
@@ -24,9 +27,10 @@ export class NotificationsComponent {
 
   load() {
     this.loading.set(true);
+    this.loadFailed.set(false);
     this.svc.load(this.filter() === 'unread').subscribe({
       next: () => this.loading.set(false),
-      error: () => this.loading.set(false),
+      error: () => { this.loadFailed.set(true); this.loading.set(false); },
     });
   }
 

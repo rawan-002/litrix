@@ -11,6 +11,37 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer components {
+  /* One content width. The narrow one, for forms and review lists, starts at
+     the same left edge. */
+  .page { @apply mx-auto w-full max-w-6xl; }
+  .page-narrow {
+    max-width: 56rem;
+    margin-left: max(0px, calc((100% - 72rem) / 2));
+  }
+
+  /* The public pages have no app frame around them, so they bring their own side padding. */
+  .page-public { @apply mx-auto w-full px-6; max-width: 75rem; }
+
+  /* One set of buttons. Add layout classes (margin, width) beside them only. */
+  .btn {
+    @apply inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-transparent px-4 py-1.5
+           whitespace-nowrap text-center text-sm font-medium transition-colors
+           disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-primary { @apply bg-accent text-white enabled:hover:bg-accent-hover; }
+  a.btn-primary:hover { @apply bg-accent-hover; }
+  .btn-secondary { @apply border-ink-300 bg-white text-ink-700 enabled:hover:bg-ink-100; }
+  a.btn-secondary:hover, label.btn-secondary:hover { @apply bg-ink-100; }
+  .btn-danger { @apply bg-red-700 text-white enabled:hover:bg-red-800; }
+
+  .notice-error { @apply rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800; }
+
+  /* A drawing with text keeps its size on a phone and scrolls, so that its text stays readable. */
+  .chart-scroll { @apply overflow-x-auto; }
+  .chart-scroll > svg { min-width: 500px; }
+}
+
 html, body {
   @apply bg-ink-100 text-ink-700 font-sans antialiased;
   margin: 0;
@@ -26,7 +57,6 @@ body {
 *:focus-visible {
   outline: 2px solid theme('colors.accent.DEFAULT');
   outline-offset: 2px;
-  border-radius: 4px;
 }
 
 

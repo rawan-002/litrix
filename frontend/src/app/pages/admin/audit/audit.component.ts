@@ -3,6 +3,8 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 
 interface LogEntry {
@@ -22,25 +24,27 @@ interface LogEntry {
 @Component({
   selector: 'app-audit',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, FormsModule],
   templateUrl: './audit.component.html',
 })
 export class AuditComponent {
   private http = inject(HttpClient);
   readonly logs = signal<LogEntry[]>([]);
   readonly loading = signal(true);
+  readonly loadFailed = signal(false);
   readonly actionFilter = signal('');
 
   constructor() { this.load(); }
 
   load() {
     this.loading.set(true);
+    this.loadFailed.set(false);
     const q = this.actionFilter() ? `?action=${this.actionFilter()}` : '';
     this.http.get<{ logs: LogEntry[] }>(
       `${environment.apiBaseUrl}/auth/audit-log/${q}`,
     ).subscribe({
       next: r => { this.logs.set(r.logs || []); this.loading.set(false); },
-      error: () => this.loading.set(false),
+      error: () => { this.loadFailed.set(true); this.loading.set(false); },
     });
   }
 

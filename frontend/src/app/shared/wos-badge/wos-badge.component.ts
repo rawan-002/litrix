@@ -19,7 +19,7 @@ export interface WosInfo {
       <a [href]="w.url" target="_blank" rel="noopener" (click)="$event.stopPropagation()"
          title="Open the Web of Science record"
          class="inline-flex items-center px-1.5 py-0.5 rounded border border-violet-200 bg-violet-50
-                text-violet-800 text-[10px] font-medium whitespace-nowrap
+                text-violet-800 text-xs font-medium whitespace-nowrap
                 hover:border-violet-400 transition-colors">Web of Science{{ w.indexes.length ? ' · ' + w.indexes.join(', ') : '' }}</a>
     }
   `,

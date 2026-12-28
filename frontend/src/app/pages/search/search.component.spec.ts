@@ -141,7 +141,7 @@ describe('SearchComponent tabs', () => {
     await type('person', { publications: 5, books: 0, researchers: 1 }, { papers: [paper(1)] });
     fixture.componentInstance.setTab('books');
     await settle();
-    expect(text()).toContain('Searching...');               // not the papers of the other tab
+    expect(text()).toContain('Loading…');                   // not the papers of the other tab
     expect(text()).not.toContain('Paper 1');
     answer({ publications: 5, books: 0, researchers: 1 });
     expect(fixture.componentInstance.activeTab()).toBe('books');

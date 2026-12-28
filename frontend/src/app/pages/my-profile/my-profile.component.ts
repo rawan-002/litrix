@@ -10,12 +10,13 @@ import { CommonModule } from '@angular/common';
 import { AuthService } from '../../core/services/auth.service';
 import { ResearcherProfileComponent } from
   '../../components/researcher-profile/researcher-profile.component';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
 
 
 @Component({
   selector: 'app-my-profile',
   standalone: true,
-  imports: [CommonModule, ResearcherProfileComponent],
+  imports: [PageHeaderComponent, CommonModule, ResearcherProfileComponent],
   templateUrl: './my-profile.component.html',
 })
 export class MyProfileComponent {

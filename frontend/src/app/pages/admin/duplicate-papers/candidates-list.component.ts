@@ -7,11 +7,13 @@ import { CandidateGroup } from './duplicate-papers.models';
 import { keepReasonText, matchReasonText } from './duplicate-papers-text.util';
 import { latexToText } from '../../../shared/utils/latex-text';
 import { FriendlyApiError, friendlyApiError } from './duplicate-papers-error.util';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 @Component({
   selector: 'app-candidates-list',
   standalone: true,
-  imports: [CommonModule, RouterLink],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, RouterLink],
   templateUrl: './candidates-list.component.html',
 })
 export class CandidatesListComponent {

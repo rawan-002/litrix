@@ -1,17 +1,8 @@
 
-<main class="max-w-6xl mx-auto">
+<main class="page">
 
   @if (loading()) {
-    <app-server-wait class="block mb-6" />
-    <div aria-hidden="true" class="animate-pulse">
-      <div class="h-8 w-40 bg-ink-100 rounded mb-8"></div>
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6">
-        @for (i of [1, 2, 3]; track i) { <div class="h-36 bg-ink-100 rounded-apple"></div> }
-      </div>
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        @for (i of [1, 2, 3, 4]; track i) { <div class="h-64 bg-ink-100 rounded-apple"></div> }
-      </div>
-    </div>
+    <app-loading kind="cards" />
   }
 
   @if (error()) {
@@ -21,17 +12,7 @@
   @if (data(); as d) {
 
 
-    <header class="mb-8 flex items-start justify-between gap-4 flex-wrap">
-      <div>
-        <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">
-          Litrix
-        </h1>
-        <p class="text-sm text-ink-500 mt-1">
-          {{ collegeName }} · Research Analytics
-        </p>
-      </div>
-
-      <div class="flex items-center gap-3 flex-wrap">
+    <app-page-header heading="Litrix" [help]="collegeName + ' · Research Analytics'">
 
         <!-- Updating spinner - only while re-fetching, so the page never blanks. -->
         @if (refreshing()) {
@@ -46,9 +27,9 @@
              (change) + [selected] to dodge the ngModel/ngValue coercion gotcha. -->
         @if (!isHoD()) {
           <select (change)="setDepartment($any($event.target).value)"
-                  class="px-4 py-2 rounded-full bg-white border border-ink-200
-                         text-sm font-medium text-ink-700 outline-none
-                         hover:border-ink-300 cursor-pointer min-w-[200px]">
+                  aria-label="Department"
+                  class="h-10 px-3 rounded-lg bg-white border border-ink-300 max-w-full
+                         text-sm font-medium text-ink-700 cursor-pointer min-w-[200px]">
             <option value="all" [selected]="selectedDeptId() == null">
               All Departments
             </option>
@@ -61,7 +42,7 @@
           </select>
         } @else if (d.departments?.length) {
           <!-- HoD: their dept as a static label -->
-          <span class="px-4 py-2 rounded-full bg-ink-50 border border-ink-200
+          <span class="min-h-10 px-3 py-2 rounded-lg bg-ink-50 border border-ink-200
                        text-sm font-medium text-ink-700 min-w-[200px]
                        text-center">
             {{ d.departments[0].department_name }}
@@ -72,10 +53,7 @@
              popover so an inside click doesn't trip the document-level close. -->
         <div class="relative">
           <button (click)="toggleYearMenu(); $event.stopPropagation()"
-                  class="px-4 py-2 rounded-full bg-white border border-ink-200
-                         text-sm font-medium text-ink-700 outline-none
-                         hover:border-ink-300 cursor-pointer min-w-[140px]
-                         flex items-center justify-between gap-2">
+                  class="btn btn-secondary">
             <span>Years: {{ yearsLabel() }}</span>
             <svg class="w-3.5 h-3.5 text-ink-400 transition-transform"
                  [class.rotate-180]="yearMenuOpen()"
@@ -140,7 +118,7 @@
 
         <!-- Al-Baha filter now lives as one global toggle in the top bar. -->
         <button (click)="openExportModal()"
-                class="bg-ink-700 hover:bg-ink-900 text-white text-sm font-medium px-5 py-2.5 rounded-full transition-colors flex items-center gap-2 shadow-card">
+                class="btn btn-primary">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
             <polyline points="7 10 12 15 17 10"/>
@@ -148,31 +126,30 @@
           </svg>
           Export
         </button>
-      </div>
-    </header>
+    </app-page-header>
 
     <!-- KPI cards - values reflect the active department filter. -->
     <section class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6">
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Researchers</div>
+        <div class="text-ink-500 text-xs uppercase tracking-wider mb-2">Researchers</div>
         <div class="text-5xl font-semibold text-ink-700">{{ fmt(filteredTotals().researchers) }}</div>
-        <div class="text-ink-400 text-sm mt-2" title="Publication data was fetched from Google Scholar, ORCID or OpenAlex at least once">{{ fmt(filteredTotals().active_researchers) }} synced at least once</div>
+        <div class="text-ink-500 text-sm mt-2" title="Publication data was fetched from Google Scholar, ORCID or OpenAlex at least once">{{ fmt(filteredTotals().active_researchers) }} synced at least once</div>
       </div>
 
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Publications <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
+        <div class="text-ink-500 text-xs uppercase tracking-wider mb-2">Publications <span class="text-ink-500 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
         <div class="text-5xl font-semibold text-ink-700">{{ fmt(filteredTotals().papers) }}</div>
-        <div class="text-ink-400 text-sm mt-2">
+        <div class="text-ink-500 text-sm mt-2">
           {{ fmt(filteredTotals().q1_papers) }} in Q1 journals
-          <span class="text-ink-400">· {{ albahaOnly() ? 'confirmed Al-Baha' : 'any affiliation' }}</span>
+          <span class="text-ink-500">· {{ albahaOnly() ? 'confirmed Al-Baha' : 'any affiliation' }}</span>
         </div>
       </div>
 
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Citations <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
+        <div class="text-ink-500 text-xs uppercase tracking-wider mb-2">Citations <span class="text-ink-500 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
         <div class="text-5xl font-semibold text-accent">{{ fmt(filteredTotals().citations) }}</div>
-        <div class="text-ink-400 text-sm mt-2">Received in these years, by papers of any year</div>
-        <div class="text-ink-400 text-sm">avg h-index: {{ filteredTotals().avg_h_index | number:'1.1-1' }}</div>
+        <div class="text-ink-500 text-sm mt-2">Received in these years, by papers of any year</div>
+        <div class="text-ink-500 text-sm">avg h-index: {{ filteredTotals().avg_h_index | number:'1.1-1' }}</div>
       </div>
 
     </section>
@@ -180,13 +157,13 @@
     <!-- Index cards. A paper can be in both, so the two numbers are never added together. -->
     <section class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
       <div class="bg-white rounded-apple shadow-card p-6" title="Journal papers with a SCImago quartile">
-        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">SCImago Ranked <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
+        <div class="text-ink-500 text-xs uppercase tracking-wider mb-2">SCImago Ranked <span class="text-ink-500 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
         <div class="text-5xl font-semibold text-ink-700">{{ fmt(scimagoRanked().total) }}</div>
         <app-quartile-breakdown class="block mt-2" [counts]="scimagoRanked().quartiles" />
       </div>
 
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="text-ink-400 text-xs uppercase tracking-wider mb-2">Web of Science <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
+        <div class="text-ink-500 text-xs uppercase tracking-wider mb-2">Web of Science <span class="text-ink-500 font-normal normal-case tracking-normal">{{ windowYears() }}</span></div>
         <div class="text-5xl font-semibold text-ink-700">{{ fmt(filteredTotals().isi_papers) }}</div>
         <app-wos-breakdown class="block mt-2" [counts]="filteredTotals().wos_breakdown" />
       </div>
@@ -205,29 +182,29 @@
           <div class="text-amber-800">
             <span class="font-semibold">{{ fmt(filteredTotals().pending_review ?? 0) }}</span>
             publications pending affiliation verification
-            <span class="text-amber-600">not included in the confirmed totals above.</span>
+            <span class="text-amber-700">not included in the confirmed totals above.</span>
           </div>
         </div>
       </section>
     }
 
-    <!-- Analytics charts. The 4th cell flips between Top Departments (on "All")
+    <!-- Analytics charts. The last card flips between Top Departments (on "All")
          and a single-department summary otherwise. -->
     <section class="grid grid-cols-1 lg:grid-cols-2 gap-5 mb-12">
 
       <!-- Publications per Year - hover-only (clicks disabled per UX request). -->
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="flex items-baseline justify-between mb-4">
+        <div class="flex items-baseline justify-between gap-3 mb-4">
           <h2 class="text-sm font-semibold text-ink-700">Publications per Year</h2>
-          <div class="text-[10px] text-ink-400">papers published each year</div>
+          <div class="text-xs text-ink-500">papers published each year</div>
         </div>
         @if (chartPublications(); as c) {
-          <svg [attr.viewBox]="'0 0 ' + c.W + ' ' + c.H"
+          <div (chartWidth)="pubWidth.set($event)"><svg [attr.viewBox]="'0 0 ' + c.W + ' ' + c.H"
                class="w-full h-auto select-none" preserveAspectRatio="xMidYMid meet"
                (mouseleave)="setHoveredPub(null)">
             @for (yl of c.yLabels; track yl.v) {
               <text [attr.x]="c.padding.left - 8" [attr.y]="yl.y + 4"
-                    text-anchor="end" class="text-[10px] fill-ink-400">
+                    text-anchor="end" class="text-[11px] fill-ink-500">
                 {{ yl.v }}
               </text>
               <line [attr.x1]="c.padding.left" [attr.x2]="c.W - c.padding.right"
@@ -239,20 +216,20 @@
                 <rect [attr.x]="b.x" [attr.y]="b.y"
                       [attr.width]="b.w" [attr.height]="b.h"
                       rx="3"
-                      [attr.fill]="hoveredPub()?.year === +b.label ? '#0071e3' : '#1c1917'"
+                      fill="#1c1917" [class.fill-accent]="hoveredPub()?.year === +b.label"
                       class="transition-all"
                       [attr.opacity]="hoveredPub()?.year === +b.label ? 1 : 0.85" />
                 <text [attr.x]="b.x + b.w / 2"
                       [attr.y]="c.H - c.padding.bottom + 16"
                       text-anchor="middle"
-                      class="text-[10px] fill-ink-500">
+                      class="text-[11px] fill-ink-500">
                   {{ b.label }}
                 </text>
                 @if (b.h > 18) {
                   <text [attr.x]="b.x + b.w / 2"
                         [attr.y]="b.y + 12"
                         text-anchor="middle"
-                        class="text-[10px] fill-white font-medium pointer-events-none">
+                        class="text-[11px] fill-white font-medium pointer-events-none">
                     {{ b.value }}
                   </text>
                 }
@@ -262,41 +239,41 @@
               <g [attr.transform]="'translate(' + h.x + ',' + (h.y - 10) + ')'"
                  class="pointer-events-none">
                 <rect x="-32" y="-22" width="64" height="22" rx="4"
-                      fill="#0071e3" />
+                      class="fill-accent" />
                 <text text-anchor="middle" y="-7"
-                      class="text-[10px] fill-white font-semibold">
+                      class="text-[11px] fill-white font-semibold">
                   {{ h.year }} · {{ h.value }}
                 </text>
               </g>
             }
-          </svg>
+          </svg></div>
         } @else {
-          <div class="text-center py-12 text-sm text-ink-400">No publication data</div>
+          <app-empty inline heading="No publication data" />
         }
       </div>
 
       <!-- Citations over Time -->
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="flex items-baseline justify-between mb-4">
+        <div class="flex items-baseline justify-between gap-3 mb-4">
           <h2 class="text-sm font-semibold text-ink-700">Citations over Time</h2>
-          <div class="text-[10px] text-ink-400">citations received each year</div>
+          <div class="text-xs text-ink-500">citations received each year</div>
         </div>
         <app-citations-chart [series]="citationSeries()" [height]="200" />
       </div>
 
       <!-- Quartile & Indexing donut -->
       <div class="bg-white rounded-apple shadow-card p-6">
-        <div class="flex items-baseline justify-between mb-4">
-          <h2 class="text-sm font-semibold text-ink-700">Quartile & Indexing <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
+        <div class="flex items-baseline justify-between gap-3 mb-4">
+          <h2 class="text-sm font-semibold text-ink-700">Quartile & Indexing <span class="text-ink-500 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
           <button type="button" (click)="openClassifiedModal()"
-                  class="text-[10px] text-accent hover:underline">
+                  class="text-xs text-accent hover:underline">
             view all papers
           </button>
         </div>
         @if (chartQuartile(); as q) {
-          <div class="flex items-center gap-6"
+          <div class="flex flex-wrap items-center gap-6"
                (mouseleave)="hoveredQuartile.set(null)">
-            <svg viewBox="-80 -80 160 160" class="w-44 h-44 -rotate-90 select-none">
+            <svg viewBox="-80 -80 160 160" class="w-44 h-44 shrink-0 -rotate-90 select-none">
               <circle r="56" cx="0" cy="0" fill="none"
                       stroke="#f5f5f4" stroke-width="20" />
               @for (s of q.slices; track s.label) {
@@ -319,7 +296,7 @@
                         {{ s.value }}
                       </text>
                       <text x="0" y="14" text-anchor="middle"
-                            class="text-[9px] fill-ink-500 uppercase tracking-widest">
+                            class="text-[11px] fill-ink-500 uppercase tracking-widest">
                         {{ s.label }}
                       </text>
                     }
@@ -330,7 +307,7 @@
                     {{ q.total }}
                   </text>
                   <text x="0" y="14" text-anchor="middle"
-                        class="text-[9px] fill-ink-500 uppercase tracking-widest">
+                        class="text-[11px] fill-ink-500 uppercase tracking-widest">
                     Papers
                   </text>
                 }
@@ -356,23 +333,91 @@
                   </div>
                   <div class="text-ink-500 tabular-nums">
                     {{ s.value }}
-                    <span class="text-ink-400 ml-1">({{ (s.pct * 100).toFixed(0) }}%)</span>
+                    <span class="text-ink-500 ml-1">({{ (s.pct * 100).toFixed(0) }}%)</span>
                   </div>
                 </li>
               }
             </ul>
           </div>
         } @else {
-          <div class="text-center py-12 text-sm text-ink-400">No data</div>
+          <app-empty inline heading="No data" />
         }
       </div>
 
-      <!-- Top Departments (when All) or a single-department summary -->
+      <!-- Publications by Venue Type -->
       <div class="bg-white rounded-apple shadow-card p-6">
+        <div class="flex items-baseline justify-between gap-3 mb-4">
+          <h2 class="text-sm font-semibold text-ink-700">Publications by Venue Type <span class="text-ink-500 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
+          <button type="button" (click)="openVenueModal()"
+                  class="text-xs text-accent hover:underline">
+            view all papers
+          </button>
+        </div>
+        @if (chartVenue(); as v) {
+          <div class="flex flex-wrap items-center gap-6"
+               (mouseleave)="hoveredVenue.set(null)">
+            <svg viewBox="-80 -80 160 160" class="w-44 h-44 shrink-0 -rotate-90 select-none">
+              <circle r="56" cx="0" cy="0" fill="none" stroke="#f5f5f4" stroke-width="20" />
+              @for (s of v.slices; track s.label) {
+                <circle r="56" cx="0" cy="0" fill="none"
+                        [attr.stroke]="s.color"
+                        [attr.stroke-width]="hoveredVenue() === s.label ? 26 : 20"
+                        stroke-linecap="butt"
+                        class="cursor-pointer transition-all"
+                        [attr.stroke-dasharray]="s.dashLength + ' ' + (v.circumference - s.dashLength)"
+                        [attr.stroke-dashoffset]="s.dashOffset"
+                        (mouseenter)="hoveredVenue.set(s.label)"
+                        (click)="openVenueModal(s.venue)" />
+              }
+              <g class="rotate-90 pointer-events-none">
+                @if (hoveredVenue(); as hl) {
+                  @for (s of v.slices; track s.label) {
+                    @if (s.label === hl) {
+                      <text x="0" y="-3" text-anchor="middle" class="text-[18px] fill-ink-900 font-bold">{{ s.value }}</text>
+                      <text x="0" y="14" text-anchor="middle" class="text-[11px] fill-ink-500 uppercase tracking-widest">{{ s.label }}</text>
+                    }
+                  }
+                } @else {
+                  <text x="0" y="-3" text-anchor="middle" class="text-[20px] fill-ink-900 font-bold">{{ v.total }}</text>
+                  <text x="0" y="14" text-anchor="middle" class="text-[11px] fill-ink-500 uppercase tracking-widest">Papers</text>
+                }
+              </g>
+            </svg>
+            <ul class="flex-1 space-y-2">
+              @for (s of v.slices; track s.label) {
+                <li class="flex items-center justify-between text-xs px-2 py-1 rounded cursor-pointer transition-colors"
+                    [class.bg-accent-light]="hoveredVenue() === s.label"
+                    (mouseenter)="hoveredVenue.set(s.label)"
+                    (mouseleave)="hoveredVenue.set(null)"
+                    (click)="openVenueModal(s.venue)">
+                  <div class="flex items-center gap-2">
+                    <span class="w-2.5 h-2.5 rounded-full inline-block transition-transform"
+                          [class.scale-150]="hoveredVenue() === s.label"
+                          [style.background]="s.color"></span>
+                    <span class="font-medium transition-colors"
+                          [class.text-accent]="hoveredVenue() === s.label"
+                          [class.text-ink-700]="hoveredVenue() !== s.label">{{ s.label }}</span>
+                  </div>
+                  <div class="text-ink-500 tabular-nums">
+                    {{ s.value }}
+                    <span class="text-ink-500 ml-1">({{ (s.pct * 100).toFixed(0) }}%)</span>
+                  </div>
+                </li>
+              }
+            </ul>
+          </div>
+        } @else {
+          <app-empty inline heading="No data" />
+        }
+      </div>
+
+      <!-- Top Departments (when All) or a single-department summary: the
+           last card has the whole row -->
+      <div class="bg-white rounded-apple shadow-card p-6 lg:col-span-2">
         @if (selectedDeptId() == null) {
-          <div class="flex items-baseline justify-between mb-4">
+          <div class="flex items-baseline justify-between gap-3 mb-4">
             <h2 class="text-sm font-semibold text-ink-700">Top Departments</h2>
-            <div class="text-[10px] text-ink-400">publications, {{ chartYears() }}</div>
+            <div class="text-xs text-ink-500">publications, {{ chartYears() }}</div>
           </div>
           @if (chartDepartments(); as bars) {
             <ul class="space-y-2.5">
@@ -404,14 +449,14 @@
               }
             </ul>
           } @else {
-            <div class="text-center py-12 text-sm text-ink-400">No departments</div>
+            <app-empty inline heading="No departments" />
           }
         } @else {
           <!-- Single-department focus -->
-          <div class="flex items-baseline justify-between mb-4">
-            <h2 class="text-sm font-semibold text-ink-700">Department Focus <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
+          <div class="flex items-baseline justify-between gap-3 mb-4">
+            <h2 class="text-sm font-semibold text-ink-700">Department Focus <span class="text-ink-500 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
             <button (click)="setDepartment('all')"
-                    class="text-[11px] text-accent hover:text-accent-hover font-medium">
+                    class="text-xs text-accent hover:text-accent-hover font-medium">
               ← Show all
             </button>
           </div>
@@ -419,31 +464,31 @@
             <div class="text-base font-semibold text-ink-900 mb-3">
               {{ dept.department_name }}
             </div>
-            <div class="grid grid-cols-2 gap-3">
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div class="rounded-xl bg-ink-50 p-3">
-                <div class="text-[10px] uppercase tracking-widest text-ink-500">Q1 Papers</div>
+                <div class="text-xs uppercase tracking-widest text-ink-500">Q1 Papers</div>
                 <div class="text-2xl font-bold text-ink-900 mt-0.5">
                   {{ fmt(dept.total_q1_papers) }}
                 </div>
               </div>
               <div class="rounded-xl bg-ink-50 p-3" title="Journal papers with a SCImago quartile">
-                <div class="text-[10px] uppercase tracking-widest text-ink-500">SCImago Ranked</div>
+                <div class="text-xs uppercase tracking-widest text-ink-500">SCImago Ranked</div>
                 <div class="text-2xl font-bold text-ink-900 mt-0.5">
                   {{ fmt(scimagoRanked().total) }}
                 </div>
                 <app-quartile-breakdown [counts]="scimagoRanked().quartiles" />
               </div>
               <div class="rounded-xl bg-ink-50 p-3">
-                <div class="text-[10px] uppercase tracking-widest text-ink-500">Web of Science</div>
+                <div class="text-xs uppercase tracking-widest text-ink-500">Web of Science</div>
                 <div class="text-2xl font-bold text-ink-900 mt-0.5">
                   {{ fmt(dept.total_isi_papers) }}
                 </div>
                 <app-wos-breakdown [counts]="dept.wos_breakdown" />
               </div>
               <div class="rounded-xl bg-ink-50 p-3">
-                <div class="text-[10px] uppercase tracking-widest text-ink-500" title="Publication data was fetched from Google Scholar, ORCID or OpenAlex at least once">Synced at least once</div>
+                <div class="text-xs uppercase tracking-widest text-ink-500" title="Publication data was fetched from Google Scholar, ORCID or OpenAlex at least once">Synced at least once</div>
                 <div class="text-2xl font-bold text-ink-900 mt-0.5">
-                  {{ fmt(dept.active_researchers) }}<span class="text-sm text-ink-400">/{{ fmt(dept.total_researchers) }}</span>
+                  {{ fmt(dept.active_researchers) }}<span class="text-sm text-ink-500">/{{ fmt(dept.total_researchers) }}</span>
                 </div>
               </div>
             </div>
@@ -452,93 +497,23 @@
       </div>
     </section>
 
-
-    <!-- Publications by Venue Type -->
-    <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
-      <div class="bg-white rounded-apple shadow-card p-6">
-      <div class="flex items-baseline justify-between mb-4">
-        <h2 class="text-sm font-semibold text-ink-700">Publications by Venue Type <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
-        <button type="button" (click)="openVenueModal()"
-                class="text-[10px] text-accent hover:underline">
-          view all papers
-        </button>
-      </div>
-      @if (chartVenue(); as v) {
-        <div class="flex items-center gap-6"
-             (mouseleave)="hoveredVenue.set(null)">
-          <svg viewBox="-80 -80 160 160" class="w-44 h-44 -rotate-90 select-none">
-            <circle r="56" cx="0" cy="0" fill="none" stroke="#f5f5f4" stroke-width="20" />
-            @for (s of v.slices; track s.label) {
-              <circle r="56" cx="0" cy="0" fill="none"
-                      [attr.stroke]="s.color"
-                      [attr.stroke-width]="hoveredVenue() === s.label ? 26 : 20"
-                      stroke-linecap="butt"
-                      class="cursor-pointer transition-all"
-                      [attr.stroke-dasharray]="s.dashLength + ' ' + (v.circumference - s.dashLength)"
-                      [attr.stroke-dashoffset]="s.dashOffset"
-                      (mouseenter)="hoveredVenue.set(s.label)"
-                      (click)="openVenueModal(s.venue)" />
-            }
-            <g class="rotate-90 pointer-events-none">
-              @if (hoveredVenue(); as hl) {
-                @for (s of v.slices; track s.label) {
-                  @if (s.label === hl) {
-                    <text x="0" y="-3" text-anchor="middle" class="text-[18px] fill-ink-900 font-bold">{{ s.value }}</text>
-                    <text x="0" y="14" text-anchor="middle" class="text-[9px] fill-ink-500 uppercase tracking-widest">{{ s.label }}</text>
-                  }
-                }
-              } @else {
-                <text x="0" y="-3" text-anchor="middle" class="text-[20px] fill-ink-900 font-bold">{{ v.total }}</text>
-                <text x="0" y="14" text-anchor="middle" class="text-[9px] fill-ink-500 uppercase tracking-widest">Papers</text>
-              }
-            </g>
-          </svg>
-          <ul class="flex-1 space-y-2">
-            @for (s of v.slices; track s.label) {
-              <li class="flex items-center justify-between text-xs px-2 py-1 rounded cursor-pointer transition-colors"
-                  [class.bg-accent-light]="hoveredVenue() === s.label"
-                  (mouseenter)="hoveredVenue.set(s.label)"
-                  (mouseleave)="hoveredVenue.set(null)"
-                  (click)="openVenueModal(s.venue)">
-                <div class="flex items-center gap-2">
-                  <span class="w-2.5 h-2.5 rounded-full inline-block transition-transform"
-                        [class.scale-150]="hoveredVenue() === s.label"
-                        [style.background]="s.color"></span>
-                  <span class="font-medium transition-colors"
-                        [class.text-accent]="hoveredVenue() === s.label"
-                        [class.text-ink-700]="hoveredVenue() !== s.label">{{ s.label }}</span>
-                </div>
-                <div class="text-ink-500 tabular-nums">
-                  {{ s.value }}
-                  <span class="text-ink-400 ml-1">({{ (s.pct * 100).toFixed(0) }}%)</span>
-                </div>
-              </li>
-            }
-          </ul>
-        </div>
-      } @else {
-        <div class="text-center py-12 text-sm text-ink-400">No data</div>
-      }
-      </div>
-    </div>
-
     <!-- Department Research Statistics -->
     @if (!isHoD()) {
       <section class="bg-white rounded-apple shadow-card p-6 mb-8">
       <h2 class="text-lg font-semibold text-ink-700">
-        Department Research Statistics <span class="text-ink-400 font-normal normal-case tracking-normal">{{ chartYears() }}</span>
+        Department Research Statistics <span class="text-ink-500 font-normal normal-case tracking-normal">{{ chartYears() }}</span>
       </h2>
       <p class="text-xs text-ink-500 mt-1 mb-6">
         Citations are those received in each year. A paper shared by two departments counts in both.
       </p>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
         @for (dept of visibleDepartments(); track dept.department_id) {
-          <div class="border border-ink-200 rounded-lg p-5">
+          <div class="border border-ink-200 rounded-lg p-5" [class.md:col-span-2]="$last && $even">
             <div class="flex items-baseline justify-between mb-3">
               <h3 class="text-base font-semibold text-ink-900">
                 {{ dept.department_name }}
               </h3>
-              <div class="text-xs text-ink-400">
+              <div class="text-xs text-ink-500">
                 {{ dept.total_researchers }} Total ·
                 {{ dept.active_researchers }} synced at least once
               </div>
@@ -546,7 +521,7 @@
             @if (dept.by_year && dept.by_year.length > 0) {
               <table class="w-full text-sm">
                 <thead>
-                  <tr class="text-ink-400 text-xs uppercase tracking-wide border-b border-ink-100">
+                  <tr class="text-ink-500 text-xs uppercase tracking-wide border-b border-ink-100">
                     <th class="text-left py-2">Year</th>
                     <th class="text-right py-2">Publications</th>
                     <th class="text-right py-2">Citations</th>
@@ -568,7 +543,7 @@
                 </tbody>
               </table>
             } @else {
-              <div class="text-xs text-ink-400 italic">
+              <div class="text-xs text-ink-500 italic">
                 No publications data for this department in the selected window.
               </div>
             }
@@ -581,7 +556,7 @@
     <!-- Top Researchers -->
     @if (!isHoD()) {
       <section class="bg-white rounded-apple shadow-card p-6 mb-12">
-      <h2 class="text-lg font-semibold text-ink-700 mb-4">Top Researchers <span class="text-ink-400 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
+      <h2 class="text-lg font-semibold text-ink-700 mb-4">Top Researchers <span class="text-ink-500 font-normal normal-case tracking-normal">{{ windowYears() }}</span></h2>
       <ol class="divide-y divide-ink-200">
         @for (r of visibleTopResearchers(); track r.user_id) {
           <li class="flex items-center justify-between py-3">
@@ -589,14 +564,14 @@
               <div class="text-sm font-medium text-ink-700 truncate" dir="auto">
                 {{ primaryName(r) }}
               </div>
-              <div class="text-xs text-ink-400 mt-1">
+              <div class="text-xs text-ink-500 mt-1">
                 {{ r.department_name }}
                 @if (r.h_index) { · h-index {{ r.h_index }} }
               </div>
             </div>
             <div class="text-sm font-medium text-ink-700 ml-4">
               {{ fmt(r.total_papers) }}
-              <span class="text-ink-400 font-normal">papers</span>
+              <span class="text-ink-500 font-normal">papers</span>
             </div>
           </li>
         }
@@ -610,9 +585,9 @@
       <div class="flex items-center justify-between mb-6">
         <h2 class="text-lg font-semibold text-ink-700">Yearly Department Breakdown</h2>
         <select (change)="loadYear(+$any($event.target).value)"
-                class="px-4 py-2 rounded-full bg-white border border-ink-200
-                       text-sm font-medium text-ink-700 outline-none
-                       hover:border-ink-300 cursor-pointer min-w-[120px]">
+                aria-label="Year"
+                class="h-10 px-3 rounded-lg bg-white border border-ink-300
+                       text-sm font-medium text-ink-700 cursor-pointer min-w-[120px]">
           @for (y of availableYears; track y) {
             <option [value]="y" [selected]="selectedYear() === y">{{ y }}</option>
           }
@@ -620,7 +595,7 @@
       </div>
 
       @if (yearlyLoading()) {
-        <div class="text-ink-400 text-sm py-8 text-center">Loading {{ selectedYear() }}…</div>
+        <app-loading kind="inline" />
       }
 
       @if (yearlyFailed()) {
@@ -629,7 +604,7 @@
 
       @if (!yearlyLoading() && yearlyData(); as yd) {
         @if (visibleYearlyDepartments().length === 0) {
-          <div class="text-ink-400 text-sm py-8 text-center">No publications recorded for {{ yd.year }}.</div>
+          <div class="text-ink-500 text-sm py-8 text-center">No publications recorded for {{ yd.year }}.</div>
         } @else {
           <ul class="divide-y divide-ink-200">
             @for (dept of visibleYearlyDepartments(); track dept.department_id) {
@@ -638,7 +613,7 @@
                         class="w-full flex items-center justify-between py-4 text-start hover:bg-ink-50 transition-colors px-2 -mx-2 rounded">
                   <div class="flex-1 min-w-0">
                     <div class="text-sm font-medium text-ink-700">{{ dept.department_name }}</div>
-                    <div class="text-xs text-ink-400 mt-1 flex gap-3">
+                    <div class="text-xs text-ink-500 mt-1 flex gap-3">
                       <span>{{ dept.journal_papers }} Journal</span><span>·</span>
                       <span>{{ dept.conference_papers }} Conference</span><span>·</span>
                       @if (dept.book_papers > 0) {
@@ -651,7 +626,7 @@
                     </div>
                   </div>
                   <div class="text-2xl font-semibold text-ink-700 ml-4">{{ fmt(dept.total_papers) }}</div>
-                  <span class="ml-3 text-ink-400 text-xs">
+                  <span class="ml-3 text-ink-500 text-xs">
                     {{ expandedDeptId() === dept.department_id ? '▼' : '▶' }}
                   </span>
                 </button>
@@ -659,11 +634,11 @@
                 @if (expandedDeptId() === dept.department_id) {
                   <div class="bg-ink-50 rounded-apple p-4 mb-3 space-y-6">
                     <div>
-                      <h3 class="text-xs uppercase tracking-wider text-ink-400 mb-3">
+                      <h3 class="text-xs uppercase tracking-wider text-ink-500 mb-3">
                         Journals ({{ dept.journal_papers }})
                       </h3>
                       @if (papersFor(dept.department_id, 'Journal').length === 0) {
-                        <div class="text-xs text-ink-400 italic">No journal papers.</div>
+                        <div class="text-xs text-ink-500 italic">No journal papers.</div>
                       } @else {
                         <ul class="space-y-3">
                           @for (p of papersForLimited(dept.department_id, 'Journal'); track p.paper_id) {
@@ -676,12 +651,12 @@
                               } @else if (p.authors_ar) {
                                 <div class="text-xs text-ink-500 mt-1" dir="rtl">{{ p.authors_ar }}</div>
                               }
-                              <div class="text-xs text-ink-400 mt-2 flex items-center flex-wrap gap-2">
+                              <div class="text-xs text-ink-500 mt-2 flex items-center flex-wrap gap-2">
                                 <span>{{ p.journal_name || '-' }}</span>
                                 @if (p.pub_date_display) { <span>{{ p.pub_date_display }}</span> }
                                 <app-wos-badge [wos]="p.wos" />
                                 @if (p.quartile) {
-                                  <span class="px-2 py-0.5 bg-accent-light text-accent rounded text-[10px] font-medium">{{ p.quartile }}</span>
+                                  <app-quartile-badge [quartile]="p.quartile" />
                                 }
                                 <span class="ml-auto text-ink-500">{{ fmt(p.citations) }} citations</span>
                               </div>
@@ -691,7 +666,7 @@
                         @if (hasMore(dept.department_id, 'Journal')) {
                           <div class="text-center mt-3">
                             <button (click)="loadMore(dept.department_id, 'Journal')"
-                                    class="text-xs text-accent hover:text-accent-hover font-medium px-4 py-2 rounded-full hover:bg-accent-light transition-colors">
+                                    class="btn btn-secondary">
                               Load More
                               ({{ papersFor(dept.department_id, 'Journal').length - visibleCount(dept.department_id, 'Journal') }} remaining)
                             </button>
@@ -701,11 +676,11 @@
                     </div>
 
                     <div>
-                      <h3 class="text-xs uppercase tracking-wider text-ink-400 mb-3">
+                      <h3 class="text-xs uppercase tracking-wider text-ink-500 mb-3">
                         Conferences ({{ dept.conference_papers }})
                       </h3>
                       @if (papersFor(dept.department_id, 'Conference').length === 0) {
-                        <div class="text-xs text-ink-400 italic">No conference papers.</div>
+                        <div class="text-xs text-ink-500 italic">No conference papers.</div>
                       } @else {
                         <ul class="space-y-3">
                           @for (p of papersForLimited(dept.department_id, 'Conference'); track p.paper_id) {
@@ -718,7 +693,7 @@
                               } @else if (p.authors_ar) {
                                 <div class="text-xs text-ink-500 mt-1" dir="rtl">{{ p.authors_ar }}</div>
                               }
-                              <div class="text-xs text-ink-400 mt-2 flex items-center flex-wrap gap-2">
+                              <div class="text-xs text-ink-500 mt-2 flex items-center flex-wrap gap-2">
                                 <span>{{ p.journal_name || '-' }}</span>
                                 @if (p.pub_date_display) { <span>{{ p.pub_date_display }}</span> }
                                 <app-wos-badge [wos]="p.wos" />
@@ -730,7 +705,7 @@
                         @if (hasMore(dept.department_id, 'Conference')) {
                           <div class="text-center mt-3">
                             <button (click)="loadMore(dept.department_id, 'Conference')"
-                                    class="text-xs text-accent hover:text-accent-hover font-medium px-4 py-2 rounded-full hover:bg-accent-light transition-colors">
+                                    class="btn btn-secondary">
                               Load More
                               ({{ papersFor(dept.department_id, 'Conference').length - visibleCount(dept.department_id, 'Conference') }} remaining)
                             </button>
@@ -741,7 +716,7 @@
 
                     @if (dept.book_papers > 0) {
                       <div>
-                        <h3 class="text-xs uppercase tracking-wider text-ink-400 mb-3">
+                        <h3 class="text-xs uppercase tracking-wider text-ink-500 mb-3">
                           Books ({{ dept.book_papers }})
                         </h3>
                         <ul class="space-y-3">
@@ -755,7 +730,7 @@
                               } @else if (p.authors_ar) {
                                 <div class="text-xs text-ink-500 mt-1" dir="rtl">{{ p.authors_ar }}</div>
                               }
-                              <div class="text-xs text-ink-400 mt-2 flex items-center flex-wrap gap-2">
+                              <div class="text-xs text-ink-500 mt-2 flex items-center flex-wrap gap-2">
                                 <span>{{ p.journal_name || '-' }}</span>
                                 @if (p.pub_date_display) { <span>{{ p.pub_date_display }}</span> }
                                 <app-wos-badge [wos]="p.wos" />
@@ -767,7 +742,7 @@
                         @if (hasMore(dept.department_id, 'Book')) {
                           <div class="text-center mt-3">
                             <button (click)="loadMore(dept.department_id, 'Book')"
-                                    class="text-xs text-accent hover:text-accent-hover font-medium px-4 py-2 rounded-full hover:bg-accent-light transition-colors">
+                                    class="btn btn-secondary">
                               Load More
                               ({{ papersFor(dept.department_id, 'Book').length - visibleCount(dept.department_id, 'Book') }} remaining)
                             </button>
@@ -778,7 +753,7 @@
 
                     @if (dept.book_chapter_papers > 0) {
                       <div>
-                        <h3 class="text-xs uppercase tracking-wider text-ink-400 mb-3">
+                        <h3 class="text-xs uppercase tracking-wider text-ink-500 mb-3">
                           Book Chapters ({{ dept.book_chapter_papers }})
                         </h3>
                         <ul class="space-y-3">
@@ -792,7 +767,7 @@
                               } @else if (p.authors_ar) {
                                 <div class="text-xs text-ink-500 mt-1" dir="rtl">{{ p.authors_ar }}</div>
                               }
-                              <div class="text-xs text-ink-400 mt-2 flex items-center flex-wrap gap-2">
+                              <div class="text-xs text-ink-500 mt-2 flex items-center flex-wrap gap-2">
                                 <span>{{ p.journal_name || '-' }}</span>
                                 @if (p.pub_date_display) { <span>{{ p.pub_date_display }}</span> }
                                 <app-wos-badge [wos]="p.wos" />
@@ -804,7 +779,7 @@
                         @if (hasMore(dept.department_id, 'BookChapter')) {
                           <div class="text-center mt-3">
                             <button (click)="loadMore(dept.department_id, 'BookChapter')"
-                                    class="text-xs text-accent hover:text-accent-hover font-medium px-4 py-2 rounded-full hover:bg-accent-light transition-colors">
+                                    class="btn btn-secondary">
                               Load More
                               ({{ papersFor(dept.department_id, 'BookChapter').length - visibleCount(dept.department_id, 'BookChapter') }} remaining)
                             </button>
@@ -835,21 +810,21 @@
                 <button (click)="openPaper(p)"
                         class="text-sm font-medium text-ink-700 line-clamp-2
                                text-left hover:text-accent transition-colors cursor-pointer">{{ p.title }}</button>
-                <div class="text-xs text-ink-400 mt-1 flex items-center flex-wrap gap-2">
+                <div class="text-xs text-ink-500 mt-1 flex items-center flex-wrap gap-2">
                   <span>{{ p.journal_name || '-' }} · {{ p.pub_date_display || p.pub_year }}</span>
                   <app-wos-badge [wos]="p.wos" />
                   @if (p.quartile) {
-                    <span class="px-2 py-0.5 bg-accent-light text-accent rounded text-[10px] font-medium">{{ p.quartile }}</span>
+                    <app-quartile-badge [quartile]="p.quartile" />
                   }
                   @if (p.indexing) {
-                    <span class="px-2 py-0.5 bg-ink-200 text-ink-700 rounded text-[10px] font-medium">{{ p.indexing }}</span>
+                    <span class="px-2 py-0.5 bg-ink-200 text-ink-700 rounded text-xs font-medium">{{ p.indexing }}</span>
                   }
                   <!-- Highlight lists keep unverified papers visible (not hidden
                        like the KPIs); flag NULL (pending) explicitly. Only NULL,
                        not FALSE — a FALSE paper (confirmed authored elsewhere,
                        can appear when the toggle is OFF) is not "pending". -->
                   @if (p.affiliation_verified === null) {
-                    <span class="px-2 py-0.5 bg-amber-100 text-amber-700 rounded text-[10px] font-medium">
+                    <span class="px-2 py-0.5 bg-amber-100 text-amber-700 rounded text-xs font-medium">
                       Pending review
                     </span>
                   }
@@ -857,7 +832,7 @@
               </div>
               <div class="text-right flex-shrink-0">
                 <div class="text-2xl font-semibold text-ink-700">{{ fmt(p.citations) }}</div>
-                <div class="text-xs text-ink-400">citations</div>
+                <div class="text-xs text-ink-500">citations</div>
               </div>
             </div>
           </li>
@@ -878,13 +853,13 @@
       <div class="flex items-center justify-between mb-6">
         <h2 class="text-lg font-semibold text-ink-700">Export to Excel</h2>
         <button (click)="closeExportModal()"
-                class="text-ink-400 hover:text-ink-700 text-2xl leading-none">×</button>
+                class="text-ink-500 hover:text-ink-700 text-2xl leading-none">×</button>
       </div>
 
 
       <div class="mb-6">
         <div class="flex items-center justify-between mb-3">
-          <label class="text-xs uppercase tracking-wider text-ink-400">
+          <label class="text-xs uppercase tracking-wider text-ink-500">
             Years
           </label>
           <div class="flex gap-3 text-xs">
@@ -892,7 +867,7 @@
                     class="text-accent hover:text-accent-hover">
               Select all
             </button>
-            <span class="text-ink-300">·</span>
+            <span class="text-ink-500">·</span>
             <button (click)="clearExportYears()"
                     class="text-ink-500 hover:text-ink-700">
               Clear
@@ -913,34 +888,34 @@
 
       
       <div class="mb-6">
-        <label class="text-xs uppercase tracking-wider text-ink-400 mb-3 block">
+        <label class="text-xs uppercase tracking-wider text-ink-500 mb-3 block">
           Sheets to include
         </label>
         <div class="space-y-2">
           <label class="flex items-center gap-3 cursor-pointer p-2 hover:bg-ink-50 rounded">
             <input type="checkbox" [(ngModel)]="exportSheets.summary" class="w-4 h-4">
             <span class="text-sm text-ink-700">Summary statistics</span>
-            <span class="ml-auto text-xs text-ink-400">per year</span>
+            <span class="ml-auto text-xs text-ink-500">per year</span>
           </label>
           <label class="flex items-center gap-3 cursor-pointer p-2 hover:bg-ink-50 rounded">
             <input type="checkbox" [(ngModel)]="exportSheets.departments" class="w-4 h-4">
             <span class="text-sm text-ink-700">Department breakdown</span>
-            <span class="ml-auto text-xs text-ink-400">per year, journal/conf split</span>
+            <span class="ml-auto text-xs text-ink-500">per year, journal/conf split</span>
           </label>
           <label class="flex items-center gap-3 cursor-pointer p-2 hover:bg-ink-50 rounded">
             <input type="checkbox" [(ngModel)]="exportSheets.researchers" class="w-4 h-4">
             <span class="text-sm text-ink-700">Researchers</span>
-            <span class="ml-auto text-xs text-ink-400">all faculty + stats</span>
+            <span class="ml-auto text-xs text-ink-500">all faculty + stats</span>
           </label>
           <label class="flex items-center gap-3 cursor-pointer p-2 hover:bg-ink-50 rounded">
             <input type="checkbox" [(ngModel)]="exportSheets.journals" class="w-4 h-4">
             <span class="text-sm text-ink-700">Journal papers</span>
-            <span class="ml-auto text-xs text-ink-400">titles + abstracts + authors + journal</span>
+            <span class="ml-auto text-xs text-ink-500">titles + abstracts + authors + journal</span>
           </label>
           <label class="flex items-center gap-3 cursor-pointer p-2 hover:bg-ink-50 rounded">
             <input type="checkbox" [(ngModel)]="exportSheets.conferences" class="w-4 h-4">
             <span class="text-sm text-ink-700">Conference papers</span>
-            <span class="ml-auto text-xs text-ink-400">titles + abstracts + authors + venue</span>
+            <span class="ml-auto text-xs text-ink-500">titles + abstracts + authors + venue</span>
           </label>
         </div>
       </div>
@@ -948,12 +923,12 @@
       
       <div class="flex justify-end gap-2">
         <button (click)="closeExportModal()"
-                class="px-5 py-2.5 rounded-full text-sm font-medium text-ink-700 hover:bg-ink-100 transition-colors">
+                class="btn btn-secondary">
           Cancel
         </button>
         <button (click)="triggerExport()"
                 [disabled]="exporting()"
-                class="bg-ink-700 hover:bg-ink-900 text-white text-sm font-medium px-5 py-2.5 rounded-full transition-colors flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed">
+                class="btn btn-primary">
           @if (exporting()) {
             <svg class="animate-spin w-4 h-4" fill="none" viewBox="0 0 24 24">
               <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"
@@ -985,7 +960,7 @@
       <div class="flex items-center justify-between mb-4">
         <div>
           <h2 class="text-lg font-semibold text-ink-700">Classified Papers</h2>
-          <div class="text-xs text-ink-400 mt-0.5">
+          <div class="text-xs text-ink-500 mt-0.5">
             @if (classifiedVenue(); as ve) {
               {{ ve | titlecase }} venue
             } @else {
@@ -995,13 +970,13 @@
           </div>
         </div>
         <button (click)="closeClassifiedModal()"
-                class="text-ink-400 hover:text-ink-700 text-2xl leading-none">×</button>
+                class="text-ink-500 hover:text-ink-700 text-2xl leading-none">×</button>
       </div>
 
       <div class="flex items-center gap-2 mb-4">
         <select [ngModel]="classifiedTier()"
                 (ngModelChange)="openClassifiedModal($event || undefined)"
-                class="text-xs border border-ink-200 rounded-full px-3 py-1.5 text-ink-700">
+                class="text-xs border border-ink-200 rounded-lg px-3 py-1.5 text-ink-700">
           <option [ngValue]="null">All tiers</option>
           <option value="Q1">Q1</option>
           <option value="Q2">Q2</option>
@@ -1011,18 +986,18 @@
         </select>
         <input type="text" [(ngModel)]="classifiedSearch"
                placeholder="Search title or journal…"
-               class="flex-1 text-xs border border-ink-200 rounded-full px-3 py-1.5
-                      text-ink-700 placeholder:text-ink-400" />
-        <span class="text-xs text-ink-400 tabular-nums whitespace-nowrap">
+               class="flex-1 text-xs border border-ink-200 rounded-lg px-3 py-1.5
+                      text-ink-700 placeholder:text-ink-500" />
+        <span class="text-xs text-ink-500 tabular-nums whitespace-nowrap">
           {{ filteredClassifiedPapers().length }} / {{ classifiedPapers().length }}
         </span>
       </div>
 
       <div class="overflow-y-auto flex-1 -mx-2 px-2">
         @if (classifiedLoading()) {
-          <div class="text-center py-16 text-sm text-ink-400">Loading…</div>
+          <app-loading kind="inline" />
         } @else if (filteredClassifiedPapers().length === 0) {
-          <div class="text-center py-16 text-sm text-ink-400">No papers match</div>
+          <app-empty inline heading="No papers match" />
         } @else {
           <ul class="divide-y divide-ink-100">
             @for (p of visibleClassifiedPapers(); track p.paper_id) {
@@ -1034,25 +1009,19 @@
                     <div class="text-xs text-ink-500 mt-1 flex items-center gap-2 flex-wrap">
                       <span>{{ p.pub_date_display || p.pub_year }}</span>
                       @if (p.journal_name) {
-                        <span class="text-ink-300">·</span>
+                        <span class="text-ink-500">·</span>
                         <span class="truncate">{{ p.journal_name }}</span>
                       }
                       @if (p.venue_type) {
-                        <span class="text-ink-300">·</span>
+                        <span class="text-ink-500">·</span>
                         <span>{{ p.venue_type }}</span>
                       }
                       <app-wos-badge [wos]="p.wos" />
                     </div>
                   </div>
                   <div class="flex flex-col items-end gap-1 flex-shrink-0">
-                    <span class="px-2 py-0.5 rounded text-[10px] font-medium"
-                          [class.bg-ink-900]="p.tier === 'Q1'"
-                          [class.text-white]="p.tier === 'Q1'"
-                          [class.bg-accent-light]="p.tier !== 'Q1'"
-                          [class.text-accent]="p.tier !== 'Q1'">
-                      {{ p.tier === 'Other' ? 'Unranked' : p.tier }}
-                    </span>
-                    <span class="text-[10px] text-ink-400">{{ p.citations }} cites</span>
+                    <app-quartile-badge [quartile]="p.tier === 'Other' ? 'Unranked' : p.tier" />
+                    <span class="text-xs text-ink-500">{{ p.citations }} cites</span>
                   </div>
                 </div>
               </li>

@@ -17,9 +17,11 @@ import {
 } from '../services/public-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { yearRange } from '../../shared/utils/year-range';
-import { LoadErrorComponent, ServerWaitComponent } from '../../shared/load-state/load-state.component';
+import { LoadErrorComponent, LoadingComponent, EmptyComponent } from '../../shared/load-state/load-state.component';
 import { COLLEGE_NAME } from '../../core/college';
+import { ACCENT } from '../../shared/utils/accent';
 import { RANK_OPTIONS, rankLabel } from '../../shared/utils/rank-label';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
 
 Chart.register(...registerables);
 
@@ -28,88 +30,62 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
 @Component({
   selector: 'app-public-dashboard',
   standalone: true,
-  imports: [CommonModule, RouterLink, FormsModule, LoadErrorComponent, ServerWaitComponent],
+  imports: [EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, RouterLink, FormsModule, LoadErrorComponent],
   template: `
     <div class="min-h-screen bg-white">
       <!-- Header -->
-      <header class="border-b border-gray-100 bg-gradient-to-b from-gray-50/50 to-white">
-        <div class="max-w-7xl mx-auto px-6 py-12 flex items-start justify-between gap-4">
-          <div>
-            <h1 class="text-2xl md:text-3xl font-semibold text-gray-900 tracking-tight">
-              {{ collegeName }}
-            </h1>
-            <p class="mt-2 text-sm text-gray-500">
-              Research Output Dashboard
-              @if (scopeYears()) { <span class="ml-2 text-gray-400">· {{ scopeYears() }}</span> }
-            </p>
-
-            <!-- Year filter + export -->
-            <div class="mt-4 flex flex-wrap items-center gap-3">
-              <div *ngIf="dashboardYears().length" class="inline-flex items-center gap-1 p-1 rounded-xl bg-gray-100">
+      <header class="border-b border-ink-100 bg-gradient-to-b from-ink-50/50 to-white">
+        <div class="page-public pt-8 pb-4">
+          <img src="/LitrixLogo.svg" alt="Litrix" class="mb-6 h-10 w-auto select-none" draggable="false" />
+          <app-page-header [heading]="collegeName"
+                           [help]="'Research Output Dashboard' + (scopeYears() ? ' · ' + scopeYears() : '')">
+              <div *ngIf="dashboardYears().length" class="inline-flex items-center gap-1 p-1 rounded-lg bg-ink-100">
                 <button *ngFor="let opt of yearOptions()"
                         type="button"
                         (click)="setGlobalYear(opt.value)"
-                        class="px-4 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap transition-all"
+                        class="min-h-8 px-3 rounded-md text-sm font-medium whitespace-nowrap transition-all"
                         [ngClass]="globalYear() === opt.value
-                          ? 'bg-white text-gray-900 shadow-sm'
-                          : 'text-gray-500 hover:text-gray-900'">
+                          ? 'bg-white text-ink-900 shadow-sm'
+                          : 'text-ink-600 hover:text-ink-900'">
                   {{ opt.label }}
                 </button>
               </div>
 
               <button (click)="openExportModal()" [disabled]="!dashboardYears().length"
-                 class="disabled:opacity-50 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium shadow-sm hover:shadow-md transition-all whitespace-nowrap">
+                 class="btn btn-primary whitespace-nowrap">
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                   <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3"/>
                 </svg>
                 Export Excel
               </button>
-            </div>
-          </div>
-
-          <!-- Logo, top-right -->
-          <img src="litrix-logo.png"
-               alt="Litrix"
-               class="h-14 md:h-16 w-auto select-none shrink-0"
-               draggable="false" />
+          </app-page-header>
         </div>
       </header>
 
       @if (status() === 'loading') {
-        <section class="max-w-7xl mx-auto px-6 py-14">
-          <app-server-wait class="block mb-6" />
-          <div aria-hidden="true" class="animate-pulse">
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-4 md:gap-6">
-              @for (i of [1, 2, 3, 4]; track i) { <div class="h-40 rounded-2xl bg-gray-100"></div> }
-            </div>
-            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mt-16">
-              @for (i of [1, 2, 3, 4]; track i) { <div class="h-56 rounded-2xl bg-gray-100"></div> }
-            </div>
-            <div class="mt-16 space-y-3">
-              @for (i of [1, 2, 3, 4, 5]; track i) { <div class="h-14 rounded-xl bg-gray-100"></div> }
-            </div>
-          </div>
+        <section class="page-public py-14">
+          <app-loading kind="cards" />
         </section>
       }
       @if (loadFailed()) {
-        <app-load-error class="block max-w-3xl mx-auto px-6 py-14" (retry)="load()"
+        <app-load-error class="page-public py-14" (retry)="load()"
                         message="Could not load the dashboard." />
       }
 
       <!-- Hidden, not removed, so the chart keeps its canvas. -->
       <div [hidden]="status() !== 'ready'">
       <!-- Hero KPIs -->
-      <section class="max-w-7xl mx-auto px-6 py-14">
+      <section class="page-public py-14">
         <div class="grid grid-cols-2 md:grid-cols-4 gap-4 md:gap-6">
           <div *ngFor="let kpi of kpiCards()"
-               class="rounded-2xl bg-gradient-to-br from-gray-50 to-white border border-gray-100 p-6 md:p-8 hover:shadow-md transition-shadow">
-            <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+               class="rounded-2xl bg-gradient-to-br from-ink-50 to-white border border-ink-100 p-6 md:p-8 hover:shadow-md transition-shadow">
+            <p class="text-xs font-semibold text-ink-500 uppercase tracking-wider">
               {{ kpi.label }}
             </p>
-            <p class="mt-4 text-4xl md:text-5xl font-semibold text-gray-900 tracking-tight">
+            <p class="mt-4 text-4xl md:text-5xl font-semibold text-ink-900 tracking-tight">
               {{ kpi.value | number }}
             </p>
-            <p class="mt-2 text-xs text-gray-400">{{ kpi.sub }}</p>
+            <p class="mt-2 text-xs text-ink-500">{{ kpi.sub }}</p>
           </div>
         </div>
 
@@ -122,39 +98,39 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
             <span>
               <span class="font-semibold">{{ overview()?.pending_review | number }}</span>
               publications pending affiliation verification
-              <span class="text-amber-600">not included in the totals above.</span>
+              <span class="text-amber-700">not included in the totals above.</span>
             </span>
           </div>
         }
       </section>
 
       <!-- Departments -->
-      <section class="max-w-7xl mx-auto px-6 py-12">
-        <h2 class="text-2xl font-semibold text-gray-900">Departments</h2>
-        <p class="mt-1 mb-8 text-sm text-gray-500">Papers published in {{ scopeYears() }} and their citations to date</p>
+      <section class="page-public py-12">
+        <h2 class="text-xl font-semibold text-ink-900">Departments</h2>
+        <p class="mt-1 mb-8 text-sm text-ink-500">Papers published in {{ scopeYears() }} and their citations to date</p>
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
           <div *ngFor="let d of departments()"
-               class="rounded-2xl border border-gray-100 p-6 hover:shadow-lg hover:border-indigo-100 hover:-translate-y-0.5 transition-all cursor-pointer group"
+               class="rounded-2xl border border-ink-100 p-6 hover:shadow-lg hover:border-accent hover:-translate-y-0.5 transition-all cursor-pointer group"
                (click)="filterByDepartment(d.department_id)">
-            <h3 class="text-lg font-semibold text-gray-900 mb-5 min-h-[3.5rem] group-hover:text-indigo-700 transition-colors">
+            <h3 class="text-lg font-semibold text-ink-900 mb-5 min-h-[3.5rem] group-hover:text-accent transition-colors">
               {{ d.department_name }}
             </h3>
             <div class="space-y-3">
               <div class="flex justify-between items-baseline">
-                <span class="text-sm text-gray-500">Researchers</span>
-                <span class="font-semibold text-gray-900 text-lg">{{ d.researchers_count }}</span>
+                <span class="text-sm text-ink-500">Researchers</span>
+                <span class="font-semibold text-ink-900 text-lg">{{ d.researchers_count }}</span>
               </div>
               <div class="flex justify-between items-baseline">
-                <span class="text-sm text-gray-500">Publications</span>
-                <span class="font-semibold text-gray-900 text-lg">{{ d.papers_count | number }}</span>
+                <span class="text-sm text-ink-500">Publications</span>
+                <span class="font-semibold text-ink-900 text-lg">{{ d.papers_count | number }}</span>
               </div>
               <div class="flex justify-between items-baseline">
-                <span class="text-sm text-gray-500">Q1 Papers</span>
-                <span class="font-semibold text-indigo-600 text-lg">{{ d.q1_papers | number }}</span>
+                <span class="text-sm text-ink-500">Q1 Papers</span>
+                <span class="font-semibold text-accent text-lg">{{ d.q1_papers | number }}</span>
               </div>
               <div class="flex justify-between items-baseline">
-                <span class="text-sm text-gray-500">Citations</span>
-                <span class="font-semibold text-gray-900 text-lg">{{ d.total_citations | number }}</span>
+                <span class="text-sm text-ink-500">Citations</span>
+                <span class="font-semibold text-ink-900 text-lg">{{ d.total_citations | number }}</span>
               </div>
             </div>
           </div>
@@ -162,78 +138,78 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
       </section>
 
       <!-- Performance metrics - hidden for now; flip [hidden]="true" to show. -->
-      <section [hidden]="true" class="max-w-7xl mx-auto px-6 py-12">
+      <section [hidden]="true" class="page-public py-12">
         <div class="mb-8">
-          <h2 class="text-2xl font-semibold text-gray-900">Performance Metrics</h2>
-          <p class="mt-1 text-sm text-gray-500">
+          <h2 class="text-xl font-semibold text-ink-900">Performance Metrics</h2>
+          <p class="mt-1 text-sm text-ink-500">
             Academic KPIs (NCAAA-style) - scoped by the year filter above.
           </p>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4 md:gap-6">
           <!-- % faculty published -->
-          <div *ngIf="kpis() as k" class="rounded-2xl border border-gray-100 p-6 md:p-8">
+          <div *ngIf="kpis() as k" class="rounded-2xl border border-ink-100 p-6 md:p-8">
             <div class="flex items-center justify-between">
-              <p class="text-sm font-medium text-gray-500 uppercase tracking-wider">
+              <p class="text-sm font-medium text-ink-500 uppercase tracking-wider">
                 {{ k.kpi_13_percent_faculty_published.label }}
               </p>
-              <span class="text-xs font-mono text-gray-300" title="Scope: selected year">KPI-I-13 · {{ k.year }}</span>
+              <span class="text-xs font-mono text-ink-500" title="Scope: selected year">KPI-I-13 · {{ k.year }}</span>
             </div>
-            <p class="mt-4 text-5xl font-semibold text-indigo-600 tracking-tight">
+            <p class="mt-4 text-5xl font-semibold text-accent tracking-tight">
               {{ k.kpi_13_percent_faculty_published.value }}%
             </p>
-            <div class="mt-4 h-2 rounded-full bg-gray-100 overflow-hidden">
-              <div class="h-full bg-indigo-500 transition-all duration-700"
+            <div class="mt-4 h-2 rounded-full bg-ink-100 overflow-hidden">
+              <div class="h-full bg-accent transition-all duration-700"
                    [style.width.%]="k.kpi_13_percent_faculty_published.value"></div>
             </div>
-            <p class="mt-3 text-sm text-gray-500">
+            <p class="mt-3 text-sm text-ink-500">
               {{ k.kpi_13_percent_faculty_published.published_count }}
               of {{ k.kpi_13_percent_faculty_published.total_faculty }} faculty published in {{ k.year }}
             </p>
           </div>
 
           <!-- Avg publications per faculty -->
-          <div *ngIf="kpis() as k" class="rounded-2xl border border-gray-100 p-6 md:p-8">
+          <div *ngIf="kpis() as k" class="rounded-2xl border border-ink-100 p-6 md:p-8">
             <div class="flex items-center justify-between">
-              <p class="text-sm font-medium text-gray-500 uppercase tracking-wider">
+              <p class="text-sm font-medium text-ink-500 uppercase tracking-wider">
                 {{ k.kpi_14_avg_publications_per_faculty.label }}
               </p>
-              <span class="text-xs font-mono text-gray-300" title="Scope: selected year">KPI-I-14 · {{ k.year }}</span>
+              <span class="text-xs font-mono text-ink-500" title="Scope: selected year">KPI-I-14 · {{ k.year }}</span>
             </div>
-            <p class="mt-4 text-5xl font-semibold text-teal-600 tracking-tight">
+            <p class="mt-4 text-5xl font-semibold text-teal-700 tracking-tight">
               {{ k.kpi_14_avg_publications_per_faculty.value }}
             </p>
-            <div class="mt-4 h-2 rounded-full bg-gray-100 overflow-hidden">
+            <div class="mt-4 h-2 rounded-full bg-ink-100 overflow-hidden">
               <!-- 5 pubs/faculty fills the bar -->
               <div class="h-full bg-teal-500 transition-all duration-700"
                    [style.width.%]="kpiBarWidth(k.kpi_14_avg_publications_per_faculty.value, 5)"></div>
             </div>
-            <p class="mt-3 text-sm text-gray-500">
+            <p class="mt-3 text-sm text-ink-500">
               {{ k.kpi_14_avg_publications_per_faculty.total_publications | number }} publications
               ÷ {{ k.kpi_14_avg_publications_per_faculty.total_faculty }} faculty
             </p>
           </div>
 
           <!-- Avg citations per publication - lifetime (NCAAA standard) -->
-          <div *ngIf="kpis() as k" class="rounded-2xl border border-gray-100 p-6 md:p-8">
+          <div *ngIf="kpis() as k" class="rounded-2xl border border-ink-100 p-6 md:p-8">
             <div class="flex items-center justify-between">
-              <p class="text-sm font-medium text-gray-500 uppercase tracking-wider">
+              <p class="text-sm font-medium text-ink-500 uppercase tracking-wider">
                 {{ k.kpi_15_avg_citations_per_publication.label }}
               </p>
-              <span class="text-xs font-mono text-gray-300"
+              <span class="text-xs font-mono text-ink-500"
                     title="Lifetime metric - citations accumulate over years, so we measure across all publication years for a realistic average.">
                 KPI-I-15 · Lifetime
               </span>
             </div>
-            <p class="mt-4 text-5xl font-semibold text-amber-600 tracking-tight">
+            <p class="mt-4 text-5xl font-semibold text-amber-700 tracking-tight">
               {{ k.kpi_15_avg_citations_per_publication.value }}
             </p>
-            <div class="mt-4 h-2 rounded-full bg-gray-100 overflow-hidden">
+            <div class="mt-4 h-2 rounded-full bg-ink-100 overflow-hidden">
               <!-- 50 cites/pub fills the bar -->
               <div class="h-full bg-amber-500 transition-all duration-700"
                    [style.width.%]="kpiBarWidth(k.kpi_15_avg_citations_per_publication.value, 50)"></div>
             </div>
-            <p class="mt-3 text-sm text-gray-500">
+            <p class="mt-3 text-sm text-ink-500">
               {{ k.kpi_15_avg_citations_per_publication.total_citations | number }} citations
               ÷ {{ k.kpi_15_avg_citations_per_publication.total_publications | number }} publications
             </p>
@@ -242,36 +218,36 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
 
         <!-- Loading shimmer (stops on fetch failure) -->
         <div *ngIf="!kpis() && !loadFailed()" class="grid grid-cols-1 md:grid-cols-3 gap-6">
-          <div *ngFor="let i of [1,2,3]" class="rounded-2xl border border-gray-100 p-8 animate-pulse">
-            <div class="h-4 bg-gray-100 rounded w-2/3 mb-4"></div>
-            <div class="h-12 bg-gray-100 rounded w-1/2 mb-4"></div>
-            <div class="h-2 bg-gray-100 rounded w-full"></div>
+          <div *ngFor="let i of [1,2,3]" class="rounded-2xl border border-ink-100 p-8 animate-pulse">
+            <div class="h-4 bg-ink-100 rounded w-2/3 mb-4"></div>
+            <div class="h-12 bg-ink-100 rounded w-1/2 mb-4"></div>
+            <div class="h-2 bg-ink-100 rounded w-full"></div>
           </div>
         </div>
       </section>
 
       <!-- Trend chart -->
-      <section class="max-w-7xl mx-auto px-6 py-12">
-        <h2 class="text-2xl font-semibold text-gray-900 mb-6">Publications by Year</h2>
-        <div class="rounded-2xl border border-gray-100 p-6 h-80 relative">
+      <section class="page-public py-12">
+        <h2 class="text-xl font-semibold text-ink-900 mb-6">Publications by Year</h2>
+        <div class="rounded-2xl border border-ink-100 p-6 h-80 relative">
           <canvas #trendCanvas></canvas>
         </div>
       </section>
 
       <!-- Researchers -->
-      <section class="max-w-7xl mx-auto px-6 py-12">
+      <section class="page-public py-12">
         <div class="flex flex-col md:flex-row md:items-center md:justify-between mb-8 gap-4">
           <div>
-            <h2 class="text-2xl font-semibold text-gray-900">Researchers</h2>
-            <p class="mt-1 text-sm text-gray-500">Papers published in {{ scopeYears() }} and their citations to date</p>
+            <h2 class="text-xl font-semibold text-ink-900">Researchers</h2>
+            <p class="mt-1 text-sm text-ink-500">Papers published in {{ scopeYears() }} and their citations to date</p>
           </div>
           <div class="flex flex-col sm:flex-row sm:items-center gap-3">
             <input type="search" aria-label="Search researchers" placeholder="Search by name"
                    [ngModel]="researcherSearch()" (ngModelChange)="researcherSearch.set($event)"
-                   class="h-10 w-full sm:w-56 rounded-lg border border-gray-200 px-3 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+                   class="h-10 w-full sm:w-56 rounded-lg border border-ink-200 px-3 text-sm focus:ring-2 focus:ring-accent focus:border-transparent" />
             <select aria-label="Department" [ngModel]="selectedDepartmentId()"
                     (ngModelChange)="setDepartmentFilter($event)"
-                    class="h-10 rounded-lg border border-gray-200 px-3 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
+                    class="h-10 rounded-lg border border-ink-200 px-3 text-sm focus:ring-2 focus:ring-accent focus:border-transparent">
               <option [ngValue]="null">All Departments</option>
               <option *ngFor="let d of departments()" [ngValue]="d.department_id">
                 {{ d.department_name }}
@@ -280,69 +256,67 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
           </div>
         </div>
 
-        <div class="rounded-2xl border border-gray-100 overflow-x-auto">
+        <div class="rounded-2xl border border-ink-100 overflow-x-auto">
           <table class="w-full">
-            <thead class="bg-gray-50">
+            <thead class="bg-ink-50">
               <tr>
                 @for (c of columns; track c.key) {
-                  <th scope="col" class="px-6 py-2 text-xs font-medium text-gray-500 uppercase tracking-wider"
+                  <th scope="col" class="px-6 py-2 text-xs font-medium text-ink-500 uppercase tracking-wider"
                       [class.text-right]="c.number" [class.text-left]="!c.number" [attr.aria-sort]="sortState(c.key)">
                     <button type="button" (click)="sortBy(c.key)"
-                            class="min-h-9 inline-flex items-center gap-1 uppercase tracking-wider hover:text-gray-900">
+                            class="min-h-9 inline-flex items-center gap-1 uppercase tracking-wider hover:text-ink-900">
                       {{ c.label }}
-                      <span aria-hidden="true" class="w-3 text-gray-400">{{
+                      <span aria-hidden="true" class="w-3 text-ink-500">{{
                         sortState(c.key) === 'ascending' ? '↑' : sortState(c.key) === 'descending' ? '↓' : '' }}</span>
                     </button>
                   </th>
                 }
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-100">
+            <tbody class="divide-y divide-ink-100">
               <tr *ngFor="let r of shownResearchers()"
                   [routerLink]="['/public', tenantSlug(), 'researcher', r.litrix_id]"
-                  class="hover:bg-indigo-50/30 cursor-pointer transition-colors group">
+                  class="hover:bg-accent-light/30 cursor-pointer transition-colors group">
                 <td class="px-6 py-4">
                   <div class="flex items-center gap-3">
                     <img *ngIf="r.photo_url" [src]="r.photo_url" alt=""
                          referrerpolicy="no-referrer"
-                         class="w-9 h-9 rounded-full object-cover flex-shrink-0 ring-1 ring-gray-100" />
+                         class="w-9 h-9 rounded-full object-cover flex-shrink-0 ring-1 ring-ink-100" />
                     <div *ngIf="!r.photo_url"
-                         class="w-9 h-9 rounded-full bg-gray-900 text-white text-xs font-semibold
+                         class="w-9 h-9 rounded-full bg-ink-900 text-white text-xs font-semibold
                                 flex items-center justify-center flex-shrink-0">
                       {{ initials(primaryName(r)) }}
                     </div>
                     <div class="min-w-0">
-                      <p class="font-medium text-gray-900 group-hover:text-indigo-700 transition-colors truncate" dir="auto">
+                      <p class="font-medium text-ink-900 group-hover:text-accent transition-colors truncate" dir="auto">
                         {{ primaryName(r) }}
                       </p>
-                      <p class="text-xs text-gray-400 font-mono mt-0.5">{{ r.litrix_id }}</p>
+                      <p class="text-xs text-ink-500 font-mono mt-0.5">{{ r.litrix_id }}</p>
                     </div>
                   </div>
                 </td>
-                <td class="px-6 py-4 text-sm text-gray-700">
+                <td class="px-6 py-4 text-sm text-ink-700">
                   {{ r.department_name || '-' }}
                 </td>
-                <td class="px-6 py-4 text-sm text-gray-500">
+                <td class="px-6 py-4 text-sm text-ink-500">
                   {{ rankLabel(r.academic_rank) }}
                 </td>
-                <td class="px-6 py-4 text-right font-semibold text-gray-900">
+                <td class="px-6 py-4 text-right font-semibold text-ink-900">
                   {{ r.total_papers | number }}
                 </td>
-                <td class="px-6 py-4 text-right text-gray-700">
+                <td class="px-6 py-4 text-right text-ink-700">
                   {{ r.total_citations | number }}
                 </td>
               </tr>
             </tbody>
           </table>
-          <div *ngIf="filteredResearchers().length === 0" class="p-12 text-center text-gray-400">
-            No researchers found for this filter.
-          </div>
+          <app-empty *ngIf="filteredResearchers().length === 0" inline heading="No researchers found for this filter." />
         </div>
-        <div class="mt-4 text-sm text-gray-500 text-center">
+        <div class="mt-4 text-sm text-ink-500 text-center">
           Showing {{ shownResearchers().length }} of {{ filteredResearchers().length }} researchers
           @if (shownResearchers().length < filteredResearchers().length) {
             <button type="button" (click)="showMoreResearchers()"
-                    class="block mx-auto mt-2 min-h-10 px-5 rounded-full font-medium text-indigo-600 hover:bg-indigo-50 transition-colors">
+                    class="btn btn-secondary !flex mx-auto mt-2">
               Show more
             </button>
           }
@@ -352,8 +326,8 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
       </div>
 
       <!-- Footer -->
-      <footer class="border-t border-gray-100 mt-16">
-        <div class="max-w-7xl mx-auto px-6 py-8 text-center text-sm text-gray-400">
+      <footer class="border-t border-ink-100 mt-16">
+        <div class="page-public py-8 text-center text-sm text-ink-500">
           Litrix Research Analytics · {{ collegeName }} · Al-Baha University
         </div>
       </footer>
@@ -362,29 +336,29 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
       <div *ngIf="exportModalOpen()"
            class="fixed inset-0 z-50 flex items-center justify-center px-4 py-8"
            (click)="closeExportModal()">
-        <div class="absolute inset-0 bg-gray-900/60 backdrop-blur-sm"></div>
+        <div class="absolute inset-0 bg-ink-900/60 backdrop-blur-sm"></div>
 
         <div class="relative bg-white rounded-3xl shadow-2xl max-w-lg w-full overflow-hidden"
              (click)="$event.stopPropagation()">
           <button (click)="closeExportModal()"
-                  class="absolute top-4 right-4 w-9 h-9 rounded-full bg-gray-100 hover:bg-gray-200 flex items-center justify-center text-gray-500 transition-colors"
+                  class="absolute top-4 right-4 w-9 h-9 rounded-full bg-ink-100 hover:bg-ink-200 flex items-center justify-center text-ink-500 transition-colors"
                   aria-label="Close">✕</button>
 
           <div class="p-8">
-            <h2 class="text-2xl font-semibold text-gray-900 tracking-tight">Export to Excel</h2>
-            <p class="mt-1 text-sm text-gray-500">Pick the years and sheets you want to include.</p>
+            <h2 class="text-xl font-semibold text-ink-900 tracking-tight">Export to Excel</h2>
+            <p class="mt-1 text-sm text-ink-500">Pick the years and sheets you want to include.</p>
 
             <!-- Years -->
             <div class="mt-6">
-              <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">Years</p>
+              <p class="text-xs font-semibold text-ink-500 uppercase tracking-wider mb-3">Years</p>
               <div class="flex flex-wrap gap-2">
                 <button *ngFor="let y of dashboardYears()"
                         type="button"
                         (click)="toggleExportYear(y)"
                         class="px-4 py-2 rounded-xl border transition-all text-sm font-medium"
                         [ngClass]="exportYears().includes(y)
-                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
-                          : 'bg-white text-gray-700 border-gray-200 hover:border-indigo-300'">
+                          ? 'bg-accent text-white border-accent shadow-sm'
+                          : 'bg-white text-ink-700 border-ink-200 hover:border-accent'">
                   {{ y }}
                 </button>
               </div>
@@ -392,17 +366,17 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
 
             <!-- Sheets -->
             <div class="mt-6">
-              <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">Sheets</p>
+              <p class="text-xs font-semibold text-ink-500 uppercase tracking-wider mb-3">Sheets</p>
               <div class="space-y-2">
                 <label *ngFor="let s of exportSheetOptions"
-                       class="flex items-center gap-3 p-3 rounded-xl border border-gray-100 hover:bg-gray-50 cursor-pointer transition-colors">
+                       class="flex items-center gap-3 p-3 rounded-xl border border-ink-200 hover:bg-ink-50 cursor-pointer transition-colors">
                   <input type="checkbox"
                          [checked]="exportSheets().includes(s.id)"
                          (change)="toggleExportSheet(s.id)"
-                         class="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-gray-300">
+                         class="w-4 h-4 rounded text-accent focus:ring-accent border-ink-300">
                   <div class="flex-1">
-                    <p class="text-sm font-medium text-gray-900">{{ s.label }}</p>
-                    <p class="text-xs text-gray-500">{{ s.description }}</p>
+                    <p class="text-sm font-medium text-ink-900">{{ s.label }}</p>
+                    <p class="text-xs text-ink-500">{{ s.description }}</p>
                   </div>
                 </label>
               </div>
@@ -411,12 +385,12 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
             <!-- Actions -->
             <div class="mt-8 flex items-center justify-end gap-3">
               <button (click)="closeExportModal()"
-                      class="px-5 py-2.5 rounded-xl text-sm font-medium text-gray-600 hover:bg-gray-100 transition-colors">
+                      class="btn btn-secondary">
                 Cancel
               </button>
               <button (click)="downloadExport()"
                       [disabled]="!exportIsValid()"
-                      class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white text-sm font-medium shadow-sm transition-all">
+                      class="btn btn-primary">
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                   <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3"/>
                 </svg>
@@ -787,8 +761,7 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
           {
             label: 'Publications',
             data: data.map((d) => d.papers),
-            // Two indigo shades alternating across the bars.
-            backgroundColor: ['rgba(99, 102, 241, 0.85)', 'rgba(129, 140, 248, 0.85)'],
+            backgroundColor: ACCENT,
             borderRadius: 8,
             maxBarThickness: 120,
           },
@@ -817,7 +790,7 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
           y: {
             beginAtZero: true,
             grid: { color: '#f3f4f6' },
-            ticks: { font: { size: 11 }, color: '#9ca3af', stepSize: 50 },
+            ticks: { font: { size: 11 }, color: '#6e6e73', stepSize: 50 },
           },
         },
       },

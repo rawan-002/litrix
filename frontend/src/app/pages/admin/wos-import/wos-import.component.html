@@ -1,8 +1,6 @@
-<div class="max-w-6xl mx-auto px-4 py-8">
-  <div class="mb-6">
-    <h1 class="text-xl font-semibold text-ink-900">Web of Science import</h1>
-    <p class="text-sm text-ink-500 mt-1">Add papers from a Web of Science export. You see everything first; nothing is saved until you confirm.</p>
-  </div>
+<div class="page">
+  <app-page-header heading="Web of Science import"
+                   help="Add papers from a Web of Science export. You see everything first; nothing is saved until you confirm." />
 
   <!-- Upload -->
   <section class="bg-white rounded-2xl border border-ink-100 p-5">
@@ -43,7 +41,7 @@
   }
 
   @if (error()) {
-    <div role="alert" class="mt-4 bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm text-red-800 break-words">{{ error() }}</div>
+    <div role="alert" class="notice-error mt-4 break-words">{{ error() }}</div>
   }
 
   <!-- Result -->
@@ -86,7 +84,7 @@
         @if (o.titles.length) {
           <ul class="mt-1 list-disc pl-5 text-xs">@for (t of o.titles; track $index) { <li class="break-words" dir="auto">{{ t }}</li> }</ul>
         }
-        <button type="button" (click)="createPreview()" class="mt-2 h-9 px-4 rounded-lg bg-accent text-white font-medium hover:bg-accent-hover">Create a new preview</button>
+        <button type="button" (click)="createPreview()" class="btn btn-primary mt-2">Create a new preview</button>
       </div>
     }
     @if (p.problems.length) {
@@ -121,7 +119,7 @@
             </label>
           }
           <button type="button" (click)="exportExcel()" [disabled]="exporting()"
-                  class="sm:ml-auto h-10 px-4 rounded-lg border border-ink-200 text-sm font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-50 transition-colors">
+                  class="btn btn-secondary sm:ml-auto">
             {{ exporting() ? 'Exporting…' : 'Export preview to Excel' }}
           </button>
         </div>
@@ -157,7 +155,7 @@
                   <p>
                     @if (m.litrixId) { <a [routerLink]="['/profile', m.litrixId]" target="_blank" class="font-medium text-ink-900 hover:underline">{{ m.name }}</a> }
                     @else { <span class="font-medium text-ink-900">{{ m.name }}</span> }
-                    <span class="ml-1.5 inline-block rounded-full px-2 py-0.5 text-[11px]"
+                    <span class="ml-1.5 inline-block rounded-full px-2 py-0.5 text-xs"
                           [class]="m.reason || i.group === 'skipped' ? 'bg-amber-100 text-amber-900' : 'bg-emerald-50 text-emerald-800'">{{ m.matchedBy }}</span>
                     @if (m.printedName) { <span class="text-ink-500"> · printed as {{ m.printedName }}</span> }
                   </p>
@@ -192,7 +190,7 @@
       </ul>
       @if (found().length > shown()) {
         <div class="p-4 border-t border-ink-100 text-center">
-          <button type="button" (click)="showMore()" class="h-10 px-4 text-sm font-medium text-accent hover:underline">Show more ({{ count(found().length - shown()) }} left)</button>
+          <button type="button" (click)="showMore()" class="btn btn-secondary">Show more ({{ count(found().length - shown()) }} left)</button>
         </div>
       }
     </section>
@@ -203,7 +201,7 @@
     <div class="sticky bottom-0 z-10 mt-3 -mx-4 px-4 py-3 bg-ink-100 border-t border-ink-200 flex flex-wrap items-center justify-between gap-3">
       <p class="text-sm text-ink-700" aria-live="polite">{{ count(chosen().length) }} selected</p>
       <button type="button" (click)="askToImport()" [disabled]="!chosen().length || !!outdated() || importing()"
-              class="h-10 px-4 rounded-lg bg-accent text-white text-sm font-medium hover:bg-accent-hover disabled:opacity-50 transition-colors">
+              class="btn btn-primary">
         Import selected
       </button>
     </div>
@@ -213,9 +211,7 @@
   <section class="mt-8">
     <h2 class="text-base font-semibold text-ink-900 mb-3">Earlier imports</h2>
     @if (overviewError()) {
-      <div role="alert" class="bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm text-red-800">Could not load the earlier imports.
-        <button type="button" (click)="loadOverview()" class="font-medium underline">Try again</button>
-      </div>
+      <app-load-error message="Could not load the earlier imports." (retry)="loadOverview()" />
     } @else if (overview(); as o) {
       <ul class="bg-white rounded-2xl border border-ink-100 divide-y divide-ink-100">
         @for (h of o.imports; track h.importRunId) {
@@ -230,11 +226,11 @@
             </p>
           </li>
         } @empty {
-          <li class="px-4 py-8 text-center text-sm text-ink-500">No imports yet.</li>
+          <li><app-empty inline heading="No imports yet." /></li>
         }
       </ul>
     } @else {
-      <div class="text-center py-8 text-sm text-ink-500" role="status">Loading…</div>
+      <app-loading kind="inline" />
     }
   </section>
 </div>
@@ -252,9 +248,9 @@
       @if (importing()) { <p role="status" class="mt-3 text-xs text-ink-500">Importing… Keep this page open. A large file can take a minute.</p> }
       <div class="mt-5 flex justify-end gap-2">
         <button type="button" (click)="closeConfirm()" [disabled]="importing()"
-                class="h-10 px-4 rounded-lg border border-ink-200 text-sm font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-50">Cancel</button>
+                class="btn btn-secondary">Cancel</button>
         <button type="button" (click)="runImport()" [disabled]="importing()"
-                class="h-10 px-4 rounded-lg bg-accent text-white text-sm font-medium hover:bg-accent-hover disabled:opacity-50">{{ importing() ? 'Importing…' : 'Import' }}</button>
+                class="btn btn-primary">{{ importing() ? 'Importing…' : 'Import' }}</button>
       </div>
     </div>
   </div>

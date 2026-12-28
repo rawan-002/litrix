@@ -9,6 +9,10 @@ import { environment } from '../../../../environments/environment';
 import { isLatinName, joinEnglishName } from '../../../shared/utils/researcher-name';
 import { realEmail } from '../../../shared/utils/placeholder-email';
 import { RANK_OPTIONS, rankLabel } from '../../../shared/utils/rank-label';
+import { DialogService } from '../../../shared/feedback/dialog.service';
+import { ToastService } from '../../../shared/feedback/toast.service';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 
 interface User {
@@ -95,10 +99,12 @@ interface Role {
 @Component({
   selector: 'app-users',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, FormsModule],
   templateUrl: './users.component.html',
 })
 export class UsersComponent {
+  private dialog = inject(DialogService);
+  private toast = inject(ToastService);
   private http = inject(HttpClient);
   private API = `${environment.apiBaseUrl}/auth`;
 
@@ -106,6 +112,7 @@ export class UsersComponent {
   readonly roles = signal<Role[]>([]);
   readonly departments = signal<Department[]>([]);
   readonly loading = signal(true);
+  readonly loadFailed = signal(false);
   readonly search = signal('');
   readonly editingId = signal<number | null>(null);
   readonly rankOptions = RANK_OPTIONS;
@@ -367,21 +374,23 @@ export class UsersComponent {
 
   load() {
     this.loading.set(true);
+    this.loadFailed.set(false);
     this.http.get<{ users: User[] }>(`${this.API}/users/`).subscribe({
       next: res => {
         this.users.set(res.users || []);
         this.loading.set(false);
       },
-      error: () => this.loading.set(false),
+      error: () => { this.loadFailed.set(true); this.loading.set(false); },
     });
   }
 
-  toggleActive(user: User) {
+  async toggleActive(user: User) {
     const verb = user.IsActive ? 'Deactivate' : 'Activate';
-    if (!confirm(`${verb} ${this.displayName(user)}? ` +
-                 (user.IsActive ? 'They will not be able to log in.' : 'They will be able to log in again.'))) {
-      return;
-    }
+    if (!(await this.dialog.confirm({
+      title: `${verb} ${this.displayName(user)}?`,
+      text: user.IsActive ? 'They will not be able to log in.' : 'They will be able to log in again.',
+      action: verb, destructive: user.IsActive,
+    }))) return;
     this.update(user.UserID, { is_active: !user.IsActive });
   }
 
@@ -404,7 +413,7 @@ export class UsersComponent {
       // Re-sync on failure so the row doesn't keep an optimistic, wrong value.
       error: (err) => {
         this.busyId.set(null);
-        alert(err?.error?.error || 'Failed to update user');
+        this.toast.error(err?.error?.error || 'Failed to update user');
         this.load();
       },
     });
@@ -435,12 +444,12 @@ export class UsersComponent {
         this.pendingDelete.set(null);
         // Tell the admin when the user was un-registered (papers kept) vs deleted.
         if (res?.unregistered) {
-          alert(res.message);
+          this.toast.info(res.message);
         }
       },
       error: err => {
         this.deletingId.set(null);
-        alert(err?.error?.error || 'Failed to delete user');
+        this.toast.error(err?.error?.error || 'Failed to delete user');
       },
     });
   }
@@ -482,7 +491,7 @@ export class UsersComponent {
       },
       error: err => {
         this.savingTransfer.set(false);
-        alert(err?.error?.error || 'Failed to transfer department');
+        this.toast.error(err?.error?.error || 'Failed to transfer department');
       },
     });
   }
@@ -520,7 +529,7 @@ export class UsersComponent {
       },
       error: err => {
         this.savingRank.set(false);
-        alert(err?.error?.error || 'Failed to update rank');
+        this.toast.error(err?.error?.error || 'Failed to update rank');
       },
     });
   }
@@ -586,7 +595,7 @@ export class UsersComponent {
       },
       error: err => {
         this.savingEdit.set(false);
-        alert(err?.error?.error || 'Failed to save changes');
+        this.toast.error(err?.error?.error || 'Failed to save changes');
       },
     });
   }

@@ -3,6 +3,9 @@ import { CommonModule } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
 import { rankLabel } from '../../../shared/utils/rank-label';
+import { ToastService } from '../../../shared/feedback/toast.service';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 
 interface PendingRequest {
@@ -25,10 +28,11 @@ interface PendingRequest {
 @Component({
   selector: 'app-registrations',
   standalone: true,
-  imports: [CommonModule],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule],
   templateUrl: './registrations.component.html',
 })
 export class RegistrationsComponent {
+  private toast = inject(ToastService);
   private http = inject(HttpClient);
   private API = `${environment.apiBaseUrl}/auth`;
 
@@ -36,6 +40,7 @@ export class RegistrationsComponent {
 
   readonly requests = signal<PendingRequest[]>([]);
   readonly loading = signal(true);
+  readonly loadFailed = signal(false);
   readonly processing = signal<number | null>(null);
   readonly rejectionReason = signal<{ [id: number]: string }>({});
   readonly showRejectFor = signal<number | null>(null);
@@ -46,12 +51,13 @@ export class RegistrationsComponent {
 
   load() {
     this.loading.set(true);
+    this.loadFailed.set(false);
     this.http.get<{ requests: PendingRequest[] }>(`${this.API}/registrations/`).subscribe({
       next: res => {
         this.requests.set(res.requests || []);
         this.loading.set(false);
       },
-      error: () => this.loading.set(false),
+      error: () => { this.loadFailed.set(true); this.loading.set(false); },
     });
   }
 
@@ -67,17 +73,20 @@ export class RegistrationsComponent {
       next: res => {
         this.requests.update(r => r.filter(x => x.RequestID !== id));
         this.processing.set(null);
-        if (res.rank_warning) alert(res.rank_warning);
+        if (res.rank_warning) this.toast.info(res.rank_warning);
         // Tell the admin the backend already queued the publication scrape, so
         // they don't go fire it by hand from the Sync page.
         if (res.sync_kicked) {
-          alert(
+          this.toast.success(
             `Approved. Initial ${res.sync_source} sync queued - ` +
             `track progress in Sync Control.`,
           );
         }
       },
-      error: () => this.processing.set(null),
+      error: err => {
+        this.processing.set(null);
+        this.toast.error(err?.error?.error || 'The request failed. Please try again.');
+      },
     });
   }
 
@@ -90,7 +99,10 @@ export class RegistrationsComponent {
         this.processing.set(null);
         this.showRejectFor.set(null);
       },
-      error: () => this.processing.set(null),
+      error: err => {
+        this.processing.set(null);
+        this.toast.error(err?.error?.error || 'The request failed. Please try again.');
+      },
     });
   }
 

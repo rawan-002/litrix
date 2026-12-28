@@ -19,8 +19,11 @@ import { LitrixApiService } from '../../services/litrix-api.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { AuthService } from '../../core/services/auth.service';
 import { environment } from '../../../environments/environment';
+import { ACCENT } from '../../shared/utils/accent';
 
 import * as d3 from 'd3';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
+import { LoadingComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
 
 type NetMode = 'coauthors' | 'interests' | 'both';
 
@@ -95,7 +98,7 @@ interface NetworkPayload {
 @Component({
   selector: 'app-network',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [LoadErrorComponent, LoadingComponent, PageHeaderComponent, CommonModule, FormsModule],
   templateUrl: './network.component.html',
   styleUrls: ['./network.component.scss'],
 })
@@ -276,7 +279,7 @@ export class NetworkComponent implements OnInit, AfterViewInit, OnDestroy {
       .attr('stroke-width', d => Math.max(0.6, Math.min(4, Math.sqrt(d.weight))));
 
     const colourFor = (n: NetNode): string => {
-      if (n.kind === 'self')     return '#0071e3';
+      if (n.kind === 'self')     return ACCENT;
       if (n.kind === 'same')     return '#1d1d1f';
       if (n.kind === 'cross')    return '#86868b';
       if (n.kind === 'interest') return '#34a36b'; // teal-green
@@ -347,7 +350,6 @@ export class NetworkComponent implements OnInit, AfterViewInit, OnDestroy {
 
     const fontFor = (n: NetNode): number => {
       if (n.kind === 'self')     return 13;
-      if (n.kind === 'external') return 10;
       return 11;
     };
 

@@ -19,13 +19,15 @@ import { firstValueFrom } from 'rxjs';
 import { PaperSubmissionApiService } from '../../../core/paper-submission/paper-submission-api.service';
 import { SubmissionListItem } from '../../../core/paper-submission/paper-submission.models';
 import { PaperSubmissionError, paperSubmissionApiError } from '../../../core/paper-submission/paper-submission-error.util';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 type Tab = 'active' | 'history';
 
 @Component({
   selector: 'app-paper-submissions-queue',
   standalone: true,
-  imports: [CommonModule, RouterLink],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, RouterLink],
   templateUrl: './paper-submissions-queue.component.html',
 })
 export class PaperSubmissionsQueueComponent {

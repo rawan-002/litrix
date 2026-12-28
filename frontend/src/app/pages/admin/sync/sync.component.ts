@@ -3,6 +3,10 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
+import { DialogService } from '../../../shared/feedback/dialog.service';
+import { ToastService } from '../../../shared/feedback/toast.service';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 
 interface Researcher {
@@ -42,16 +46,19 @@ interface SyncJob {
 @Component({
   selector: 'app-sync',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, CommonModule, FormsModule],
   templateUrl: './sync.component.html',
 })
 export class SyncComponent implements OnDestroy {
+  private dialog = inject(DialogService);
+  private toast = inject(ToastService);
   private http = inject(HttpClient);
   private API = `${environment.apiBaseUrl}/auth/sync`;
 
   readonly researchers = signal<Researcher[]>([]);
   readonly jobs = signal<SyncJob[]>([]);
   readonly loading = signal(true);
+  readonly loadFailed = signal(false);
   readonly search = signal('');
   readonly triggering = signal<number | null>(null);
   readonly cooldownDays = signal<number>(7);
@@ -99,6 +106,7 @@ export class SyncComponent implements OnDestroy {
 
   load() {
     this.loading.set(true);
+    this.loadFailed.set(false);
     this.http.get<{
       researchers: Researcher[];
       cooldown_days: number;
@@ -108,7 +116,7 @@ export class SyncComponent implements OnDestroy {
         this.cooldownDays.set(r.cooldown_days ?? 7);
         this.loading.set(false);
       },
-      error: () => this.loading.set(false),
+      error: () => { this.loadFailed.set(true); this.loading.set(false); },
     });
   }
 
@@ -119,7 +127,7 @@ export class SyncComponent implements OnDestroy {
   }
 
   // Trigger a sync. The backend enforces a cooldown: without force it may
-  // return 409, which we catch and re-offer via confirm(); force=true is the
+  // return 409, which we catch and re-offer in a dialog; force=true is the
   // admin override used by the table's pre-confirmed Force buttons.
   trigger(userId: number, source: 'scholar' | 'orcid', force = false) {
     this.triggering.set(userId);
@@ -132,40 +140,50 @@ export class SyncComponent implements OnDestroy {
         // Reload the row so LastSyncedAt reflects this run.
         setTimeout(() => this.load(), 1500);
       },
-      error: err => {
+      error: async err => {
         this.triggering.set(null);
         if (err.status === 409 && err.error?.error === 'in_cooldown' && !force) {
           // The table already disables Sync during cooldown, but a stale row
           // could still land here.
-          const ok = confirm(
-            `${err.error.message}\n\nProceed with a forced re-sync?`,
-          );
+          const ok = await this.dialog.confirm({
+            title: `Force a re-sync of ${this.researcherName(userId)}?`,
+            text: err.error.message, action: 'Force re-sync',
+          });
           if (ok) this.trigger(userId, source, true);
           return;
         }
-        alert(err.error?.error || err.error?.message || 'Failed to trigger sync');
+        this.toast.error(err.error?.error || err.error?.message || 'Failed to trigger sync');
       },
     });
   }
 
-  forceSync(userId: number, source: 'scholar' | 'orcid', papers: number) {
-    const ok = confirm(
-      `This researcher already has ${papers} papers stored. ` +
-      `A force re-sync will hit the SerpAPI quota again. Continue?`,
-    );
+  private researcherName(userId: number): string {
+    const r = this.researchers().find(x => x.UserID === userId);
+    return r?.FullName_En || r?.FullName_Ar || r?.Email || 'this researcher';
+  }
+
+  async forceSync(userId: number, source: 'scholar' | 'orcid', papers: number) {
+    const ok = await this.dialog.confirm({
+      title: `Force a re-sync of ${this.researcherName(userId)}?`,
+      text: `This researcher already has ${papers} papers stored. ` +
+            `A force re-sync will hit the SerpAPI quota again.`,
+      action: 'Force re-sync',
+    });
     if (ok) this.trigger(userId, source, true);
   }
 
   // Institution-wide citation refresh. Numbers only - the backend updates
   // CitationsByYear and the displayed totals on existing papers; it never
   // inserts papers, edits metadata, or touches researcher links.
-  triggerCitations() {
+  async triggerCitations() {
     const budget = this.citBudget() || 0;
     if (budget > 0) {
-      const ok = confirm(
-        `SerpAPI budget is ${budget}: papers OpenAlex can't resolve will ` +
-        `use up to ${budget} PAID SerpAPI credits. Continue?`,
-      );
+      const ok = await this.dialog.confirm({
+        title: 'Refresh the citations with paid lookups?',
+        text: `SerpAPI budget is ${budget}: papers OpenAlex can't resolve will ` +
+              `use up to ${budget} PAID SerpAPI credits.`,
+        action: 'Refresh citations',
+      });
       if (!ok) return;
     }
     this.citTriggering.set(true);
@@ -179,7 +197,7 @@ export class SyncComponent implements OnDestroy {
       },
       error: err => {
         this.citTriggering.set(false);
-        alert(err.error?.message || err.error?.error || 'Failed to start citation refresh');
+        this.toast.error(err.error?.message || err.error?.error || 'Failed to start citation refresh');
         this.loadJobs();
       },
     });
@@ -189,13 +207,13 @@ export class SyncComponent implements OnDestroy {
   // fetches Scholar newest-first and stops at the first paper older than their
   // latest stored PubYear, so existing papers aren't touched. Roughly 1 SerpAPI
   // credit each, more only when they actually have new papers.
-  triggerNewPapers() {
+  async triggerNewPapers() {
     const budget = this.newBudget() || 100;
-    const ok = confirm(
-      `Scrape NEW papers only across all researchers.\n` +
-      `Each researcher costs at least 1 SerpAPI credit ` +
-      `(budget cap: ${budget}). Continue?`,
-    );
+    const ok = await this.dialog.confirm({
+      title: 'Scrape NEW papers only across all researchers?',
+      text: `Each researcher costs at least 1 SerpAPI credit (budget cap: ${budget}).`,
+      action: 'Scrape new papers',
+    });
     if (!ok) return;
     this.newTriggering.set(true);
     this.http.post(`${this.API}/scrape-new/`, {
@@ -207,7 +225,7 @@ export class SyncComponent implements OnDestroy {
       },
       error: err => {
         this.newTriggering.set(false);
-        alert(err.error?.message || err.error?.error || 'Failed to start new-papers scrape');
+        this.toast.error(err.error?.message || err.error?.error || 'Failed to start new-papers scrape');
         this.loadJobs();
       },
     });

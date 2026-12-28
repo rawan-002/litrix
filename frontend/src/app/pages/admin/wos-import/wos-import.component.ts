@@ -5,6 +5,8 @@ import { PaperDetailModalComponent } from '../../../components/paper-detail-moda
 import {
   WosGroup, WosImportApiService, WosItem, WosOverview, WosPreview, WosResult,
 } from './wos-import-api.service';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 const PAGE = 50;
 const TOO_SLOW = 'The server took too long. Nothing was saved. Try again, or export fewer records per file.';
@@ -14,7 +16,7 @@ const noAnswer = (e: any) => [0, 502, 503, 504].includes(e?.status);
 @Component({
   selector: 'app-wos-import',
   standalone: true,
-  imports: [DatePipe, RouterLink, PaperDetailModalComponent],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, DatePipe, RouterLink, PaperDetailModalComponent],
   templateUrl: './wos-import.component.html',
 })
 export class WosImportComponent implements OnInit {

@@ -1,12 +1,7 @@
-<div class="max-w-6xl mx-auto">
-  <div class="flex items-baseline justify-between mb-8 flex-wrap gap-3">
-    <div>
-      <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Audit Log</h1>
-      <p class="text-sm text-ink-500 mt-1">All actions across the platform</p>
-    </div>
-    <div class="flex items-center gap-2">
+<div class="page">
+  <app-page-header heading="Audit Log" help="All actions across the platform">
       <select [ngModel]="actionFilter()" (ngModelChange)="actionFilter.set($event); load()"
-              class="text-xs px-3 py-1.5 rounded-lg border border-ink-200 bg-white">
+              aria-label="Action" class="h-10 px-3 rounded-lg border border-ink-200 bg-white text-sm text-ink-700">
         <option value="">All actions</option>
         <option value="auth.login">Logins</option>
         <option value="auth.logout">Logouts</option>
@@ -14,15 +9,14 @@
         <option value="user.">User changes</option>
         <option value="profile.">Profile updates</option>
       </select>
-    </div>
-  </div>
+  </app-page-header>
 
   @if (loading()) {
-    <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
+    <app-loading />
+  } @else if (loadFailed()) {
+    <app-load-error message="Could not load the audit log." (retry)="load()" />
   } @else if (logs().length === 0) {
-    <div class="bg-white rounded-2xl shadow-card p-12 text-center text-ink-400 text-sm">
-      No audit log entries
-    </div>
+    <app-empty heading="No audit log entries" />
   } @else {
     <!-- Below xl: one card per entry. -->
     <ul class="xl:hidden grid md:grid-cols-2 gap-3">
@@ -30,11 +24,11 @@
         <li class="bg-white rounded-2xl shadow-card p-4 min-w-0 flex flex-col gap-3">
           <div class="flex items-start justify-between gap-3">
             <div class="min-w-0"><ng-container *ngTemplateOutlet="logAction; context: { $implicit: log }" /></div>
-            <div class="shrink-0 text-[11px] text-ink-500 font-mono">{{ formatDate(log.CreatedAt) }}</div>
+            <div class="shrink-0 text-xs text-ink-500 font-mono">{{ formatDate(log.CreatedAt) }}</div>
           </div>
           <div class="min-w-0"><ng-container *ngTemplateOutlet="logUser; context: { $implicit: log }" /></div>
           <div class="min-w-0 text-xs text-ink-500"><ng-container *ngTemplateOutlet="logTarget; context: { $implicit: log }" /></div>
-          <div class="mt-auto text-[10px] text-ink-400 font-mono break-all">IP: {{ log.IpAddress || '-' }}</div>
+          <div class="mt-auto text-xs text-ink-500 font-mono break-all">IP: {{ log.IpAddress || '-' }}</div>
         </li>
       }
     </ul>
@@ -43,7 +37,7 @@
     <div class="hidden xl:block bg-white rounded-2xl shadow-card overflow-hidden">
       <table class="w-full table-fixed text-sm">
         <thead class="bg-ink-50 border-b border-ink-100">
-          <tr class="text-left text-[10px] uppercase tracking-wider text-ink-500">
+          <tr class="text-left text-xs uppercase tracking-wider text-ink-500">
             <th class="px-4 py-3 font-medium w-44">Time</th>
             <th class="px-4 py-3 font-medium">User</th>
             <th class="px-4 py-3 font-medium w-56">Action</th>
@@ -66,7 +60,7 @@
               <td class="px-4 py-3 text-xs text-ink-500">
                 <ng-container *ngTemplateOutlet="logTarget; context: { $implicit: log }" />
               </td>
-              <td class="px-4 py-3 text-[10px] text-ink-400 font-mono break-all">
+              <td class="px-4 py-3 text-xs text-ink-500 font-mono break-all">
                 {{ log.IpAddress || '-' }}
               </td>
             </tr>
@@ -79,11 +73,11 @@
   <!-- Pieces shared by the card and table views. -->
   <ng-template #logUser let-log>
     <div class="text-xs text-ink-900 break-words" dir="auto">{{ log.FullName_En || log.FullName_Ar || '-' }}</div>
-    <div class="text-[10px] text-ink-400 truncate" [title]="log.Email || ''">{{ log.Email || 'system' }}</div>
+    <div class="text-xs text-ink-500 truncate" [title]="log.Email || ''">{{ log.Email || 'system' }}</div>
   </ng-template>
 
   <ng-template #logAction let-log>
-    <span class="inline-block max-w-full break-words text-[11px] px-2 py-0.5 rounded font-mono" [class]="badgeClass(log.Action)">
+    <span class="inline-block max-w-full break-words text-xs px-2 py-0.5 rounded font-mono" [class]="badgeClass(log.Action)">
       {{ log.Action }}
     </span>
   </ng-template>
@@ -95,7 +89,7 @@
       -
     }
     @if (formatMeta(log.Metadata)) {
-      <div class="text-[10px] text-ink-400 mt-1 font-mono truncate" [title]="formatMeta(log.Metadata)">
+      <div class="text-xs text-ink-500 mt-1 font-mono truncate" [title]="formatMeta(log.Metadata)">
         {{ formatMeta(log.Metadata) }}
       </div>
     }

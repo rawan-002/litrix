@@ -14,6 +14,8 @@ import { AffiliationReviewApiService } from './affiliation-review-api.service';
 import { QueuePaper } from './affiliation-review.models';
 import { ApiErrorInfo, affiliationReviewApiError } from './affiliation-review-error.util';
 import { WosEvidenceComponent } from '../../../shared/wos-evidence/wos-evidence.component';
+import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
+import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
 type YearFilter = '2024' | 'all';
 type HasDoiFilter = '' | 'true' | 'false';
@@ -21,7 +23,7 @@ type HasDoiFilter = '' | 'true' | 'false';
 @Component({
   selector: 'app-affiliation-review-queue',
   standalone: true,
-  imports: [WosEvidenceComponent, CommonModule],
+  imports: [LoadErrorComponent, EmptyComponent, LoadingComponent, PageHeaderComponent, WosEvidenceComponent, CommonModule],
   templateUrl: './queue-list.component.html',
 })
 export class QueueListComponent {

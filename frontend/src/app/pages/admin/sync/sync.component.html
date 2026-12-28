@@ -1,12 +1,11 @@
-<div class="max-w-6xl mx-auto space-y-6">
-  <div>
-    <h1 class="text-2xl font-semibold text-ink-900 tracking-tight">Sync Control</h1>
-    <p class="text-sm text-ink-500 mt-1">
+<div class="page space-y-6">
+  <app-page-header heading="Sync Control">
+    <span help>
       Trigger publication sync from Scholar or ORCID. Researchers synced
       in the last <span class="font-semibold">{{ cooldownDays() }} days</span>
       are in cooldown - use Force to override.
-    </p>
-  </div>
+    </span>
+  </app-page-header>
 
   <!-- Citation refresh (numbers only) -->
   <div class="bg-white rounded-2xl shadow-card p-5">
@@ -21,30 +20,29 @@
       </div>
       <div class="flex items-end gap-3 flex-wrap">
         <div>
-          <label class="block text-[10px] uppercase tracking-wider text-ink-400 mb-1">
+          <label class="block text-xs uppercase tracking-wider text-ink-500 mb-1">
             Scope
           </label>
           <select [ngModel]="citScope()" (ngModelChange)="citScope.set($event)"
-                  class="px-3 py-1.5 rounded-lg border border-ink-200 text-xs
+                  class="h-10 px-3 rounded-lg border border-ink-200 text-sm
                          focus:border-accent outline-none bg-white">
             <option value="missing">Missing citations only</option>
             <option value="all">All papers</option>
           </select>
         </div>
         <div>
-          <label class="block text-[10px] uppercase tracking-wider text-ink-400 mb-1"
+          <label class="block text-xs uppercase tracking-wider text-ink-500 mb-1"
                  title="Paid Google Scholar lookups for papers OpenAlex can't resolve. 0 = free OpenAlex only.">
             SerpAPI budget
           </label>
           <input type="number" min="0" max="500"
                  [ngModel]="citBudget()" (ngModelChange)="citBudget.set($event)"
-                 class="px-3 py-1.5 rounded-lg border border-ink-200 text-xs w-24
+                 class="h-10 px-3 rounded-lg border border-ink-200 text-sm w-24
                         focus:border-accent outline-none" />
         </div>
         <button (click)="triggerCitations()"
                 [disabled]="citTriggering() || citRunning()"
-                class="text-xs px-4 py-2 rounded-lg bg-ink-900 text-white
-                       hover:bg-ink-700 disabled:opacity-50">
+                class="btn btn-primary">
           @if (citRunning()) {
             Running...
           } @else if (citTriggering()) {
@@ -56,7 +54,7 @@
       </div>
     </div>
     @if (citRunning()) {
-      <div class="mt-3 text-[11px] text-blue-700 bg-blue-50 rounded-lg px-3 py-2">
+      <div class="mt-3 text-xs text-accent bg-accent-light rounded-lg px-3 py-2">
         A citation refresh is in progress - track it under Recent Jobs below.
         Only one refresh can run at a time.
       </div>
@@ -82,19 +80,18 @@
       </div>
       <div class="flex items-end gap-3 flex-wrap">
         <div>
-          <label class="block text-[10px] uppercase tracking-wider text-ink-400 mb-1"
+          <label class="block text-xs uppercase tracking-wider text-ink-500 mb-1"
                  title="Hard cap on SerpAPI calls. A researcher with no new papers costs exactly 1 call.">
             SerpAPI budget
           </label>
           <input type="number" min="1" max="500"
                  [ngModel]="newBudget()" (ngModelChange)="newBudget.set($event)"
-                 class="px-3 py-1.5 rounded-lg border border-ink-200 text-xs w-24
+                 class="h-10 px-3 rounded-lg border border-ink-200 text-sm w-24
                         focus:border-accent outline-none" />
         </div>
         <button (click)="triggerNewPapers()"
                 [disabled]="newTriggering() || newRunning()"
-                class="text-xs px-4 py-2 rounded-lg bg-ink-900 text-white
-                       hover:bg-ink-700 disabled:opacity-50">
+                class="btn btn-primary">
           @if (newRunning()) {
             Running...
           } @else if (newTriggering()) {
@@ -106,7 +103,7 @@
       </div>
     </div>
     @if (newRunning()) {
-      <div class="mt-3 text-[11px] text-blue-700 bg-blue-50 rounded-lg px-3 py-2">
+      <div class="mt-3 text-xs text-accent bg-accent-light rounded-lg px-3 py-2">
         A new-papers scrape is in progress - track it under Recent Jobs below.
         Only one scrape can run at a time.
       </div>
@@ -122,15 +119,15 @@
           <div class="py-2 border-b border-ink-100 last:border-0">
             <div class="flex items-center justify-between gap-3 text-sm">
               <div class="flex items-center gap-3 min-w-0">
-                <span class="text-[11px] px-2 py-0.5 rounded-full font-medium" [class]="statusBadge(j.Status)">
+                <span class="text-xs px-2 py-0.5 rounded-full font-medium" [class]="statusBadge(j.Status)">
                   {{ j.Status }}
                 </span>
                 <span class="text-ink-700 truncate" [attr.dir]="jobLabelDir(j)">
                   {{ jobLabel(j) }}
                 </span>
-                <span class="text-[10px] text-ink-400 font-mono">{{ j.Source }}</span>
+                <span class="text-xs text-ink-500 font-mono">{{ j.Source }}</span>
               </div>
-              <span class="text-[10px] text-ink-400 flex-shrink-0">
+              <span class="text-xs text-ink-500 flex-shrink-0">
                 {{ formatDateTime(j.FinishedAt || j.StartedAt || j.CreatedAt) }}
               </span>
             </div>
@@ -151,25 +148,29 @@
            placeholder="Search researcher..."
            class="h-10 px-4 rounded-lg border border-ink-200 text-sm w-full sm:w-64
                   focus:border-accent outline-none" />
-    <span class="text-xs text-ink-400">{{ filtered().length }} researchers</span>
+    <span class="text-xs text-ink-500">{{ filtered().length }} researchers</span>
   </div>
 
   @if (loading()) {
-    <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
+    <app-loading />
+  } @else if (loadFailed()) {
+    <app-load-error message="Could not load the researchers." (retry)="load()" />
+  } @else if (!filtered().length) {
+    <app-empty [heading]="search() ? 'No researchers match your search' : 'No researchers yet'" />
   } @else {
     <!-- Below xl: one card per researcher. -->
     <ul class="xl:hidden grid md:grid-cols-2 gap-3">
       @for (r of filtered(); track r.UserID) {
         <li class="bg-white rounded-2xl shadow-card p-4 min-w-0 flex flex-col gap-3">
           <div class="min-w-0"><ng-container *ngTemplateOutlet="syncName; context: { $implicit: r }" /></div>
-          <div class="text-[10px] text-ink-500 font-mono" [class.hidden]="!r.Scholar_ID && !r.Orcid_ID"><ng-container *ngTemplateOutlet="syncIds; context: { $implicit: r }" /></div>
+          <div class="text-xs text-ink-500 font-mono" [class.hidden]="!r.Scholar_ID && !r.Orcid_ID"><ng-container *ngTemplateOutlet="syncIds; context: { $implicit: r }" /></div>
           <dl class="grid grid-cols-2 gap-3 text-xs">
             <div class="min-w-0">
-              <dt class="text-ink-400">Papers</dt>
+              <dt class="text-ink-500">Papers</dt>
               <dd class="text-ink-700 font-medium mt-0.5 break-words">{{ r.papers }}</dd>
             </div>
             <div class="min-w-0">
-              <dt class="text-ink-400">Last sync</dt>
+              <dt class="text-ink-500">Last sync</dt>
               <dd class="text-ink-600 mt-0.5 break-words"><ng-container *ngTemplateOutlet="syncLast; context: { $implicit: r }" /></dd>
             </div>
           </dl>
@@ -182,7 +183,7 @@
     <div class="hidden xl:block bg-white rounded-2xl shadow-card overflow-hidden">
       <table class="w-full table-fixed text-sm">
         <thead class="bg-ink-50 border-b border-ink-100">
-          <tr class="text-left text-[10px] uppercase tracking-wider text-ink-500">
+          <tr class="text-left text-xs uppercase tracking-wider text-ink-500">
             <th class="px-4 py-3 font-medium">Researcher</th>
             <th class="px-4 py-3 font-medium w-52">IDs</th>
             <th class="px-4 py-3 font-medium w-24">Papers</th>
@@ -196,7 +197,7 @@
               <td class="px-4 py-3">
                 <ng-container *ngTemplateOutlet="syncName; context: { $implicit: r }" />
               </td>
-              <td class="px-4 py-3 text-[10px] text-ink-500 font-mono">
+              <td class="px-4 py-3 text-xs text-ink-500 font-mono">
                 <ng-container *ngTemplateOutlet="syncIds; context: { $implicit: r }" />
               </td>
               <td class="px-4 py-3 text-sm text-ink-700 font-medium">{{ r.papers }}</td>
@@ -218,7 +219,7 @@
     <div class="text-sm font-medium text-ink-900 break-words" dir="auto">
       {{ r.FullName_En || r.FullName_Ar || r.Email }}
     </div>
-    <div class="text-xs text-ink-400 truncate" [title]="r.Email || ''">{{ r.Email }}</div>
+    <div class="text-xs text-ink-500 truncate" [title]="r.Email || ''">{{ r.Email }}</div>
   </ng-template>
 
   <ng-template #syncIds let-r>
@@ -229,7 +230,7 @@
   <ng-template #syncLast let-r>
     <div>{{ formatDate(r.LastSyncedAt) }}</div>
     @if (r.is_in_cooldown) {
-      <div class="text-[10px] text-amber-600 mt-0.5">
+      <div class="text-xs text-amber-700 mt-0.5">
         cooldown · {{ daysUntil(r.cooldown_until) }}d left
       </div>
     }
@@ -243,9 +244,7 @@
           <button (click)="forceSync(r.UserID, 'scholar', r.papers)"
                   [disabled]="triggering() !== null"
                   title="Force re-sync - bypasses the cooldown"
-                  [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
-                  class="rounded-lg border border-amber-300
-                         text-amber-700 hover:bg-amber-50 disabled:opacity-50">
+                  [class.flex-1]="card" class="btn btn-secondary px-3">
             Force Scholar
           </button>
         }
@@ -253,9 +252,7 @@
           <button (click)="forceSync(r.UserID, 'orcid', r.papers)"
                   [disabled]="triggering() !== null"
                   title="Force re-sync - bypasses the cooldown"
-                  [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
-                  class="rounded-lg border border-amber-300
-                         text-amber-700 hover:bg-amber-50 disabled:opacity-50">
+                  [class.flex-1]="card" class="btn btn-secondary px-3">
             Force ORCID
           </button>
         }
@@ -264,18 +261,14 @@
         @if (r.Scholar_ID) {
           <button (click)="trigger(r.UserID, 'scholar')"
                   [disabled]="triggering() !== null"
-                  [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
-                  class="rounded-lg bg-ink-900 text-white
-                         hover:bg-ink-700 disabled:opacity-50">
+                  [class.flex-1]="card" class="btn btn-primary px-3">
             Scholar
           </button>
         }
         @if (r.Orcid_ID) {
           <button (click)="trigger(r.UserID, 'orcid')"
                   [disabled]="triggering() !== null"
-                  [ngClass]="card ? 'h-10 flex-1 text-sm' : 'h-8 px-3 text-xs'"
-                  class="rounded-lg border border-ink-200
-                         hover:bg-ink-50 disabled:opacity-50">
+                  [class.flex-1]="card" class="btn btn-secondary px-3">
             ORCID
           </button>
         }

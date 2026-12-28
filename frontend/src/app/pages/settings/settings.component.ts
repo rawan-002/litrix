@@ -7,12 +7,13 @@ import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
 import { AuthService } from '../../core/services/auth.service';
 import { environment } from '../../../environments/environment';
+import { PageHeaderComponent } from '../../shared/page-header/page-header.component';
 
 
 @Component({
   selector: 'app-settings',
   standalone: true,
-  imports: [CommonModule, ReactiveFormsModule],
+  imports: [PageHeaderComponent, CommonModule, ReactiveFormsModule],
   templateUrl: './settings.component.html',
 })
 export class SettingsComponent {
