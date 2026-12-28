@@ -5,6 +5,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { Subject, catchError, firstValueFrom, map, of, switchMap } from 'rxjs';
 import { DuplicatePapersApiService } from './duplicate-papers-api.service';
 import { MergePlan } from './duplicate-papers.models';
+import { classificationText, conflictText, riskText, survivorReasonText } from './duplicate-papers-text.util';
 import { FriendlyApiError, friendlyApiError } from './duplicate-papers-error.util';
 
 type PairRequest = { survivorId: number; loserId: number } | 'invalid';
@@ -24,6 +25,11 @@ export class PlanReviewComponent {
   private route = inject(ActivatedRoute);
   private router = inject(Router);
   private destroyRef = inject(DestroyRef);
+
+  readonly classification = classificationText;
+  readonly survivorReason = survivorReasonText;
+  readonly conflict = conflictText;
+  readonly risk = riskText;
 
   readonly plan = signal<MergePlan | null>(null);
   readonly loading = signal(true);

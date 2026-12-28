@@ -25,18 +25,44 @@
 
     <nav class="flex-1 px-3 py-4 overflow-y-auto">
       @for (section of navSections(); track section.heading) {
-        @if (section.heading) {
+        @if (section.collapsible && !navSections()[$index - 1].collapsible) {
+          <div class="border-t border-ink-100 mx-3 mt-4 mb-3"></div>
+        }
+        @if (section.collapsible) {
+          <button type="button" (click)="toggleGroup(section)"
+                  [attr.aria-expanded]="isOpen(section)" [attr.aria-disabled]="hasOpenPage(section) || null"
+                  [class.cursor-default]="hasOpenPage(section)"
+                  class="w-full min-h-9 mt-1 first:mt-0 px-3 flex items-center gap-2 rounded-lg text-left
+                         text-xs font-medium text-ink-600 hover:bg-ink-50 transition-colors">
+            <span class="flex-1">{{ section.heading }}</span>
+            @if (!isOpen(section) && waitingIn(section) > 0) {
+              <span class="min-w-[20px] h-5 px-1.5 rounded-full bg-accent text-white text-[10px] font-semibold
+                           flex items-center justify-center" title="Waiting for a decision">
+                {{ waitingIn(section) }}
+              </span>
+            }
+            @if (!hasOpenPage(section)) {
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                   stroke-linecap="round" stroke-linejoin="round"
+                   class="w-4 h-4 text-ink-400 transition-transform" [class.rotate-90]="isOpen(section)">
+                <path d="m9 18 6-6-6-6" />
+              </svg>
+            }
+          </button>
+        } @else if (section.heading) {
           <div class="text-[10px] uppercase tracking-wider text-ink-400 px-3 mt-6 mb-2">
             {{ section.heading }}
           </div>
         }
-        <ul class="space-y-0.5">
-          @for (item of section.items; track item.route) {
-            <li>
-              <ng-container *ngTemplateOutlet="navLink; context: { item: item }" />
-            </li>
-          }
-        </ul>
+        @if (isOpen(section)) {
+          <ul class="space-y-0.5" [class.mb-2]="section.collapsible">
+            @for (item of section.items; track item.route) {
+              <li>
+                <ng-container *ngTemplateOutlet="navLink; context: { item: item }" />
+              </li>
+            }
+          </ul>
+        }
       }
     </nav>
 

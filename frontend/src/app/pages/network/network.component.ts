@@ -8,12 +8,15 @@
 // Hidden Gems surfaces high-overlap researchers you've never co-authored with.
 import {
   Component, OnInit, OnDestroy, inject, signal,
-  ElementRef, ViewChild, AfterViewInit,
+  ElementRef, ViewChild, AfterViewInit, computed,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Router } from '@angular/router';
+import { Subject, catchError, debounceTime, of, switchMap } from 'rxjs';
+import { LitrixApiService } from '../../services/litrix-api.service';
+import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { AuthService } from '../../core/services/auth.service';
 import { environment } from '../../../environments/environment';
 
@@ -124,10 +127,58 @@ export class NetworkComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private simulation?: d3.Simulation<NetNode, NetEdge>;
 
+  // An account without papers, such as Admin, has no graph of its own: it picks
+  // a researcher first.
+  readonly choosing = signal<boolean>(false);
+  readonly hasOwnGraph = signal<boolean>(true);
+  readonly isSelf = computed(() => this.centreLitrixId() === this.auth.user()?.litrix_id);
+
+  private readonly api = inject(LitrixApiService);
+  private readonly search$ = new Subject<string>();
+  readonly searchText = signal('');
+  readonly searchState = signal<'idle' | 'searching' | 'done' | 'failed'>('idle');
+  readonly found = signal<{ litrix_id: string; name: string; dept: string; papers: number }[]>([]);
+
   ngOnInit(): void {
-    const user = this.auth.user();
-    const lit = user?.litrix_id || 'Lit-000001';
-    this.centreLitrixId.set(lit);
+    this.search$.pipe(
+      debounceTime(250),
+      switchMap(q => q.length < 2 ? of(null) : this.api.search(q).pipe(catchError(() => of('failed' as const)))),
+    ).subscribe(answer => {
+      this.found.set(answer?.profiles?.map(p => ({
+        litrix_id: p.litrix_id, name: researcherPrimaryName(p, p.litrix_id), dept: p.department_name || '', papers: p.papers,
+      })) ?? []);
+      this.searchState.set(answer === null ? 'idle' : answer === 'failed' ? 'failed' : 'done');
+    });
+
+    const own = this.auth.user()?.litrix_id;
+    if (!own) {
+      this.chooseResearcher();
+      return;
+    }
+    this.centreLitrixId.set(own);
+    this.fetch();
+  }
+
+  onSearch(text: string): void {
+    this.searchText.set(text);
+    const q = text.trim();
+    this.searchState.set(q.length < 2 ? 'idle' : 'searching');
+    this.search$.next(q);
+  }
+
+  chooseResearcher(): void {
+    this.hasOwnGraph.set(false);
+    this.simulation?.stop();
+    this.data.set(null);
+    this.error.set(null);
+    this.selectedNode.set(null);
+    this.loading.set(false);
+    this.choosing.set(true);
+  }
+
+  openResearcher(litrixId: string): void {
+    this.choosing.set(false);
+    this.centreLitrixId.set(litrixId);
     this.fetch();
   }
 
@@ -135,6 +186,7 @@ export class NetworkComponent implements OnInit, AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.simulation?.stop();
+    this.search$.complete();
   }
 
   setMode(m: NetMode): void {
@@ -160,11 +212,19 @@ export class NetworkComponent implements OnInit, AfterViewInit, OnDestroy {
       `${environment.apiBaseUrl}/researchers/${lit}/network/`, { params }
     ).subscribe({
       next: payload => {
+        if (this.isSelf() && !payload.center.papers) {
+          this.chooseResearcher();
+          return;
+        }
         this.data.set(payload);
         this.loading.set(false);
         this.renderWhenReady(payload, 0);
       },
       error: err => {
+        if (this.isSelf() && err.status === 404) {
+          this.chooseResearcher();
+          return;
+        }
         this.error.set(err.error?.error || 'Could not load the network.');
         this.loading.set(false);
       },
@@ -405,6 +465,10 @@ export class NetworkComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   resetCentre(): void {
+    if (!this.hasOwnGraph()) {
+      this.chooseResearcher();
+      return;
+    }
     const me = this.auth.user()?.litrix_id;
     if (me) {
       this.centreLitrixId.set(me);

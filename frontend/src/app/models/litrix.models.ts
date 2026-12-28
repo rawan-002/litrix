@@ -260,10 +260,14 @@ export interface SearchPaperResult {
   publisher: string | null;
 }
 
+export type SearchTab = 'publications' | 'books' | 'researchers';
+
 export interface SearchResponse {
   profiles: SearchProfileResult[];
   papers: SearchPaperResult[];
   papers_has_more: boolean;
+  /** Matches behind each tab, whatever tab was asked for. `profiles` holds only the first ones. */
+  counts?: Record<SearchTab, number>;
   has_full_access: boolean;
   /** Only with a month filter: papers left out because only their year is known. */
   month_unknown_count?: number;

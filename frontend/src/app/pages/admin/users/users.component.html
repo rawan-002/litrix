@@ -19,6 +19,43 @@
     </div>
   </div>
 
+  <div class="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center gap-2 mb-5">
+    <select [ngModel]="departmentFilter()" (ngModelChange)="departmentFilter.set($event)"
+            aria-label="Department" class="h-10 px-3 rounded-lg border border-ink-200 bg-white text-sm text-ink-700 w-full sm:w-auto sm:max-w-[14rem]">
+      <option [ngValue]="'all'">All departments</option>
+      @for (d of departments(); track d.department_id) {
+        <option [ngValue]="d.department_id">{{ d.department_name }}</option>
+      }
+      <option [ngValue]="null">No department</option>
+    </select>
+    <select [ngModel]="roleFilter()" (ngModelChange)="roleFilter.set($event)"
+            aria-label="Role" class="h-10 px-3 rounded-lg border border-ink-200 bg-white text-sm text-ink-700 w-full sm:w-auto sm:max-w-[14rem]">
+      <option [ngValue]="'all'">All roles</option>
+      @for (r of roles(); track r.RoleID) {
+        <option [ngValue]="r.RoleID">{{ r.Name }}</option>
+      }
+      <option [ngValue]="null">No role</option>
+    </select>
+    <select [ngModel]="statusFilter()" (ngModelChange)="statusFilter.set($event)"
+            aria-label="Status" class="h-10 px-3 rounded-lg border border-ink-200 bg-white text-sm text-ink-700 w-full sm:w-auto sm:max-w-[14rem]">
+      <option value="all">Any status</option>
+      <option value="active">Active</option>
+      <option value="inactive">Inactive</option>
+      <option value="unverified">Email unverified</option>
+      <option value="no-email">No email yet</option>
+    </select>
+    <select [ngModel]="sort()" (ngModelChange)="sort.set($event)"
+            aria-label="Sort" class="h-10 px-3 rounded-lg border border-ink-200 bg-white text-sm text-ink-700 w-full sm:w-auto sm:max-w-[14rem]">
+      <option value="name">Name A-Z</option>
+      <option value="name-desc">Name Z-A</option>
+      <option value="newest">Newest first</option>
+    </select>
+    @if (hasFilter()) {
+      <button type="button" (click)="clearFilters()"
+              class="h-10 px-3 text-sm text-ink-500 hover:text-ink-900 transition text-left">Clear filters</button>
+    }
+  </div>
+
   @if (loading()) {
     <div class="text-center py-12 text-ink-400 text-sm">Loading...</div>
   } @else if (filtered().length === 0) {
@@ -38,7 +75,13 @@
               <ng-container *ngTemplateOutlet="accountStatus; context: { $implicit: u }" />
             </div>
           </div>
-          <dl class="grid grid-cols-2 gap-3 text-xs">
+          <dl class="grid grid-cols-3 gap-3 text-xs">
+            <div class="min-w-0">
+              <dt class="text-ink-400">Role</dt>
+              <dd class="text-ink-600 mt-0.5 break-words">
+                <ng-container *ngTemplateOutlet="role; context: { $implicit: u }" />
+              </dd>
+            </div>
             <div class="min-w-0">
               <dt class="text-ink-400">Rank</dt>
               <dd class="text-ink-600 mt-0.5 break-words">{{ rankLabel(u.AcademicRank) }}</dd>
@@ -49,10 +92,8 @@
             </div>
           </dl>
           <div class="mt-auto">
-            <div class="text-xs text-ink-400 mb-1">Role</div>
-            <ng-container *ngTemplateOutlet="roleSelect; context: { $implicit: u, card: true }" />
+            <ng-container *ngTemplateOutlet="actions; context: { $implicit: u, card: true }" />
           </div>
-          <ng-container *ngTemplateOutlet="actions; context: { $implicit: u, card: true }" />
         </li>
       }
     </ul>
@@ -63,7 +104,7 @@
         <thead class="bg-ink-50 border-b border-ink-100">
           <tr class="text-left text-[10px] uppercase tracking-wider text-ink-500">
             <th class="px-4 py-3 font-medium">User</th>
-            <th class="px-4 py-3 font-medium w-48">Role</th>
+            <th class="px-4 py-3 font-medium w-36">Role</th>
             <th class="px-4 py-3 font-medium w-36">Rank</th>
             <th class="px-4 py-3 font-medium w-28">Status</th>
             <th class="px-4 py-3 font-medium w-28">Last Login</th>
@@ -76,8 +117,8 @@
               <td class="px-4 py-3">
                 <ng-container *ngTemplateOutlet="identity; context: { $implicit: u }" />
               </td>
-              <td class="px-4 py-3">
-                <ng-container *ngTemplateOutlet="roleSelect; context: { $implicit: u, card: false }" />
+              <td class="px-4 py-3 text-xs text-ink-600">
+                <ng-container *ngTemplateOutlet="role; context: { $implicit: u }" />
               </td>
               <td class="px-4 py-3 text-xs text-ink-600">
                 {{ rankLabel(u.AcademicRank) }}
@@ -114,7 +155,7 @@
     <div class="font-medium text-ink-900 break-words" dir="auto">
       {{ displayName(u) }}
     </div>
-    <div class="text-xs text-ink-400 truncate" [title]="u.Email || ''">{{ u.Email }}</div>
+    <div class="text-xs text-ink-400 truncate" [title]="email(u)">{{ email(u) || 'No email yet' }}</div>
     <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
       <!-- UserType pill - quick visual cue for the role tier -->
       <span class="text-[10px] px-1.5 py-0.5 rounded font-medium"
@@ -151,32 +192,13 @@
         Inactive
       </span>
     }
-    @if (!u.EmailVerified) {
+    @if (isUnverified(u)) {
       <span class="text-[10px] text-amber-600">unverified</span>
     }
   </ng-template>
 
-  <ng-template #roleSelect let-u let-card="card">
-    <!-- [ngValue]/ngModel, not [value]/$event.target.value: plain
-         DOM [value] binds against <option> elements that don't
-         exist yet on first render (roles() loads via a separate,
-         later HTTP call), so it never matches and silently shows
-         "- No role -" for every row regardless of the real
-         RoleID - confirmed live, every row's actual RoleID was
-         correct in the DB the whole time. ngValue re-matches
-         once the options arrive; the Edit modal already used it
-         for the same select and never had this bug. -->
-    <select [ngModel]="u.RoleID"
-            (ngModelChange)="changeRole(u, $event)"
-            [disabled]="busyId() === u.UserID"
-            [attr.aria-label]="'Role for ' + displayName(u)"
-            [ngClass]="card ? 'h-10 px-3 text-sm rounded-lg' : 'px-2 py-1 text-xs rounded'"
-            class="w-full border border-ink-200 bg-white disabled:opacity-50">
-      <option [ngValue]="null">- No role -</option>
-      @for (r of roles(); track r.RoleID) {
-        <option [ngValue]="r.RoleID">{{ r.Name }}</option>
-      }
-    </select>
+  <ng-template #role let-u>
+    {{ u.role_name || 'No role' }}
     @if (busyId() === u.UserID) {
       <span class="text-[10px] text-ink-400">saving…</span>
     }
@@ -230,6 +252,11 @@
           Change rank
         </button>
         <button type="button" role="menuitem" tabindex="-1"
+                (click)="chooseMenuItem(u, 'role')"
+                class="block w-full min-h-10 px-4 text-left text-ink-700 hover:bg-ink-50">
+          Change role
+        </button>
+        <button type="button" role="menuitem" tabindex="-1"
                 (click)="chooseMenuItem(u, 'active')"
                 class="block w-full min-h-10 px-4 text-left text-ink-700 hover:bg-ink-50">
           {{ u.IsActive ? 'Deactivate' : 'Activate' }}
@@ -272,7 +299,7 @@
             <div>
               <label class="block text-xs font-medium text-ink-600 mb-1">Email</label>
               <input type="email"
-                     [ngModel]="f.email"
+                     [ngModel]="f.email" placeholder="No email yet"
                      (ngModelChange)="patchForm('email', $event)"
                      class="w-full px-3 py-2 rounded-lg border border-ink-200 text-sm
                             focus:border-accent outline-none">
@@ -387,6 +414,13 @@
             (re-sync, profile-claim, or password reset).
           </div>
 
+          @if (confirmingEditRole()) {
+            <p role="alert" class="mt-5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-900">
+              Change the role of <strong dir="auto">{{ displayName(eu) }}</strong>
+              from <strong>{{ eu.role_name || 'No role' }}</strong> to <strong>{{ roleName(f.role_id) }}</strong>?
+            </p>
+          }
+
           <div class="flex justify-end gap-2 mt-5">
             <button (click)="cancelEdit()"
                     class="px-4 py-2 rounded-lg text-sm text-ink-700
@@ -397,7 +431,7 @@
                     [disabled]="savingEdit()"
                     class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
                            hover:bg-ink-700 transition disabled:opacity-50">
-              {{ savingEdit() ? 'Saving…' : 'Save changes' }}
+              {{ savingEdit() ? 'Saving…' : confirmingEditRole() ? 'Yes, change role and save' : 'Save changes' }}
             </button>
           </div>
         </div>
@@ -461,6 +495,42 @@
         </div>
       </div>
     }
+  }
+
+  <!-- Role change modal -->
+  @if (roleUser(); as ru) {
+    <div class="fixed inset-0 z-50 flex items-center justify-center px-4 bg-ink-900/40 backdrop-blur-sm"
+         (click)="roleUser.set(null)">
+      <div role="dialog" aria-modal="true" aria-labelledby="role-title"
+           class="bg-white rounded-2xl shadow-hover max-w-md w-full p-6 max-h-[90vh] overflow-y-auto"
+           (click)="$event.stopPropagation()">
+        <h3 id="role-title" class="text-lg font-semibold text-ink-900">Change role</h3>
+        <p class="text-xs text-ink-500 mt-1 mb-5 break-words" dir="auto">{{ displayName(ru) }}</p>
+        <label for="new-role" class="block text-xs font-medium text-ink-600 mb-1">New role</label>
+        <select id="new-role" [ngModel]="newRoleId()" (ngModelChange)="newRoleId.set($event)"
+                class="w-full px-3 py-2 rounded-lg border border-ink-200 text-sm bg-white">
+          <option [ngValue]="null">- No role -</option>
+          @for (r of roles(); track r.RoleID) {
+            <option [ngValue]="r.RoleID">{{ r.Name }}</option>
+          }
+        </select>
+        <p class="mt-4 text-sm text-ink-600 break-words" aria-live="polite">
+          @if (newRoleId() === ru.RoleID) {
+            Current role: <strong>{{ ru.role_name || 'No role' }}</strong>
+          } @else {
+            Change the role of <strong dir="auto">{{ displayName(ru) }}</strong>
+            from <strong>{{ ru.role_name || 'No role' }}</strong> to <strong>{{ roleName(newRoleId()) }}</strong>?
+          }
+        </p>
+        <div class="flex justify-end gap-2 mt-5">
+          <button (click)="roleUser.set(null)"
+                  class="px-4 py-2 rounded-lg text-sm text-ink-700 hover:bg-ink-100 transition">Cancel</button>
+          <button (click)="confirmRoleChange()" [disabled]="newRoleId() === ru.RoleID"
+                  class="px-4 py-2 rounded-lg bg-ink-900 text-white text-sm font-medium
+                         hover:bg-ink-700 transition disabled:opacity-50">Change role</button>
+        </div>
+      </div>
+    </div>
   }
 
   <!-- Rank change modal -->
@@ -540,7 +610,7 @@
               <span class="font-semibold text-ink-900" dir="auto">
                 {{ displayName(target) }}
               </span>
-              - <span class="text-ink-400">{{ target.Email }}</span>
+              - <span class="text-ink-400">{{ email(target) || 'No email yet' }}</span>
             </p>
           </div>
         </div>

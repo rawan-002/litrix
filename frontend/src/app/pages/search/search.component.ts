@@ -16,7 +16,7 @@ import { LitrixApiService } from '../../services/litrix-api.service';
 import { AffiliationService } from '../../core/services/affiliation.service';
 import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import {
-  SearchProfileResult, SearchPaperResult,
+  SearchProfileResult, SearchPaperResult, SearchTab,
 } from '../../models/litrix.models';
 import { PaperDetailModalComponent } from
   '../../components/paper-detail-modal/paper-detail-modal.component';
@@ -51,7 +51,7 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
     { key: 'books'        as const, label: 'Books' },
     { key: 'researchers'  as const, label: 'Researchers' },
   ];
-  readonly activeTab = signal<'publications' | 'books' | 'researchers'>('publications');
+  readonly activeTab = signal<SearchTab>('publications');
 
   // Sub-filter within the Publications tab.
   readonly pubTypes = [
@@ -80,8 +80,38 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
     return undefined;
   }
 
-  setTab(t: 'publications' | 'books' | 'researchers') {
+  setTab(t: SearchTab) {
     this.activeTab.set(t);
+  }
+
+  // Matches per tab. Empty when the server does not send them yet.
+  readonly counts = signal<Partial<Record<SearchTab, number>>>({});
+  /** The tab that papers() was loaded for. Another tab waits for its own answer. */
+  readonly papersTab = signal<SearchTab | null>(null);
+  readonly waiting = computed(() => this.activeTab() !== 'researchers' && !this.rangeReversed()
+    && this.papersTab() !== this.activeTab());
+
+  /** For an empty tab: where the results are. Its own tab too, when only its sub-filter is empty. */
+  readonly elsewhere = computed(() => this.tabs
+    .map(t => ({ ...t, count: this.counts()[t.key] ?? 0 }))
+    .filter(t => t.count > 0));
+
+  showResultsIn(t: SearchTab) {
+    if (t === 'publications') this.pubType.set('all');
+    if (t === 'books') this.bookType.set('all');
+    this.activeTab.set(t);
+  }
+
+  private shownFor = '';
+
+  /** A new text opens the first tab with results, unless the open tab has some. */
+  private openTabWithResults(q: string) {
+    if (q === this.shownFor) return;
+    this.shownFor = q;
+    const counts = this.counts();
+    if (counts[this.activeTab()] !== 0) return;
+    const first = this.tabs.find(t => counts[t.key]);
+    if (first) this.showResultsIn(first.key);
   }
   setPubType(v: 'all' | 'Journal' | 'Conference') {
     this.pubType.set(v);
@@ -166,6 +196,8 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
           if (q.length < 2) {
             this.profiles.set([]);
             this.papers.set([]);
+            this.counts.set({});
+            this.shownFor = '';
             this.hasSearched.set(false);
             this.monthUnknown.set(0);
             this.error.set(null);
@@ -176,7 +208,9 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
           this.error.set(null);
           // Every fresh query restarts paging from the first page.
           this.paperLimit.set(this.PAGE);
+          const tab = this.activeTab();
           return this.api.search(q, this.PAGE, this.albahaOnly(), this.venueTypeParam(), this.monthRange()).pipe(
+            map(res => ({ res, q, tab })),
             catchError(err => {
               this.error.set(
                 err?.error?.error ||
@@ -185,19 +219,25 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
               );
               this.profiles.set([]);
               this.papers.set([]);
+              this.counts.set({});
+              this.papersTab.set(tab);
               return of(null);
             }),
           );
         }),
       )
-      .subscribe(res => {
+      .subscribe(answer => {
         this.loading.set(false);
-        if (!res) return;
+        if (!answer) return;
+        const { res, q, tab } = answer;
         this.profiles.set(res.profiles ?? []);
         this.papers.set(res.papers ?? []);
         this.papersHasMore.set(!!res.papers_has_more);
         this.monthUnknown.set(res.month_unknown_count ?? 0);
         this.hasFullAccess.set(!!res.has_full_access);
+        this.papersTab.set(tab);
+        this.counts.set(res.counts ?? {});
+        this.openTabWithResults(q);
       });
 
     // Hydrate from ?q= so refresh and shared links work.
@@ -233,6 +273,8 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
     this.profiles.set([]);
     this.papers.set([]);
     this.papersHasMore.set(false);
+    this.counts.set({});
+    this.shownFor = '';
     this.monthUnknown.set(0);
     this.paperLimit.set(this.PAGE);
     this.hasSearched.set(false);

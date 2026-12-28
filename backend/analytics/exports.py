@@ -191,7 +191,7 @@ def export_excel(request):
         # query so the HoD filter drops in cleanly without juggling param order.
         year_strs = [str(y) for y in years]
         with connection.cursor() as cur:
-            # Researchers + active (scoped to current dept positions).
+            # Researchers, and those whose data was synced at least once (scoped to current dept positions).
             if scoped:
                 cur.execute('''
                     SELECT COUNT(DISTINCT u."UserID"),
@@ -266,7 +266,7 @@ def export_excel(request):
 
         # Four cards in a row, each spanning two columns (A-B, C-D, E-F, G-H).
         cards = [
-            ('Researchers',  str(r_total),                f'{r_active} active'),
+            ('Researchers',  str(r_total),                f'{r_active} synced at least once'),
             ('Publications', f'{p_total:,}',              f'{p_q1} in Q1 journals'),
             ('Citations',    f'{c_total:,}',              f'received in {years_label}'),
             ('h-index',      str(avg_h or 0),             'avg h-index'),

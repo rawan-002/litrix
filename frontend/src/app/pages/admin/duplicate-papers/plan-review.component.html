@@ -27,7 +27,7 @@
               [class.text-green-700]="plan()!.confidence === 'high'"
               [class.bg-amber-50]="plan()!.confidence !== 'high'"
               [class.text-amber-700]="plan()!.confidence !== 'high'">
-          {{ plan()!.classification }}
+          {{ classification(plan()!.classification) }}
         </span>
         @if (plan()!.requires_human_approval) {
           <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">
@@ -38,24 +38,24 @@
 
       <div class="grid grid-cols-2 gap-4 text-sm">
         <div>
-          <div class="text-xs text-ink-400 mb-1">Survivor (kept)</div>
+          <div class="text-xs text-ink-400 mb-1">Paper to keep</div>
           <div class="font-medium text-ink-900">Paper #{{ plan()!.survivor }}</div>
           @if (plan()!.survivor_reason) {
-            <div class="text-xs text-ink-500 mt-1">{{ plan()!.survivor_reason }}</div>
+            <div class="text-xs text-ink-500 mt-1">{{ survivorReason(plan()!.survivor_reason!) }}</div>
           }
         </div>
         <div>
-          <div class="text-xs text-ink-400 mb-1">Loser (merged away)</div>
+          <div class="text-xs text-ink-400 mb-1">Paper to remove</div>
           <div class="font-medium text-ink-900">Paper #{{ plan()!.loser }}</div>
         </div>
       </div>
 
       @if (plan()!.unresolved_conflicts.length > 0) {
         <div class="bg-red-50 border border-red-100 rounded-xl p-4">
-          <div class="text-sm font-medium text-red-700 mb-2">Blocked -- unresolved conflicts</div>
+          <div class="text-sm font-medium text-red-700 mb-2">Cannot be merged yet</div>
           <ul class="text-xs text-red-600 space-y-1 list-disc pl-4">
             @for (c of plan()!.unresolved_conflicts; track $index) {
-              <li>{{ c | json }}</li>
+              <li>{{ conflict(c) }}</li>
             }
           </ul>
         </div>
@@ -63,17 +63,17 @@
 
       @if (plan()!.data_loss_risks.length > 0) {
         <div class="bg-amber-50 border border-amber-100 rounded-xl p-4">
-          <div class="text-sm font-medium text-amber-700 mb-2">Data-loss warnings</div>
+          <div class="text-sm font-medium text-amber-700 mb-2">What would be lost</div>
           <ul class="text-xs text-amber-700 space-y-1 list-disc pl-4">
-            @for (risk of plan()!.data_loss_risks; track $index) {
-              <li>{{ risk }}</li>
+            @for (item of plan()!.data_loss_risks; track $index) {
+              <li>{{ risk(item) }}</li>
             }
           </ul>
         </div>
       }
 
       <details class="text-xs text-ink-500">
-        <summary class="cursor-pointer text-ink-400">Full backend plan detail</summary>
+        <summary class="cursor-pointer text-ink-400">Technical details</summary>
         <pre class="mt-2 bg-ink-50 rounded-lg p-3 overflow-x-auto">{{ plan() | json }}</pre>
       </details>
 

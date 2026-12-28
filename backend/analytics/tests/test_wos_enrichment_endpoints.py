@@ -263,7 +263,7 @@ class EndpointTests(unittest.TestCase):
 
     def test_search_without_months_is_unchanged(self):
         plain = self.get(views.universal_search, REVIEWER, {'q': 'zebrafish'}).data
-        self.assertEqual(set(plain), {'profiles', 'papers', 'papers_has_more', 'has_full_access'})
+        self.assertEqual(set(plain), {'profiles', 'papers', 'papers_has_more', 'has_full_access', 'counts'})
 
     # -- reports -------------------------------------------------------------
 

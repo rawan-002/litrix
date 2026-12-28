@@ -214,6 +214,7 @@ describe('OverviewDashboardComponent numbers per year', () => {
     fixture.detectChanges();
     expect(text(fixture)).toContain('Publications 2024-2026');
     expect(text(fixture)).toContain('publications, 2025-2026');
+    expect(text(fixture)).toContain('synced at least once');
     expect(text(fixture)).toContain('Department Research Statistics 2025-2026');
     expect(text(fixture)).toContain('Received in these years, by papers of any year');
   });

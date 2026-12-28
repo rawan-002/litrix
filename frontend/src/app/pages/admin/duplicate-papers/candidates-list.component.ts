@@ -4,6 +4,8 @@ import { Router, RouterLink } from '@angular/router';
 import { firstValueFrom } from 'rxjs';
 import { DuplicatePapersApiService } from './duplicate-papers-api.service';
 import { CandidateGroup } from './duplicate-papers.models';
+import { keepReasonText, matchReasonText } from './duplicate-papers-text.util';
+import { latexToText } from '../../../shared/utils/latex-text';
 import { FriendlyApiError, friendlyApiError } from './duplicate-papers-error.util';
 
 @Component({
@@ -15,6 +17,12 @@ import { FriendlyApiError, friendlyApiError } from './duplicate-papers-error.uti
 export class CandidatesListComponent {
   private api = inject(DuplicatePapersApiService);
   private router = inject(Router);
+
+  readonly title = latexToText;
+  readonly keepReason = keepReasonText;
+  matchReasons(group: CandidateGroup): string {
+    return [...new Set(group.match_reasons.map(matchReasonText))].join(' · ');
+  }
 
   // The backend's own response shape is {count, limit, offset, results} --
   // a real total count exists for this endpoint (unlike approvals(), see

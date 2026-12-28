@@ -217,3 +217,78 @@ describe('PublicDashboardComponent - what a visitor sees while and after loading
     expect(http.match(r => r.url.includes('/overview/?year=2026')).length).toBe(1);
   });
 });
+
+describe('PublicDashboardComponent - researchers table', () => {
+  const RESEARCHERS = Array.from({ length: 60 }, (_, i) => ({
+    user_id: i, litrix_id: `Lit-${String(i).padStart(6, '0')}`, full_name_ar: '', full_name_en: `Person ${String(i).padStart(2, '0')}`,
+    department_id: i % 2 + 1, department_name: i % 2 ? 'IT' : 'CS', academic_rank: ['Lecturer', 'Professor', null][i % 3],
+    specialization: null, h_index: 0, total_papers: 100 - i, total_citations: i, photo_url: null,
+  }));
+
+  function open() {
+    TestBed.configureTestingModule({
+      imports: [PublicDashboardComponent],
+      providers: [
+        provideHttpClient(), provideHttpClientTesting(), provideRouter([]),
+        { provide: ActivatedRoute, useValue: { paramMap: new BehaviorSubject(convertToParamMap({ tenantSlug: 'uni' })) } },
+      ],
+    });
+    const fixture = TestBed.createComponent(PublicDashboardComponent);
+    fixture.detectChanges();
+    TestBed.inject(HttpTestingController).match(r => !r.url.includes('/kpis/')).forEach(r => r.flush(
+      r.request.url.includes('/overview/')
+        ? { total_papers: 1, total_researchers: 60, total_citations: 1, q1_papers: 1, avg_h_index: 1, dashboard_years: [2025] }
+        : { results: r.request.url.includes('/researchers/') ? RESEARCHERS : [] }));
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    return {
+      fixture, cmp: fixture.componentInstance, el,
+      names: () => [...el.querySelectorAll('tbody tr')].map(r => r.querySelector('p')!.textContent!.trim()),
+      click: (text: string) => {
+        [...el.querySelectorAll('button')].find(b => b.textContent!.trim().startsWith(text))!.click();
+        fixture.detectChanges();
+      },
+    };
+  }
+
+  it('shows 25 rows, and 25 more on request', () => {
+    const { el, names, click } = open();
+    expect(names().length).toBe(25);
+    expect(el.textContent!.replace(/\s+/g, ' ')).toContain('Showing 25 of 60 researchers');
+    click('Show more');
+    expect(names().length).toBe(50);
+    click('Show more');
+    expect(names().length).toBe(60);
+    expect(el.textContent).not.toContain('Show more');
+  });
+
+  it('searches the whole list by name and starts again at 25 rows', () => {
+    const { fixture, cmp, el, names, click } = open();
+    click('Show more');
+    cmp.researcherSearch.set('57 person');       // the words in any order
+    fixture.detectChanges();
+    expect(names()).toEqual(['Person 57']);
+    cmp.researcherSearch.set('');
+    fixture.detectChanges();
+    expect(names().length).toBe(25);
+    cmp.researcherSearch.set('nobody');
+    fixture.detectChanges();
+    expect(el.textContent).toContain('No researchers found for this filter.');
+  });
+
+  it('sorts by every column, numbers from the highest and ranks from Professor', () => {
+    const { el, names, click, cmp } = open();
+    expect(names()[0]).toBe('Person 00');                 // most papers first, as the server sends it
+    click('Citations');
+    expect(names()[0]).toBe('Person 59');
+    expect(el.querySelector('th[aria-sort=descending]')!.textContent).toContain('Citations');
+    click('Citations');
+    expect(names()[0]).toBe('Person 00');
+    click('Rank');
+    expect(cmp.filteredResearchers().map(r => r.academic_rank)).toEqual(
+      [...Array(20).fill('Professor'), ...Array(20).fill('Lecturer'), ...Array(20).fill(null)]);
+    click('Name');
+    click('Name');
+    expect(names()[0]).toBe('Person 59');
+  });
+});

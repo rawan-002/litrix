@@ -69,18 +69,18 @@
                   [class.text-amber-700]="group.confidence === 'review'">
               {{ group.confidence === 'high' ? 'High confidence' : 'Needs review' }}
             </span>
-            <span class="text-xs text-ink-400">{{ group.match_reasons.join(', ') }}</span>
+            <span class="text-xs text-ink-400">{{ matchReasons(group) }}</span>
           </div>
 
           <div class="text-sm text-ink-900 font-medium mb-1">
-            Keep: {{ group.kept.title }}
-            <span class="text-ink-400 font-normal">({{ group.keep_reason }}, {{ group.kept.citations }} citations)</span>
+            Keep: {{ title(group.kept.title) }}
+            <span class="block text-xs text-ink-500 font-normal mt-0.5">{{ keepReason(group.keep_reason) }} · {{ group.kept.citations }} citations</span>
           </div>
 
           <div class="mt-3 space-y-2">
             @for (loser of group.losers; track loser.paper_id) {
               <div class="flex items-center justify-between gap-3 text-sm bg-ink-50 rounded-lg px-4 py-2.5">
-                <span class="text-ink-600 truncate">{{ loser.title }}</span>
+                <span class="text-ink-600 truncate">{{ title(loser.title) }}</span>
                 <button (click)="reviewPair(group.kept.paper_id, loser.paper_id)"
                         class="px-3 py-1.5 rounded-lg bg-ink-900 text-white text-xs font-medium
                                hover:bg-ink-700 transition shrink-0">

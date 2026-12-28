@@ -87,9 +87,9 @@ describe('UsersComponent - actions menu', () => {
     expect(triggers()[0].getAttribute('aria-expanded')).toBe('false');
     open(0);
     expect(triggers()[0].getAttribute('aria-expanded')).toBe('true');
-    expect(labels()).toEqual(['Transfer department', 'Change rank', 'Deactivate', 'Delete']);
+    expect(labels()).toEqual(['Transfer department', 'Change rank', 'Change role', 'Deactivate', 'Delete']);
     open(1);
-    expect(labels()).toEqual(['Transfer department', 'Change rank', 'Activate', 'Delete']);
+    expect(labels()).toEqual(['Transfer department', 'Change rank', 'Change role', 'Activate', 'Delete']);
   });
 
   it('keeps one menu open and closes on outside press, Escape, scroll and toggle', () => {
@@ -202,5 +202,108 @@ describe('UsersComponent - Web of Science ResearcherID', () => {
     expect(shown).toHaveBeenCalledWith(error);
     expect(cmp.editForm()?.wos_researcher_id).toBe('F-6616-2012');
     shown.mockRestore();
+  });
+});
+
+describe('UsersComponent - names, roles and filters', () => {
+  const person = (UserID: number, extra: object) => ({
+    ...base, UserID, DepartmentID: null, DepartmentName: null, IsCurrentPosition: null, RoleID: 1, role_name: 'Researcher', ...extra,
+  });
+  const USERS = [
+    person(1, { FirstName: 'Zahra', LastName: 'Example', DepartmentID: 10, DepartmentName: 'CS', IsCurrentPosition: true }),
+    person(2, { FirstName: null, LastName: null, FullName_Ar: 'اسم للاختبار', Email: 'pending.2@litrix.placeholder', EmailVerified: false }),
+    person(3, { FirstName: null, LastName: null, Email: 'scholar.x3@litrix.placeholder', EmailVerified: false, RoleID: null, role_name: null }),
+    person(4, { FirstName: 'Adam', LastName: 'Sample', EmailVerified: false, IsActive: false, RoleID: 2, role_name: 'HoD' }),
+  ];
+
+  function setup() {
+    TestBed.configureTestingModule({
+      imports: [UsersComponent], providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const http = TestBed.inject(HttpTestingController);
+    const fixture = TestBed.createComponent(UsersComponent);
+    http.expectOne(r => r.url.endsWith('/users/')).flush({ users: USERS });
+    http.expectOne(r => r.url.endsWith('/roles/')).flush({ roles: [{ RoleID: 1, Name: 'Researcher' }, { RoleID: 2, Name: 'HoD' }] });
+    http.expectOne(r => r.url.endsWith('/departments/')).flush({ departments: [{ department_id: 10, department_name: 'CS' }] });
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    const cmp = fixture.componentInstance;
+    const ids = () => cmp.filtered().map(u => u.UserID);
+    const row = (id: number) => root.querySelectorAll('tbody tr')[ids().indexOf(id)].textContent!.replace(/\s+/g, ' ');
+    return { fixture, http, root, cmp, ids, row, user: (id: number) => cmp.users().find(u => u.UserID === id)! };
+  }
+  const click = (root: HTMLElement, text: string) =>
+    [...root.querySelectorAll('button')].find(b => b.textContent!.trim() === text)!.click();
+
+  it('never shows a placeholder address, and falls back to the Arabic name, then to the id', () => {
+    const { root, cmp, row, user } = setup();
+    expect(root.textContent).not.toContain('litrix.placeholder');
+    expect(row(2)).toContain('اسم للاختبار No email yet');
+    expect(row(3)).toContain('User #3 No email yet');
+    cmp.askEdit(user(2));
+    expect(cmp.editForm()!.email).toBe('');
+    cmp.search.set('pending');
+    expect(cmp.filtered()).toEqual([]);
+  });
+
+  it('leaves the placeholder address alone when something else is saved', () => {
+    const { cmp, http, user } = setup();
+    cmp.askEdit(user(2));
+    cmp.patchForm('first_name', 'New');
+    cmp.saveEdit();
+    expect(http.expectOne(r => r.method === 'PATCH').request.body).toEqual({ first_name: 'New' });
+  });
+
+  it('says unverified only for a real address', () => {
+    const { row } = setup();
+    expect([1, 2, 3, 4].map(id => row(id).includes('unverified'))).toEqual([false, false, false, true]);
+  });
+
+  it('shows the role as text and changes it from the menu after naming the person and both roles', () => {
+    const { fixture, http, root, cmp, row, user } = setup();
+    expect(root.querySelector('tbody select, ul > li select')).toBeNull();
+    expect(row(4)).toContain('HoD');
+    expect(row(3)).toContain('No role');
+    cmp.chooseMenuItem(user(1), 'role');
+    cmp.confirmRoleChange();                      // the same role: nothing is sent
+    cmp.newRoleId.set(2);
+    fixture.detectChanges();
+    const dialog = root.querySelector('[role=dialog]')!;
+    expect(dialog.textContent!.replace(/\s+/g, ' ')).toContain('Change the role of Zahra Example from Researcher to HoD?');
+    [...dialog.querySelectorAll('button')].at(-1)!.click();
+    expect(http.expectOne(r => r.method === 'PATCH' && r.url.endsWith('/users/1/')).request.body).toEqual({ role_id: 2 });
+  });
+
+  it('asks once more before Edit saves a new role', () => {
+    const { fixture, http, root, cmp, user } = setup();
+    cmp.askEdit(user(1));
+    cmp.patchForm('role_id', 2);
+    cmp.saveEdit();
+    http.expectNone(r => r.method === 'PATCH');
+    fixture.detectChanges();
+    expect(root.querySelector('[role=alert]')!.textContent!.replace(/\s+/g, ' '))
+      .toContain('Change the role of Zahra Example from Researcher to HoD?');
+    click(root, 'Yes, change role and save');
+    expect(http.expectOne(r => r.method === 'PATCH').request.body).toEqual({ role_id: 2 });
+  });
+
+  it('filters by department, role and status, and sorts by name', () => {
+    const { cmp, ids } = setup();
+    const named = ids().filter(id => id !== 2);
+    expect(named).toEqual([4, 3, 1]);             // Adam, User #3, Zahra
+    cmp.sort.set('name-desc');
+    expect(ids().filter(id => id !== 2)).toEqual([1, 3, 4]);
+    cmp.sort.set('newest');
+    expect(ids()).toEqual([1, 2, 3, 4]);          // the order of the server
+    cmp.departmentFilter.set(10);
+    expect(ids()).toEqual([1]);
+    cmp.departmentFilter.set(null);
+    expect(ids()).toEqual([2, 3, 4]);
+    cmp.roleFilter.set(null);
+    expect(ids()).toEqual([3]);
+    cmp.clearFilters();
+    const byStatus = (s: 'active' | 'inactive' | 'unverified' | 'no-email') => { cmp.statusFilter.set(s); return ids(); };
+    expect([byStatus('active'), byStatus('inactive'), byStatus('unverified'), byStatus('no-email')])
+      .toEqual([[1, 2, 3], [4], [4], [2, 3]]);
   });
 });

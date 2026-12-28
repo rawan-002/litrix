@@ -1,8 +1,12 @@
 import {
-  Component, inject, signal, computed, OnInit, HostListener,
+  Component, inject, signal, computed, OnInit, HostListener, DestroyRef,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { RouterOutlet, RouterLink, RouterLinkActive, Router } from '@angular/router';
+import { RouterOutlet, RouterLink, RouterLinkActive, Router, NavigationEnd } from '@angular/router';
+import { HttpClient } from '@angular/common/http';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { Observable, filter, map } from 'rxjs';
+import { environment } from '../../../environments/environment';
 import { AuthService } from '../../core/services/auth.service';
 import { NotificationsService } from '../../core/services/notifications.service';
 import { LitrixApiService } from '../../services/litrix-api.service';
@@ -20,12 +24,23 @@ interface NavItem {
   badge?: () => number;
 }
 
-// Sidebar sections, rendered as three separate lists with a small header
-// between them so the nav reads as organized instead of one long flat
-// column - everyday items, then admin-only tools, then account links.
+// Sidebar sections: everyday items, then the admin tools in groups that open
+// and close, then account links.
 interface NavSection {
   heading: string | null;
   items: NavItem[];
+  collapsible?: boolean;
+}
+
+const OPEN_GROUPS_KEY = 'litrix_nav_open';
+
+function storedOpenGroups(): string[] {
+  try {
+    const stored = JSON.parse(localStorage.getItem(OPEN_GROUPS_KEY) || '[]');
+    return Array.isArray(stored) ? stored : [];
+  } catch {
+    return [];
+  }
 }
 
 
@@ -41,6 +56,8 @@ export class LayoutComponent implements OnInit {
   protected affiliation = inject(AffiliationService);
   private api = inject(LitrixApiService);
   private router = inject(Router);
+  private http = inject(HttpClient);
+  private destroyRef = inject(DestroyRef);
 
   readonly userMenuOpen = signal(false);
 
@@ -56,10 +73,81 @@ export class LayoutComponent implements OnInit {
   ngOnInit() {
     this.notifs.load(true).subscribe({ error: () => {} });
     this.reloadPendingReports();
+    this.followNavigation();
+    this.navSections().flatMap(s => s.items).filter(i => i.route in this.waitingSources)
+      .forEach(i => this.loadWaiting(i.route));
     // Refresh the cached user so fields added after their last login (e.g.
     // photo_url) populate without forcing a re-login. Silent on failure -
     // the stored session stays valid.
     this.auth.fetchMe().subscribe({ error: () => {} });
+  }
+
+  // --- groups of the sidebar ---
+  private readonly openGroups = signal<string[]>(storedOpenGroups());
+  private readonly currentUrl = signal(this.router.url);
+
+  private isAt(route: string, url: string): boolean {
+    const path = url.split(/[?#]/)[0];
+    return path === route || path.startsWith(route + '/');
+  }
+
+  /** The group of the open page. It cannot be closed. */
+  hasOpenPage(section: NavSection): boolean {
+    return section.items.some(i => this.isAt(i.route, this.currentUrl()));
+  }
+
+  isOpen(section: NavSection): boolean {
+    return !section.collapsible || this.hasOpenPage(section) || this.openGroups().includes(section.heading!);
+  }
+
+  toggleGroup(section: NavSection) {
+    if (this.hasOpenPage(section)) return;
+    const name = section.heading!;
+    this.openGroups.update(open => open.includes(name) ? open.filter(g => g !== name) : [...open, name]);
+    try {
+      localStorage.setItem(OPEN_GROUPS_KEY, JSON.stringify(this.openGroups()));
+    } catch { /* storage is off: the choice lasts until the page is closed */ }
+  }
+
+  /** Waiting items of a closed group, so they are not hidden with it. */
+  waitingIn(section: NavSection): number {
+    return section.items.reduce((sum, i) => sum + (i.badge?.() ?? 0), 0);
+  }
+
+  // --- waiting items on the review links ---
+  // The lists of the review pages, asked for one row where they send a total.
+  private readonly waitingSources: Record<string, () => Observable<number>> = {
+    '/admin/affiliation-review': () => this.http
+      .get<{ total: number }>(`${environment.apiBaseUrl}/affiliation-review/papers/?limit=1`).pipe(map(r => r.total)),
+    '/admin/author-reconciliation': () => this.http
+      .get<{ pending: number }>(`${environment.apiBaseUrl}/admin/author-review-queue/stats/`).pipe(map(r => r.pending)),
+    '/admin/paper-submissions': () => this.http
+      .get<{ results: unknown[] }>(`${environment.apiBaseUrl}/paper-submissions/?role=reviewer&limit=100`)
+      .pipe(map(r => r.results.length)),
+  };
+  private readonly waiting = signal<Record<string, number>>({});
+
+  private reviewLink(label: string, icon: string, route: string): NavItem {
+    return { label, icon, route, badge: () => this.waiting()[route] ?? 0 };
+  }
+
+  private loadWaiting(route: string) {
+    this.waitingSources[route]().subscribe({
+      next: n => this.waiting.update(w => ({ ...w, [route]: n || 0 })),
+      error: () => {},   // a count is only a hint
+    });
+  }
+
+  private followNavigation() {
+    this.router.events.pipe(
+      filter((e): e is NavigationEnd => e instanceof NavigationEnd),
+      takeUntilDestroyed(this.destroyRef),
+    ).subscribe(e => {
+      // Leaving a review page: something was probably decided there.
+      const left = Object.keys(this.waitingSources).find(r => this.isAt(r, this.currentUrl()));
+      this.currentUrl.set(e.urlAfterRedirects);
+      if (left && !this.isAt(left, e.urlAfterRedirects)) this.loadWaiting(left);
+    });
   }
 
   reloadPendingReports() {
@@ -108,66 +196,50 @@ export class LayoutComponent implements OnInit {
     // Up top so it reads as a first-class feature (RAG wiring lands later).
     main.push({ label: 'Litrix AI', icon: 'sparkles', route: '/ai' });
 
-    // Admin-only tools, grouped under their own heading instead of blending
-    // into the everyday nav above.
-    const admin: NavItem[] = [];
-
-    if (this.auth.hasPermission('approve_registrations')) {
-      admin.push({ label: 'Registrations', icon: 'user-check', route: '/admin/registrations' });
-    }
-
-    if (this.auth.hasPermission('manage_users')) {
-      admin.push({ label: 'Users', icon: 'users', route: '/admin/users' });
-      admin.push({ label: 'Invitations', icon: 'mail', route: '/admin/invitations' });
-      // Same permission the backend's can_approve_merge() checks (Phase 5D/5E).
-      admin.push({ label: 'Duplicate Papers', icon: 'file-text', route: '/admin/duplicate-papers' });
-    }
-
-    // Phase 3.5, Slice 1 -- deliberately separate from manage_users (a
-    // different review queue; granting/revoking one must never silently
-    // affect the other).
-    if (this.auth.hasPermission('review_affiliation')) {
-      admin.push({ label: 'Affiliation Review', icon: 'shield-check', route: '/admin/affiliation-review' });
-    }
-
-    // By user type, not by permission: the API allows Admin accounts only.
-    if (this.auth.user()?.user_type === 'Admin') {
-      admin.push({ label: 'Author Reconciliation', icon: 'user-check', route: '/admin/author-reconciliation' });
-    }
-
-    // Phase 3.3 -- deliberately reuses approve_paper_submissions rather
-    // than a new permission: resolve_reviewer() (backend) only ever
-    // resolves a Dean/HoD, and both roles are already granted this
-    // permission (20261201_approve_paper_submissions_permission.sql), so
-    // every legitimate reviewer already holds it.
-    if (this.auth.hasPermission('approve_paper_submissions')) {
-      admin.push({ label: 'Paper Submissions', icon: 'file-text', route: '/admin/paper-submissions' });
-    }
-
-    if (this.auth.hasPermission('manage_roles')) {
-      admin.push({ label: 'Roles & Permissions', icon: 'shield-check', route: '/admin/roles' });
-    }
-
-    if (this.auth.hasPermission('view_all_researchers') ||
-        this.auth.hasPermission('view_dept_researchers')) {
-      admin.push({ label: 'Accreditation KPIs', icon: 'award', route: '/admin/kpis' });
-    }
-
-    // For campaign managers and HoD-style read access.
-    if (this.auth.hasPermission('manage_campaigns') ||
-        this.auth.hasPermission('view_campaign_reports')) {
-      admin.push({ label: 'Research Reports', icon: 'clipboard-list', route: '/admin/research-reports' });
-    }
-
-    if (this.auth.hasPermission('trigger_sync')) {
-      admin.push({ label: 'Add Paper', icon: 'file-text', route: '/admin/papers/new' });
-      admin.push({ label: 'Web of Science import', icon: 'upload', route: '/admin/wos-import' });
-      admin.push({ label: 'Sync Control', icon: 'refresh', route: '/admin/sync' });
-    }
-
-    if (this.auth.hasPermission('view_audit_log')) {
-      admin.push({ label: 'Audit Log', icon: 'scroll', route: '/admin/audit' });
-    }
+    // Admin-only tools. Each link keeps its own permission check; a group
+    // without a visible link is not shown.
+    const can = (permission: string) => this.auth.hasPermission(permission);
+    const manageUsers = can('manage_users');
+    const groups: { heading: string; items: (NavItem | false)[] }[] = [
+      { heading: 'Review', items: [
+        // Deliberately separate from manage_users: a different review queue.
+        can('review_affiliation') &&
+          this.reviewLink('Affiliation Review', 'shield-check', '/admin/affiliation-review'),
+        // By user type, not by permission: the API allows Admin accounts only.
+        this.auth.user()?.user_type === 'Admin' &&
+          this.reviewLink('Author Reconciliation', 'user-check', '/admin/author-reconciliation'),
+        // Same permission the backend's can_approve_merge() checks. No count: the
+        // server would have to compare every pair of papers for it.
+        manageUsers && { label: 'Duplicate Papers', icon: 'file-text', route: '/admin/duplicate-papers' },
+        // Every reviewer (Dean/HoD) already holds this permission.
+        can('approve_paper_submissions') &&
+          this.reviewLink('Paper Submissions', 'file-text', '/admin/paper-submissions'),
+      ] },
+      { heading: 'Data', items: [
+        can('trigger_sync') && { label: 'Add Paper', icon: 'file-text', route: '/admin/papers/new' },
+        can('trigger_sync') && { label: 'Web of Science import', icon: 'upload', route: '/admin/wos-import' },
+        can('trigger_sync') && { label: 'Sync Control', icon: 'refresh', route: '/admin/sync' },
+      ] },
+      { heading: 'Reports', items: [
+        (can('view_all_researchers') || can('view_dept_researchers')) &&
+          { label: 'Accreditation KPIs', icon: 'award', route: '/admin/kpis' },
+        // For campaign managers and HoD-style read access.
+        (can('manage_campaigns') || can('view_campaign_reports')) &&
+          { label: 'Research Reports', icon: 'clipboard-list', route: '/admin/research-reports' },
+      ] },
+      { heading: 'People', items: [
+        can('approve_registrations') && { label: 'Registrations', icon: 'user-check', route: '/admin/registrations' },
+        manageUsers && { label: 'Users', icon: 'users', route: '/admin/users' },
+        manageUsers && { label: 'Invitations', icon: 'mail', route: '/admin/invitations' },
+        can('manage_roles') && { label: 'Roles & Permissions', icon: 'shield-check', route: '/admin/roles' },
+      ] },
+      { heading: 'System', items: [
+        can('view_audit_log') && { label: 'Audit Log', icon: 'scroll', route: '/admin/audit' },
+      ] },
+    ];
+    const admin: NavSection[] = groups
+      .map(g => ({ heading: g.heading, collapsible: true, items: g.items.filter((i): i is NavItem => !!i) }))
+      .filter(g => g.items.length > 0);
 
     // Account links live here too (not just in the avatar menu at the
     // bottom) so they're reachable in one place without hunting.
@@ -176,10 +248,7 @@ export class LayoutComponent implements OnInit {
       { label: 'Notifications', icon: 'bell', route: '/notifications' },
     ];
 
-    const sections: NavSection[] = [{ heading: null, items: main }];
-    if (admin.length) sections.push({ heading: 'Administration', items: admin });
-    sections.push({ heading: 'Account', items: account });
-    return sections;
+    return [{ heading: null, items: main }, ...admin, { heading: 'Account', items: account }];
   });
 
   readonly initials = computed(() => {

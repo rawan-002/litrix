@@ -89,3 +89,76 @@ describe('SearchComponent month filter', () => {
     expect(second.textContent.toLowerCase()).not.toContain('not indexed');
   });
 });
+
+describe('SearchComponent tabs', () => {
+  let http: HttpTestingController;
+  let fixture: ReturnType<typeof TestBed.createComponent<SearchComponent>>;
+  const profile = { user_id: 1, litrix_id: 'Lit-000001', full_name_ar: null, full_name_en: 'Test Person', user_type: 'Researcher', department_name: null, papers: 3, photo_url: null };
+
+  async function type(text: string, counts?: object, extra: object = {}) {
+    fixture.componentInstance.onInput(text);
+    await settle();
+    answer(counts, extra);
+  }
+  const settle = async () => {
+    fixture.detectChanges();
+    await new Promise(r => setTimeout(r, 300));
+  };
+  function answer(counts?: object, extra: object = {}) {
+    http.expectOne(r => r.url.endsWith('/search/')).flush(
+      { profiles: [], papers: [], papers_has_more: false, has_full_access: true, counts, ...extra });
+    fixture.detectChanges();
+  }
+  const text = () => (fixture.nativeElement as HTMLElement).textContent!.replace(/\s+/g, ' ');
+  const tabs = () => [...(fixture.nativeElement as HTMLElement).querySelectorAll('.border-b.border-ink-100 > button')]
+    .map(b => b.textContent!.trim().replace(/\s+/g, ' '));
+
+  beforeEach(() => {
+    TestBed.configureTestingModule({
+      imports: [SearchComponent], providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([])],
+    });
+    http = TestBed.inject(HttpTestingController);
+    fixture = TestBed.createComponent(SearchComponent);
+    fixture.detectChanges();
+  });
+
+  it('opens the first tab with results and shows the count on every tab', async () => {
+    await type('person', { publications: 0, books: 0, researchers: 12 }, { profiles: [profile] });
+    expect(fixture.componentInstance.activeTab()).toBe('researchers');
+    expect(tabs()).toEqual(['Publications 0', 'Books 0', 'Researchers 12']);
+    expect(text()).toContain('Test Person');
+    expect(text()).toContain('The first 1 of 12 researchers');
+    expect(text()).not.toContain('No matches');
+  });
+
+  it('keeps the open tab when it has results', async () => {
+    fixture.componentInstance.setTab('researchers');
+    await type('person', { publications: 5, books: 0, researchers: 1 }, { profiles: [profile] });
+    expect(fixture.componentInstance.activeTab()).toBe('researchers');
+  });
+
+  it('says where the results are when a tab opened by hand is empty', async () => {
+    await type('person', { publications: 5, books: 0, researchers: 1 }, { papers: [paper(1)] });
+    fixture.componentInstance.setTab('books');
+    await settle();
+    expect(text()).toContain('Searching...');               // not the papers of the other tab
+    expect(text()).not.toContain('Paper 1');
+    answer({ publications: 5, books: 0, researchers: 1 });
+    expect(fixture.componentInstance.activeTab()).toBe('books');
+    expect(text()).toContain('There are results in: Publications (5) Researchers (1)');
+    [...fixture.nativeElement.querySelectorAll('button')].find((b: HTMLElement) => b.textContent!.trim() === 'Researchers (1)')!.click();
+    expect(fixture.componentInstance.activeTab()).toBe('researchers');
+  });
+
+  it('offers the whole tab when only its sub-filter is empty', async () => {
+    fixture.componentInstance.setPubType('Conference');
+    await type('person', { publications: 5, books: 0, researchers: 0 });
+    expect(text()).toContain('All publications (5)');
+  });
+
+  it('works with a server that does not send the counts yet', async () => {
+    await type('person', undefined, { papers: [paper(1)] });
+    expect(tabs()).toEqual(['Publications', 'Books', 'Researchers']);
+    expect(text()).toContain('Paper 1');
+  });
+});

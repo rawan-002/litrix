@@ -1190,7 +1190,8 @@ def universal_search(request):
                 (SELECT COUNT(*) FROM "Authors" a
                    JOIN "ResearchPaper" rps ON rps."PaperID" = a."PaperID"
                   WHERE a."UserID" = u."UserID" AND rps."ExcludedReason" IS NULL) AS papers,
-                u."PhotoURL"
+                u."PhotoURL",
+                COUNT(*) OVER () AS found
             FROM "Users" u
             -- Pick ONE current Works_In per user. If the user is HoD
             -- of a department, that row is deprioritized so the
@@ -1224,6 +1225,7 @@ def universal_search(request):
             ORDER BY papers DESC NULLS LAST, u."FullName_Ar"
             LIMIT %s
         ''', [request.user.tenant_id, like, like, like, like, like, like, PROFILE_LIMIT])
+        profile_rows = cur.fetchall()
         profiles = [
             {
                 'user_id':         r[0],
@@ -1235,7 +1237,7 @@ def universal_search(request):
                 'papers':          r[6],
                 'photo_url':       r[7],
             }
-            for r in cur.fetchall()
+            for r in profile_rows
         ]
 
         # A paper only belongs in search when at least one of its authors is a
@@ -1268,7 +1270,7 @@ def universal_search(request):
         venue_parts = [c for c in (_single_venue_clause(vt) for vt in venue_types) if c]
         venue_clause = f' AND ({" OR ".join(venue_parts)}) ' if venue_parts else ''
 
-        paper_filter = f'''
+        base_filter = f'''
             AND rp."TenantID" = %s
             AND EXISTS (
                 SELECT 1 FROM "Authors" a
@@ -1276,8 +1278,8 @@ def universal_search(request):
                   AND a."UserID" IS NOT NULL
             )
             {active_affil_clause(albaha_only, 'rp')}
-            {venue_clause}
         '''
+        paper_filter = f'{base_filter} {venue_clause}'
         text_match = """(
                    rp."Title"    ILIKE %s
                 OR rp."Title_En" ILIKE %s
@@ -1351,6 +1353,18 @@ def universal_search(request):
         ]
         add_paper_enrichment(cur, request.user.tenant_id, papers)
 
+        # How many matches each tab of the search page has, whatever tab is open.
+        cur.execute(f'''
+            SELECT COUNT(*) FILTER (WHERE {_single_venue_clause('Journal')}
+                                       OR {_single_venue_clause('Conference')}),
+                   COUNT(*) FILTER (WHERE {_single_venue_clause('Book')}
+                                       OR {_single_venue_clause('BookChapter')})
+            FROM "ResearchPaper" rp
+            LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
+            WHERE {text_match} {base_filter} {month_clause}
+        ''', [like, like, like, request.user.tenant_id])
+        publications, books = cur.fetchone()
+
         month_info = {}
         if month_filter:
             cur.execute(f'''
@@ -1365,5 +1379,10 @@ def universal_search(request):
         'papers':           papers,
         'papers_has_more':  papers_has_more,
         'has_full_access':  has_full_access,
+        'counts': {
+            'publications': publications,
+            'books':        books,
+            'researchers':  profile_rows[0][8] if profile_rows else 0,
+        },
         **month_info,
     })

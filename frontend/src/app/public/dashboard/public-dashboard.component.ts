@@ -2,7 +2,7 @@
 // hero KPIs, department cards, a yearly trend chart, and a filterable
 // researcher list. No login chrome, no admin actions.
 import {
-  Component, OnInit, signal, computed, inject, ViewChild,
+  Component, OnInit, signal, computed, linkedSignal, inject, ViewChild,
   ElementRef, AfterViewInit, DestroyRef,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
@@ -19,9 +19,11 @@ import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { yearRange } from '../../shared/utils/year-range';
 import { LoadErrorComponent, ServerWaitComponent } from '../../shared/load-state/load-state.component';
 import { COLLEGE_NAME } from '../../core/college';
-import { rankLabel } from '../../shared/utils/rank-label';
+import { RANK_OPTIONS, rankLabel } from '../../shared/utils/rank-label';
 
 Chart.register(...registerables);
+
+type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
 
 @Component({
   selector: 'app-public-dashboard',
@@ -251,7 +253,7 @@ Chart.register(...registerables);
       <!-- Trend chart -->
       <section class="max-w-7xl mx-auto px-6 py-12">
         <h2 class="text-2xl font-semibold text-gray-900 mb-6">Publications by Year</h2>
-        <div class="rounded-2xl border border-gray-100 p-6 max-w-md">
+        <div class="rounded-2xl border border-gray-100 p-6 h-80 relative">
           <canvas #trendCanvas></canvas>
         </div>
       </section>
@@ -263,11 +265,13 @@ Chart.register(...registerables);
             <h2 class="text-2xl font-semibold text-gray-900">Researchers</h2>
             <p class="mt-1 text-sm text-gray-500">Papers published in {{ scopeYears() }} and their citations to date</p>
           </div>
-          <div class="flex items-center gap-3">
-            <label class="text-sm text-gray-500">Filter by department:</label>
-            <select [ngModel]="selectedDepartmentId()"
+          <div class="flex flex-col sm:flex-row sm:items-center gap-3">
+            <input type="search" aria-label="Search researchers" placeholder="Search by name"
+                   [ngModel]="researcherSearch()" (ngModelChange)="researcherSearch.set($event)"
+                   class="h-10 w-full sm:w-56 rounded-lg border border-gray-200 px-3 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+            <select aria-label="Department" [ngModel]="selectedDepartmentId()"
                     (ngModelChange)="setDepartmentFilter($event)"
-                    class="rounded-lg border border-gray-200 px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
+                    class="h-10 rounded-lg border border-gray-200 px-3 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
               <option [ngValue]="null">All Departments</option>
               <option *ngFor="let d of departments()" [ngValue]="d.department_id">
                 {{ d.department_name }}
@@ -276,29 +280,25 @@ Chart.register(...registerables);
           </div>
         </div>
 
-        <div class="rounded-2xl border border-gray-100 overflow-hidden">
+        <div class="rounded-2xl border border-gray-100 overflow-x-auto">
           <table class="w-full">
             <thead class="bg-gray-50">
               <tr>
-                <th class="px-6 py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Name
-                </th>
-                <th class="px-6 py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Department
-                </th>
-                <th class="px-6 py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Rank
-                </th>
-                <th class="px-6 py-4 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Papers
-                </th>
-                <th class="px-6 py-4 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Citations
-                </th>
+                @for (c of columns; track c.key) {
+                  <th scope="col" class="px-6 py-2 text-xs font-medium text-gray-500 uppercase tracking-wider"
+                      [class.text-right]="c.number" [class.text-left]="!c.number" [attr.aria-sort]="sortState(c.key)">
+                    <button type="button" (click)="sortBy(c.key)"
+                            class="min-h-9 inline-flex items-center gap-1 uppercase tracking-wider hover:text-gray-900">
+                      {{ c.label }}
+                      <span aria-hidden="true" class="w-3 text-gray-400">{{
+                        sortState(c.key) === 'ascending' ? '↑' : sortState(c.key) === 'descending' ? '↓' : '' }}</span>
+                    </button>
+                  </th>
+                }
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">
-              <tr *ngFor="let r of filteredResearchers()"
+              <tr *ngFor="let r of shownResearchers()"
                   [routerLink]="['/public', tenantSlug(), 'researcher', r.litrix_id]"
                   class="hover:bg-indigo-50/30 cursor-pointer transition-colors group">
                 <td class="px-6 py-4">
@@ -338,9 +338,15 @@ Chart.register(...registerables);
             No researchers found for this filter.
           </div>
         </div>
-        <p class="mt-4 text-sm text-gray-400 text-center">
-          Showing {{ filteredResearchers().length }} of {{ researchers().length }} researchers
-        </p>
+        <div class="mt-4 text-sm text-gray-500 text-center">
+          Showing {{ shownResearchers().length }} of {{ filteredResearchers().length }} researchers
+          @if (shownResearchers().length < filteredResearchers().length) {
+            <button type="button" (click)="showMoreResearchers()"
+                    class="block mx-auto mt-2 min-h-10 px-5 rounded-full font-medium text-indigo-600 hover:bg-indigo-50 transition-colors">
+              Show more
+            </button>
+          }
+        </div>
       </section>
 
       </div>
@@ -522,11 +528,73 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
     ];
   });
 
+  // --- researchers table ----------------------------------------------
+  readonly columns: { key: SortKey; label: string; number?: boolean }[] = [
+    { key: 'name', label: 'Name' },
+    { key: 'department', label: 'Department' },
+    { key: 'rank', label: 'Rank' },
+    { key: 'papers', label: 'Papers', number: true },
+    { key: 'citations', label: 'Citations', number: true },
+  ];
+  readonly researcherSearch = signal('');
+  readonly sort = signal<{ key: SortKey; down: boolean }>({ key: 'papers', down: true });
+
+  /** Numbers start with the highest, text with A. A second click turns it around. */
+  sortBy(key: SortKey): void {
+    const now = this.sort();
+    this.sort.set({ key, down: now.key === key ? !now.down : key === 'papers' || key === 'citations' });
+  }
+
+  sortState(key: SortKey): 'ascending' | 'descending' | 'none' {
+    const { key: sorted, down } = this.sort();
+    return sorted !== key ? 'none' : down ? 'descending' : 'ascending';
+  }
+
+  private sortValue(r: ResearcherSummary, key: SortKey): string | number | null {
+    switch (key) {
+      case 'name':       return this.primaryName(r) || null;
+      case 'department': return r.department_name;
+      case 'papers':     return r.total_papers;
+      case 'citations':  return r.total_citations;
+      case 'rank': {     // from Professor down, not by letter
+        const at = RANK_OPTIONS.indexOf(rankLabel(r.academic_rank));
+        return at < 0 ? null : at;
+      }
+    }
+  }
+
   readonly filteredResearchers = computed(() => {
     const did = this.selectedDepartmentId();
-    const all = this.researchers();
-    return did == null ? all : all.filter((r) => r.department_id === did);
+    const words = this.researcherSearch().toLowerCase().split(/\s+/).filter(Boolean);
+    const { key, down } = this.sort();
+    return this.researchers()
+      .filter(r => did == null || r.department_id === did)
+      .filter(r => {
+        const text = `${this.primaryName(r)} ${r.full_name_ar ?? ''} ${r.litrix_id}`.toLowerCase();
+        return words.every(w => text.includes(w));
+      })
+      .map(r => ({ r, value: this.sortValue(r, key) }))
+      .sort((a, b) => {
+        if (a.value === b.value) return 0;
+        if (a.value === null) return 1;      // unknown values stay at the end
+        if (b.value === null) return -1;
+        const order = typeof a.value === 'number'
+          ? a.value - (b.value as number) : a.value.localeCompare(b.value as string, 'en', { sensitivity: 'base' });
+        return down ? -order : order;
+      })
+      .map(x => x.r);
   });
+
+  private readonly RESEARCHERS_STEP = 25;
+  /** Back to one step whenever the search, the filter or the order changes. */
+  private readonly researcherLimit = linkedSignal({
+    source: this.filteredResearchers, computation: () => this.RESEARCHERS_STEP,
+  });
+  readonly shownResearchers = computed(() => this.filteredResearchers().slice(0, this.researcherLimit()));
+
+  showMoreResearchers(): void {
+    this.researcherLimit.update(n => n + this.RESEARCHERS_STEP);
+  }
 
   // Avatar fallback when a researcher has no Scholar photo.
   initials(name: string | null | undefined): string {
@@ -722,15 +790,13 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
             // Two indigo shades alternating across the bars.
             backgroundColor: ['rgba(99, 102, 241, 0.85)', 'rgba(129, 140, 248, 0.85)'],
             borderRadius: 8,
-            // Wide bars read better for a two-bar comparison.
-            barThickness: 64,
+            maxBarThickness: 120,
           },
         ],
       },
       options: {
         responsive: true,
-        maintainAspectRatio: true,
-        aspectRatio: 1.2, // near-square to fit the compact card
+        maintainAspectRatio: false, // the card sets the height
         plugins: {
           legend: { display: false },
           tooltip: {

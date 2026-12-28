@@ -36,18 +36,15 @@
   <div class="flex items-center gap-1 border-b border-ink-100 mb-4">
     @for (t of tabs; track t.key) {
       <button (click)="setTab(t.key)"
-              class="px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition-colors"
+              class="px-3 sm:px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition-colors whitespace-nowrap"
               [class.border-accent]="activeTab() === t.key"
               [class.text-accent]="activeTab() === t.key"
               [class.border-transparent]="activeTab() !== t.key"
               [class.text-ink-500]="activeTab() !== t.key"
               [class.hover:text-ink-700]="activeTab() !== t.key">
         {{ t.label }}
-        @if (t.key === 'researchers' && profiles().length > 0) {
-          <span class="ml-1.5 text-xs text-ink-400">{{ profiles().length }}</span>
-        }
-        @if (t.key !== 'researchers' && activeTab() === t.key && papers().length > 0) {
-          <span class="ml-1.5 text-xs text-ink-400">{{ papers().length }}</span>
+        @if (counts()[t.key] !== undefined) {
+          <span class="ml-1 text-xs text-ink-500 tabular-nums">{{ counts()[t.key] | number }}</span>
         }
       </button>
     }
@@ -145,16 +142,13 @@
         Publications, Books and Researchers tabs filter what you see
       </div>
     </div>
-  } @else if (loading() && profiles().length === 0 && papers().length === 0) {
+  } @else if ((loading() && profiles().length === 0 && papers().length === 0) || waiting()) {
     <div class="text-center py-28 text-base text-ink-400">Searching...</div>
   } @else if (activeTab() === 'researchers') {
 
     <!-- Researchers tab -->
     @if (profiles().length === 0) {
-      <div class="bg-white rounded-2xl shadow-card p-20 text-center">
-        <p class="text-lg text-ink-700 font-medium">No matches</p>
-        <p class="text-sm text-ink-500 mt-2">Nothing found for &ldquo;{{ query() }}&rdquo;</p>
-      </div>
+      <ng-container *ngTemplateOutlet="nothing" />
     } @else {
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         @for (p of profiles(); track p.user_id) {
@@ -194,15 +188,17 @@
           </button>
         }
       </div>
+      @if ((counts().researchers ?? 0) > profiles().length) {
+        <p class="text-center pt-4 text-sm text-ink-500">
+          The first {{ profiles().length }} of {{ counts().researchers | number }} researchers. Type more of the name to find others.
+        </p>
+      }
     }
   } @else {
 
     <!-- Publications / Books tabs -->
     @if (!loading() && papers().length === 0) {
-      <div class="bg-white rounded-2xl shadow-card p-20 text-center">
-        <p class="text-lg text-ink-700 font-medium">No matches</p>
-        <p class="text-sm text-ink-500 mt-2">Nothing found for &ldquo;{{ query() }}&rdquo;</p>
-      </div>
+      <ng-container *ngTemplateOutlet="nothing" />
     } @else if (papers().length > 0) {
       <div class="bg-white rounded-2xl border border-ink-100 overflow-hidden">
         <ul class="divide-y divide-ink-100">
@@ -282,6 +278,26 @@
     }
   }
 </div>
+
+<ng-template #nothing>
+  <div class="bg-white rounded-2xl shadow-card px-6 py-16 text-center">
+    <p class="text-lg text-ink-700 font-medium">No matches here</p>
+    <p class="text-sm text-ink-500 mt-2 break-words">
+      Nothing found for &ldquo;{{ query() }}&rdquo; in this tab.
+      @if (elsewhere().length) { There are results in: }
+    </p>
+    @if (elsewhere().length) {
+      <div class="mt-4 flex flex-wrap justify-center gap-2">
+        @for (t of elsewhere(); track t.key) {
+          <button type="button" (click)="showResultsIn(t.key)"
+                  class="px-4 py-2 rounded-full text-sm font-medium text-accent hover:bg-accent-light transition-colors">
+            {{ t.key === activeTab() ? 'All ' + t.label.toLowerCase() : t.label }} ({{ t.count | number }})
+          </button>
+        }
+      </div>
+    }
+  </div>
+</ng-template>
 
 <app-paper-detail-modal
   [paperId]="selectedPaperId()"

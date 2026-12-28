@@ -226,9 +226,7 @@ def departments_list(request, tenant_slug=None):
         # concept at all): papers_count/q1_papers/total_citations are
         # attributed via department_for_paper() - same rule as
         # v_department_stats. researchers_count stays current-Works_In-based.
-        # Each CTE keeps its own pre-existing filter set exactly as before
-        # (paper_counts never filtered NOT_RETRACTED/AFFILIATION_VERIFIED;
-        # dept_citations always did) - only the department attribution changed.
+        # Papers, Q1 and citations all count official papers only, like the totals.
         cur.execute(f'''
             WITH paper_counts AS (
                 SELECT DISTINCT
@@ -241,7 +239,8 @@ def departments_list(request, tenant_slug=None):
                 JOIN "Authors" a ON a."UserID" = w."UserID"
                 JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
                 WHERE w."IsCurrentPosition" = TRUE
-                  AND rp."ExcludedReason" IS NULL
+                  AND rp."TenantID" = %s
+                  AND {OFFICIAL_SQL}
             ),
             dept_citations AS (
                 SELECT DISTINCT
@@ -289,7 +288,7 @@ def departments_list(request, tenant_slug=None):
             WHERE d."TenantID" = %s
             GROUP BY d."DepartmentID", d."DepartmentName"
             ORDER BY papers_count DESC, d."DepartmentName"
-        ''', [years, tenant_id, years, years, tenant_id])
+        ''', [tenant_id, years, tenant_id, years, years, tenant_id])
         rows = cur.fetchall()
     return response.Response({
         'results': [

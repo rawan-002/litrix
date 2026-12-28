@@ -7,6 +7,7 @@ import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
 import { isLatinName, joinEnglishName } from '../../../shared/utils/researcher-name';
+import { realEmail } from '../../../shared/utils/placeholder-email';
 import { RANK_OPTIONS, rankLabel } from '../../../shared/utils/rank-label';
 
 
@@ -67,7 +68,7 @@ interface EditForm {
   wos_researcher_id: string;
 }
 
-type MenuAction = 'transfer' | 'rank' | 'active' | 'delete';
+type MenuAction = 'transfer' | 'rank' | 'role' | 'active' | 'delete';
 
 // Offsets from the viewport edges; either top or bottom is set, depending on
 // which side of the ⋯ button has more room.
@@ -79,7 +80,7 @@ interface MenuPosition {
 }
 
 const MENU_WIDTH = 224;   // w-56
-const MENU_HEIGHT = 190;  // all items at 40px - enough to open downwards
+const MENU_HEIGHT = 230;  // all items at 40px - enough to open downwards
 const MENU_GAP = 4;       // between the button and the menu
 const VIEWPORT_MARGIN = 8;
 
@@ -111,9 +112,17 @@ export class UsersComponent {
   readonly rankLabel = rankLabel;
 
   displayName(u: User): string {
-    const fallbackEn = joinEnglishName(u.FirstName, u.LastName);
-    const en = u.ScholarDisplayName || fallbackEn;
-    return (isLatinName(en) ? en : '') || u.Email || `User #${u.UserID}`;
+    const english = [u.ScholarDisplayName, joinEnglishName(u.FirstName, u.LastName)].find(isLatinName);
+    return english || u.FullName_Ar?.trim() || `User #${u.UserID}`;
+  }
+
+  /** "" when the stored address is only a placeholder of the import. */
+  email(u: User): string {
+    return realEmail(u.Email);
+  }
+
+  roleName(id: number | null): string {
+    return id === null ? 'No role' : this.roles().find(r => r.RoleID === id)?.Name ?? `Role #${id}`;
   }
 
   // Row currently being deleted - drives its spinner / disabled state.
@@ -126,6 +135,12 @@ export class UsersComponent {
   readonly editingUser = signal<User | null>(null);
   readonly editForm   = signal<EditForm | null>(null);
   readonly savingEdit = signal(false);
+  // Saving a new role takes a second click that names the old and the new one.
+  readonly confirmingEditRole = signal(false);
+
+  // Role-change modal state; null means closed.
+  readonly roleUser = signal<User | null>(null);
+  readonly newRoleId = signal<number | null>(null);
 
   // Transfer-department modal state; null means closed.
   readonly transferringUser = signal<User | null>(null);
@@ -137,27 +152,58 @@ export class UsersComponent {
   readonly rankForm = signal<{ rank: string; effective_date: string } | null>(null);
   readonly savingRank = signal(false);
 
-  // Previously only matched Email/FullName_Ar - but the row shows
-  // displayName() (ScholarDisplayName, or First+Last), so searching the
-  // exact text on screen did nothing most of the time. Now matches
-  // everything a name could plausibly be typed as.
-  //
-  // Email is nullable in practice (3 live rows have none) even though the
-  // old User interface claimed `string` - `u.Email.toLowerCase()` crashed
-  // this whole computed for every search keystroke once one of those rows
-  // was in the list. Every field here is guarded with `|| ''` now.
+  // The search matches everything a name could be typed as. Every field can be
+  // null, so each one is guarded.
   readonly filtered = computed(() => {
     const q = this.search().trim().toLowerCase();
-    if (!q) return this.users();
-    return this.users().filter(u =>
-      (u.Email || '').toLowerCase().includes(q) ||
+    const department = this.departmentFilter(), role = this.roleFilter(), status = this.statusFilter();
+    const matches = this.users().filter(u =>
+      (department === 'all' || u.DepartmentID === department) &&
+      (role === 'all' || u.RoleID === role) &&
+      (status === 'all' || this.hasStatus(u, status)) && (!q ||
+      this.email(u).toLowerCase().includes(q) ||
       (u.FullName_Ar || '').toLowerCase().includes(q) ||
       (u.ScholarDisplayName || '').toLowerCase().includes(q) ||
       (u.FirstName || '').toLowerCase().includes(q) ||
       (u.LastName || '').toLowerCase().includes(q) ||
-      (this.displayName(u) || '').toLowerCase().includes(q)
+      this.displayName(u).toLowerCase().includes(q))
     );
+    if (this.sort() === 'newest') return matches;   // the order of the server
+    const direction = this.sort() === 'name' ? 1 : -1;
+    return matches
+      .map(u => ({ u, name: this.displayName(u) }))
+      .sort((a, b) => direction * a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }))
+      .map(x => x.u);
   });
+
+  // null means "without a department" or "without a role".
+  readonly departmentFilter = signal<number | null | 'all'>('all');
+  readonly roleFilter = signal<number | null | 'all'>('all');
+  readonly statusFilter = signal<'all' | 'active' | 'inactive' | 'unverified' | 'no-email'>('all');
+  readonly sort = signal<'name' | 'name-desc' | 'newest'>('name');
+  readonly hasFilter = computed(() => !!this.search().trim() || this.departmentFilter() !== 'all'
+    || this.roleFilter() !== 'all' || this.statusFilter() !== 'all');
+
+  clearFilters() {
+    this.search.set('');
+    this.departmentFilter.set('all');
+    this.roleFilter.set('all');
+    this.statusFilter.set('all');
+  }
+
+  private hasStatus(u: User, status: 'active' | 'inactive' | 'unverified' | 'no-email'): boolean {
+    switch (status) {
+      case 'active':     return u.IsActive;
+      case 'inactive':   return !u.IsActive;
+      case 'unverified': return this.isUnverified(u);
+      case 'no-email':   return !this.email(u);
+    }
+  }
+
+  /** Only a real address can be verified by its owner. */
+  isUnverified(u: User): boolean {
+    return !u.EmailVerified && !!this.email(u);
+  }
 
   // Lazy-render in batches instead of dumping every row into the DOM at
   // once, same pattern as the admin dashboard's classified-papers modal.
@@ -233,6 +279,7 @@ export class UsersComponent {
     switch (action) {
       case 'transfer': return this.askTransfer(u);
       case 'rank':     return this.askRankChange(u);
+      case 'role':     return this.askRoleChange(u);
       case 'active':   return this.toggleActive(u);
       case 'delete':   return this.askDelete(u);
     }
@@ -338,16 +385,15 @@ export class UsersComponent {
     this.update(user.UserID, { is_active: !user.IsActive });
   }
 
-  // roleId is null for "- No role -": the <select>'s empty-string value
-  // coerced with a bare `+` becomes 0 (Number('') === 0), not null, which
-  // used to get sent straight through and fail Users.RoleID's foreign key
-  // (0 isn't a real RoleID) with a raw DB error instead of clearing the role.
-  changeRole(user: User, roleId: number | null) {
-    const roleName = roleId ? (this.roles().find(r => r.RoleID === roleId)?.Name ?? `#${roleId}`) : 'No role';
-    if (!confirm(`Change ${this.displayName(user)}'s role to "${roleName}"?`)) {
-      this.load();  // re-render the <select> back to the unchanged value
-      return;
-    }
+  askRoleChange(user: User) {
+    this.newRoleId.set(user.RoleID);
+    this.roleUser.set(user);
+  }
+
+  confirmRoleChange() {
+    const user = this.roleUser(), roleId = this.newRoleId();
+    if (!user || roleId === user.RoleID) return;
+    this.roleUser.set(null);
     this.update(user.UserID, { role_id: roleId });
   }
 
@@ -482,9 +528,10 @@ export class UsersComponent {
   // Edit opens the modal on a clone and saves via PATCH; the row only reloads
   // on success, so a failed save never leaves the table showing wrong data.
   askEdit(user: User) {
+    this.confirmingEditRole.set(false);
     this.editingUser.set(user);
     this.editForm.set({
-      email:          user.Email || '',
+      email:          this.email(user),
       full_name_ar:   user.FullName_Ar || '',
       first_name:     user.FirstName || '',
       middle_name:    user.MiddleName || '',
@@ -509,7 +556,7 @@ export class UsersComponent {
 
     // Send only changed fields so the audit log stays clean.
     const payload: any = {};
-    if (f.email          !== (u.Email          || ''))  payload.email          = f.email.trim();
+    if (f.email          !== this.email(u))  payload.email          = f.email.trim();
     if (f.full_name_ar   !== (u.FullName_Ar    || ''))  payload.full_name_ar   = f.full_name_ar.trim();
     if (f.first_name     !== (u.FirstName      || ''))  payload.first_name     = f.first_name.trim();
     if (f.middle_name    !== (u.MiddleName     || ''))  payload.middle_name    = f.middle_name.trim();
@@ -523,6 +570,10 @@ export class UsersComponent {
 
     if (Object.keys(payload).length === 0) {
       this.cancelEdit();
+      return;
+    }
+    if ('role_id' in payload && !this.confirmingEditRole()) {
+      this.confirmingEditRole.set(true);
       return;
     }
 
@@ -545,6 +596,7 @@ export class UsersComponent {
   patchForm<K extends keyof EditForm>(key: K, value: EditForm[K]) {
     const f = this.editForm();
     if (!f) return;
+    this.confirmingEditRole.set(false);
     this.editForm.set({ ...f, [key]: value });
   }
 }

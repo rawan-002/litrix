@@ -11,7 +11,31 @@ export interface YearCitations {
   citations: number;
 }
 
-interface ChartPoint { x: number; y: number; year: number; value: number; }
+interface ChartPoint { x: number; y: number; year: number; value: number; label: LabelPlace; }
+interface XY { x: number; y: number; }
+interface LabelPlace extends XY { anchor: 'start' | 'middle' | 'end'; }
+
+/** Does the segment a-b pass through the box? Sampled, which is enough for a label. */
+function crosses(a: XY, b: XY, box: { x1: number; x2: number; y1: number; y2: number }): boolean {
+  for (let i = 0; i <= 60; i++) {
+    const x = a.x + (b.x - a.x) * i / 60, y = a.y + (b.y - a.y) * i / 60;
+    if (x > box.x1 && x < box.x2 && y > box.y1 && y < box.y2) return true;
+  }
+  return false;
+}
+
+/** Where a value can be read: above the point, else below it, else beside the last one. */
+export function placeLabel(points: XY[], i: number, text: string, floor: number): LabelPlace {
+  const p = points[i], width = text.length * 6 + 6;
+  const places: LabelPlace[] = [{ x: p.x, y: p.y - 10, anchor: 'middle' }];
+  if (p.y + 19 < floor) places.push({ x: p.x, y: p.y + 18, anchor: 'middle' });
+  if (i === points.length - 1) places.push({ x: p.x + 8, y: p.y + 3, anchor: 'start' });
+  return places.find(at => {
+    const x1 = at.anchor === 'middle' ? at.x - width / 2 : at.x;
+    const box = { x1, x2: x1 + width, y1: at.y - 9, y2: at.y + 2 };
+    return ![points[i - 1], points[i + 1]].some(q => q && crosses(p, q, box));
+  }) ?? places[0];
+}
 
 @Component({
   selector: 'app-citations-chart',
@@ -60,8 +84,9 @@ interface ChartPoint { x: number; y: number; year: number; value: number; }
                     [attr.stroke]="hovered()?.year === p.year ? '#0071e3' : '#1c1917'"
                     [attr.stroke-width]="hovered()?.year === p.year ? 3 : 2"
                     class="transition-all" />
-            <text [attr.x]="p.x" [attr.y]="p.y - 12"
-                  text-anchor="middle"
+            <text [attr.x]="p.label.x" [attr.y]="p.label.y"
+                  [attr.text-anchor]="p.label.anchor"
+                  paint-order="stroke" stroke="white" stroke-width="3" stroke-linejoin="round"
                   class="text-[10px] font-medium pointer-events-none transition-colors"
                   [class.fill-accent]="hovered()?.year === p.year"
                   [class.fill-ink-700]="!hovered() || hovered()?.year === p.year"
@@ -76,7 +101,7 @@ interface ChartPoint { x: number; y: number; year: number; value: number; }
         }
 
         @if (hovered(); as h) {
-          <g [attr.transform]="'translate(' + h.x + ',' + (h.y - 16) + ')'"
+          <g [attr.transform]="'translate(' + tip(h.x, 40, c.W - 40) + ',' + tip(h.y - 16, 28, c.H) + ')'"
              class="pointer-events-none">
             <rect x="-38" y="-26" width="76" height="22" rx="4" fill="#0071e3" />
             <text text-anchor="middle" y="-11"
@@ -104,6 +129,11 @@ export class CitationsChartComponent {
   // Unique gradient id so two charts on the same page don't collide.
   readonly gradId = `citGrad_${Math.round(Math.random() * 1e6)}`;
 
+  /** Keeps the hover box inside the chart. */
+  tip(v: number, min: number, max: number): number {
+    return Math.min(Math.max(v, min), max);
+  }
+
   readonly geometry = computed(() => {
     const series = [...this.series()]
       .filter(s => s && s.year >= this.floorYear())
@@ -111,18 +141,21 @@ export class CitationsChartComponent {
     if (!series.length) return null;
 
     const W = 500, H = this.height(),
-          padding = { top: 16, right: 16, bottom: 32, left: 36 };
+          padding = { top: 24, right: 34, bottom: 32, left: 36 };
     const innerW = W - padding.left - padding.right;
     const innerH = H - padding.top - padding.bottom;
     const max    = Math.max(...series.map(s => s.citations), 1);
 
     const xStep = series.length > 1 ? innerW / (series.length - 1) : 0;
 
-    const points: ChartPoint[] = series.map((s, i) => ({
+    const at = series.map((s, i) => ({
       x: padding.left + i * xStep,
       y: padding.top + innerH - (s.citations / max) * innerH,
       year: s.year,
       value: s.citations,
+    }));
+    const points: ChartPoint[] = at.map((p, i) => ({
+      ...p, label: placeLabel(at, i, String(p.value), padding.top + innerH),
     }));
 
     const toPath = (pts: ChartPoint[]) => pts
