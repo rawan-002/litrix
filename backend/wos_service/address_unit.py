@@ -2,6 +2,7 @@
 
     unit_of('Al Baha Univ, Fac Med, Dept Surg, Al Baha')           -> 'other'
     unit_of('Al Baha Univ, Fac Sci & Arts, Dept Comp Sci, Qilwah') -> 'ours'
+    unit_of('Al Baha Univ, Fac Sci & Arts Baljurashi, Al Baha')    -> 'unclear'
     unit_of('Al Baha Univ, Al Baha')                               -> 'unclear'
 
 Only the Web of Science import page uses it, and only for a member who is found by the
@@ -10,6 +11,8 @@ cannot read these abbreviations.
 
 'other' takes a person off the page, so it needs every unit word to be known: a word
 that is not listed here, a typo too, makes the address 'unclear', and a person decides.
+A "Sci & Arts" college without a department is 'unclear' too: these campus colleges can
+have a computing department.
 """
 from __future__ import annotations
 
@@ -46,6 +49,8 @@ _FIELDS = frozenset('''
     educ education kindergarten
 '''.split())
 
+_SCIENCE, _ARTS = frozenset(('sci', 'science', 'sciences')), frozenset(('art', 'arts'))
+
 # Words that go with a field but name none.
 _WITH_FIELD = frozenset('''
     of and the for in basic appl applied gen general internal clin clinical publ public community family prevent preventive
@@ -72,6 +77,8 @@ def unit_of(address):
     for part in re.split(r'[,;]', text):
         words = set(re.findall(r'[^\W\d_]+', part))
         fields = words & _FIELDS
+        if fields & _SCIENCE and fields & _ARTS:
+            fields -= _SCIENCE | _ARTS          # only its department says more
         if words & _UNIT_WORDS:
             if words - _UNIT_WORDS - _FIELDS - _WITH_FIELD - _PLACES:
                 return UNCLEAR          # an unknown unit

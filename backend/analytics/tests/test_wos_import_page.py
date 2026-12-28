@@ -171,7 +171,7 @@ class GroupTests(PageTest):
     def test_unit_of_an_abbreviated_address(self):
         for expected, units in {
             'other': ('Fac Med', 'Coll Sci, Dept Chem', 'Dept Phys', 'Sch Engn', 'Fac Appl Med Sci', 'Internal Med Dept',
-                      'Internal Med', 'Fac Educ', 'Coll Business Adm', 'Fac Sci & Arts Baljurashi', 'Appl Coll, Dept Nutr',
+                      'Internal Med', 'Fac Educ', 'Coll Business Adm', 'Appl Coll, Dept Nutr',
                       'Fac Nursing', 'Fac Med, Dept Med Genet', 'Faculty of Medicine, Department of Surgery'),
             'ours': ('Dept Comp Sci', 'Fac Comp & Informat', 'Fac Sci & Arts, Dept Comp Sci', 'FCSIT', 'Fac CSIT', 'Coll CS & IT',
                      'Dept Informat Technol', 'Dept Software Engn', 'Dept Cyber Secur', 'Syst & Networks Dept',
@@ -182,6 +182,14 @@ class GroupTests(PageTest):
                 for university in ('Al Baha Univ', 'AI Baha Univ'):
                     self.assertEqual(unit_of(f'{university}, {unit}, Al Baha 65779, Saudi Arabia'), expected, unit)
         self.assertEqual(unit_of('Al Baha Univ, Al Baha, Saudi Arabia'), 'unclear')
+
+    def test_a_science_and_arts_college_needs_a_department(self):
+        for address, expected in (('Al Baha Univ, Fac Sci & Arts Baljurashi, POB 1988, Al Baha', 'unclear'),
+                                  ('Al Baha Univ, Coll Arts & Sci Al Mandaq, Al Bahah', 'unclear'),
+                                  ('Al Baha Univ, Fac Sci & Arts Almakhwah, Dept Chem, Al Baha', 'other'),
+                                  ('Al Baha Univ, Fac Sci & Arts, Dept Comp Sci, Qilwah', 'ours'),
+                                  ('Al Baha Univ, Fac Sci, Al Baha', 'other')):
+            self.assertEqual(unit_of(address), expected, address)
 
     def test_a_namesake_from_another_college_is_not_suggested(self):
         name, med = 'Qahtanel, Omar', 'Al Baha Univ, Fac Med, Al Baha, Saudi Arabia'
