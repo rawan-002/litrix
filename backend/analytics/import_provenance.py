@@ -632,18 +632,18 @@ def record_outcome_psycopg2(cur, import_run_id, tenant_id, researcher_id, paper_
     )
     record_id = cur.fetchone()[0]
 
-    for field_name, value in field_values.items():
-        if value is None:
-            continue
-        provider = (provider_by_field or {}).get(field_name, source_provider)
+    # One statement for all fields: an import page can write 1,000 papers at once.
+    rows = [(paper_id, import_run_id, record_id, field_name,
+             (provider_by_field or {}).get(field_name, source_provider), str(value))
+            for field_name, value in field_values.items() if value is not None]
+    if rows:
         cur.execute(
             '''
             INSERT INTO "PaperFieldProvenance"
                 ("PaperID", "ImportRunID", "PaperImportRecordID", "FieldName",
                  "SourceProvider", "AppliedValue", "Decision")
-            VALUES (%s, %s, %s, %s, %s, %s, 'APPLIED_EMPTY')
-            ''',
-            (paper_id, import_run_id, record_id, field_name, provider, str(value)),
+            VALUES ''' + ', '.join(["(%s, %s, %s, %s, %s, %s, 'APPLIED_EMPTY')"] * len(rows)),
+            [value for row in rows for value in row],
         )
 
 

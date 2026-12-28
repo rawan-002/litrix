@@ -18,6 +18,7 @@ import time
 import unicodedata
 import urllib.parse
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 import requests
 
@@ -378,6 +379,7 @@ def _name_key(name):
     return tokens
 
 
+@lru_cache(maxsize=50_000)
 def _skeleton(token):
     """Consonant skeleton for transliteration variants: Mohammed / Muhammad
     / Mohamad, Alghamdi / Algamdi, Alqahtani / Alkahtani."""
@@ -387,12 +389,14 @@ def _skeleton(token):
     return first + re.sub(r'(.)\1+', r'\1', re.sub(r'[aeiouyw]', '', token))
 
 
+@lru_cache(maxsize=200_000)
 def _similar(a, b):
     if a == b:
         return True
     if min(len(a), len(b)) < 3:
         return False
-    if SequenceMatcher(None, a, b).ratio() >= 0.85:
+    m = SequenceMatcher(None, a, b)     # the two quick ratios are upper bounds of ratio()
+    if m.real_quick_ratio() >= 0.85 and m.quick_ratio() >= 0.85 and m.ratio() >= 0.85:
         return True
     sa, sb = _skeleton(a), _skeleton(b)
     return len(sa) >= 3 and sa == sb

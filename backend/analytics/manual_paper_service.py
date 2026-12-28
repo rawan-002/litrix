@@ -87,7 +87,7 @@ def find_doi_exact_match(cur, tenant_id, doi):
     return {"paper_id": row[0], "title": row[1], "pub_year": row[2]}
 
 
-def find_title_candidates(cur, tenant_id, title):
+def find_title_candidates(cur, tenant_id, title, papers=None):
     """Read-only. Reuses dedup_papers.norm_title() for normalization and
     dedup_papers.block_key() for the same word-based blocking strategy
     detect_groups() uses, then the SAME SequenceMatcher threshold
@@ -105,7 +105,10 @@ def find_title_candidates(cur, tenant_id, title):
     genuinely new to this tenant must still be able to surface a
     near-duplicate title. This is a documented, deliberate divergence
     from detect_groups()'s batch-dedup design, not an accidental
-    threshold invention."""
+    threshold invention.
+
+    `papers`: load_papers_for_tenant() rows the caller already has, for one
+    that asks about many titles."""
     fuzzy_key = dp.norm_title(title)
     if len(fuzzy_key) < 15:
         return []
@@ -113,7 +116,8 @@ def find_title_candidates(cur, tenant_id, title):
     if not bk:
         return []
 
-    papers = dp.load_papers_for_tenant(cur, tenant_id)
+    if papers is None:
+        papers = dp.load_papers_for_tenant(cur, tenant_id)
     candidates = []
     for pid, p in papers.items():
         if len(p["fuzzy_key"]) < 15:

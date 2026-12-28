@@ -1,0 +1,263 @@
+<div class="max-w-6xl mx-auto px-4 py-8">
+  <div class="mb-6">
+    <h1 class="text-xl font-semibold text-ink-900">Web of Science import</h1>
+    <p class="text-sm text-ink-500 mt-1">Add papers from a Web of Science export. You see everything first; nothing is saved until you confirm.</p>
+  </div>
+
+  <!-- Upload -->
+  <section class="bg-white rounded-2xl border border-ink-100 p-5">
+    <div class="grid md:grid-cols-2 gap-6">
+      <div class="min-w-0">
+        <h2 class="text-sm font-semibold text-ink-900">How to export from Web of Science</h2>
+        <ol class="mt-2 list-decimal pl-5 space-y-1 text-sm text-ink-600">
+          <li>Search for Al-Baha University papers in Web of Science.</li>
+          <li>Choose <span class="font-medium text-ink-900">Export</span>, then <span class="font-medium text-ink-900">Excel</span>.</li>
+          <li>Record Content: <span class="font-medium text-ink-900">Full Record</span>. Other choices do not have the addresses.</li>
+          <li>Upload the .xls file as it is, without opening and saving it in Excel.</li>
+        </ol>
+      </div>
+      <div class="min-w-0 flex flex-col justify-center">
+        <input #fileInput id="wos-files" type="file" accept=".xls" multiple class="sr-only peer"
+               [disabled]="loading() || importing()" (change)="choose(fileInput.files)">
+        <label for="wos-files" (dragover)="$event.preventDefault()"
+               (drop)="$event.preventDefault(); choose($event.dataTransfer?.files ?? null)"
+               class="block rounded-2xl border border-dashed border-ink-200 px-4 py-8 text-center cursor-pointer hover:border-accent
+                      transition-colors peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-accent">
+          <span class="block text-sm font-medium text-accent">{{ files().length ? 'Choose other files' : 'Choose .xls files' }}</span>
+          @if (overview()?.limits; as l) {
+            <span class="block text-xs text-ink-500 mt-1">Up to {{ l.files }} files, {{ l.megabytes }} MB each, {{ count(l.records) }} records together</span>
+          }
+        </label>
+        @if (files().length) {
+          <ul class="mt-3 space-y-0.5 text-xs text-ink-600">
+            @for (f of files(); track $index) { <li class="break-all">{{ f.name }}</li> }
+          </ul>
+        }
+        <p class="mt-3 text-xs text-ink-500">The file is not saved. Emails, abstracts and funding text are never kept.</p>
+      </div>
+    </div>
+  </section>
+
+  @if (loading()) {
+    <div class="text-center py-16 text-sm text-ink-500" role="status">Comparing with the papers in Litrix… A large file can take a minute.</div>
+  }
+
+  @if (error()) {
+    <div role="alert" class="mt-4 bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm text-red-800 break-words">{{ error() }}</div>
+  }
+
+  <!-- Result -->
+  @if (result(); as r) {
+    <section #results tabindex="-1" class="mt-4 bg-white rounded-2xl border border-ink-100 p-5 outline-none">
+      <h2 class="text-base font-semibold text-ink-900">Import finished</h2>
+      <dl class="mt-3 grid grid-cols-3 gap-3 text-xs">
+        <div><dt class="text-ink-500">Papers added</dt><dd class="text-lg font-semibold text-ink-900 tabular-nums">{{ count(r.counts.added) }}</dd></div>
+        <div><dt class="text-ink-500">Papers updated</dt><dd class="text-lg font-semibold text-ink-900 tabular-nums">{{ count(r.counts.updated) }}</dd></div>
+        <div><dt class="text-ink-500">Sent to review</dt><dd class="text-lg font-semibold text-ink-900 tabular-nums">{{ count(r.counts.review) }}</dd></div>
+      </dl>
+      @if (r.counts.review) {
+        <p class="mt-3 text-sm text-ink-600">Decide about the papers that need review in <a routerLink="/admin/author-reconciliation" class="text-accent hover:underline">Author Reconciliation</a>.</p>
+      }
+      @for (g of groups; track g.key) {
+        @if (resultPapers(r, g.key); as papers) {
+          @if (papers.length) {
+            <details class="mt-4 border-t border-ink-100 pt-3" [open]="g.key !== 'stored'">
+              <summary class="cursor-pointer text-sm font-medium text-ink-900">{{ g.title }} ({{ count(papers.length) }})</summary>
+              <ul class="mt-2 max-h-80 overflow-y-auto divide-y divide-ink-100">
+                @for (p of papers; track p.paperId) {
+                  <li class="py-2 text-sm">
+                    <button type="button" (click)="openPaper.set(p.paperId)" dir="auto" class="text-left text-accent hover:underline break-words">{{ p.title }}</button>
+                    <span class="block text-xs text-ink-500">PaperID {{ p.paperId }}</span>
+                  </li>
+                }
+              </ul>
+            </details>
+          }
+        }
+      }
+    </section>
+  }
+
+  <!-- Preview -->
+  @if (preview(); as p) {
+    @if (outdated(); as o) {
+      <div role="alert" class="mt-4 bg-amber-50 border border-amber-200 rounded-apple px-4 py-3 text-sm text-amber-900">
+        <p>{{ o.message }}</p>
+        @if (o.titles.length) {
+          <ul class="mt-1 list-disc pl-5 text-xs">@for (t of o.titles; track $index) { <li class="break-words" dir="auto">{{ t }}</li> }</ul>
+        }
+        <button type="button" (click)="createPreview()" class="mt-2 h-9 px-4 rounded-lg bg-accent text-white font-medium hover:bg-accent-hover">Create a new preview</button>
+      </div>
+    }
+    @if (p.problems.length) {
+      <div class="mt-4 bg-amber-50 border border-amber-200 rounded-apple px-4 py-3 text-sm text-amber-900">
+        <p class="font-medium">Rows that could not be read ({{ p.problems.length }})</p>
+        <ul class="mt-1 text-xs max-h-32 overflow-y-auto">@for (x of p.problems; track $index) { <li class="break-words">{{ x }}</li> }</ul>
+      </div>
+    }
+
+    <div class="mt-6 grid grid-cols-2 lg:grid-cols-4 gap-3">
+      @for (g of groups; track g.key) {
+        <button type="button" (click)="showGroup(g.key)" [attr.aria-pressed]="group() === g.key"
+                class="text-left rounded-2xl border p-4 min-w-0 bg-white transition-colors"
+                [class]="group() === g.key ? 'border-accent ring-1 ring-accent' : 'border-ink-100 hover:border-ink-200'">
+          <span class="block text-xs text-ink-500">{{ g.title }}</span>
+          <span class="block text-xl font-semibold text-ink-900 tabular-nums mt-1">{{ count(p.counts[g.key]) }}</span>
+        </button>
+      }
+    </div>
+
+    <section class="mt-3 bg-white rounded-2xl border border-ink-100">
+      <div class="p-4 border-b border-ink-100">
+        <p class="text-sm text-ink-600">{{ current().text }}</p>
+        <div class="mt-3 flex flex-wrap items-center gap-3">
+          <input #q type="search" [value]="search()" (input)="setSearch(q.value)" aria-label="Search the records"
+                 placeholder="Search title, author, member, DOI…"
+                 class="h-10 w-full sm:w-80 px-3 rounded-lg border border-ink-200 bg-white text-sm text-ink-900 focus:border-accent outline-none">
+          @if (foundSelectable().length) {
+            <label class="flex items-center gap-2 text-sm text-ink-700 min-h-10 cursor-pointer">
+              <input type="checkbox" class="h-4 w-4 accent-accent" [checked]="allFoundSelected()" (change)="toggleAll()">
+              Select all ({{ count(foundSelectable().length) }})
+            </label>
+          }
+          <button type="button" (click)="exportExcel()" [disabled]="exporting()"
+                  class="sm:ml-auto h-10 px-4 rounded-lg border border-ink-200 text-sm font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-50 transition-colors">
+            {{ exporting() ? 'Exporting…' : 'Export preview to Excel' }}
+          </button>
+        </div>
+      </div>
+
+      <ul class="divide-y divide-ink-100">
+        @for (i of visible(); track i.id) {
+          <li class="p-4 flex gap-3">
+            @if (i.group !== 'skipped') {
+              <input type="checkbox" class="mt-1 h-4 w-4 shrink-0 accent-accent disabled:opacity-30" [attr.aria-label]="'Select ' + i.title"
+                     [checked]="selected().has(i.id)" [disabled]="!i.selectable" (change)="toggle(i)">
+            }
+            <div class="min-w-0 flex-1 break-words">
+              <h3 class="text-sm font-medium text-ink-900" dir="auto">{{ i.title }}</h3>
+              <p class="text-xs text-ink-600 mt-1">{{ authors(i) }}</p>
+              <p class="text-xs text-ink-500 mt-1">
+                {{ i.journal || 'No journal name' }} · {{ i.year }} · {{ i.documentType }}
+                @if (i.doi) { · <a [href]="'https://doi.org/' + i.doi" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline break-all">{{ i.doi }}</a> }
+                · <a [href]="i.url" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">Web of Science</a>
+              </p>
+
+              @for (r of i.reasons; track r.code) {
+                <p class="mt-2 text-xs" [class]="i.group === 'review' ? 'text-amber-800' : 'text-ink-700'">{{ r.text }}</p>
+              }
+              @if (i.paper; as s) {
+                <p class="mt-2 text-xs text-ink-600">Stored paper:
+                  <button type="button" (click)="openPaper.set(s.paperId)" class="text-accent hover:underline text-left" dir="auto">PaperID {{ s.paperId }}@if (i.group === 'review') { · {{ s.title }}}</button>
+                </p>
+              }
+
+              @for (m of i.members; track m.userId) {
+                <div class="mt-2 rounded-lg bg-ink-100/60 px-3 py-2 text-xs">
+                  <p>
+                    @if (m.litrixId) { <a [routerLink]="['/profile', m.litrixId]" target="_blank" class="font-medium text-ink-900 hover:underline">{{ m.name }}</a> }
+                    @else { <span class="font-medium text-ink-900">{{ m.name }}</span> }
+                    <span class="ml-1.5 inline-block rounded-full px-2 py-0.5 text-[11px]"
+                          [class]="m.reason ? 'bg-amber-100 text-amber-900' : 'bg-emerald-50 text-emerald-800'">{{ m.matchedBy }}</span>
+                    @if (m.printedName) { <span class="text-ink-500"> · printed as {{ m.printedName }}</span> }
+                  </p>
+                  @if (m.reason) { <p class="mt-1 text-amber-800">{{ m.reason }}.</p> }
+                  @for (a of m.addresses; track $index) { <p class="mt-1 text-ink-600">{{ a }}</p> }
+                </div>
+              }
+              @if (i.albahaAuthors.length) {
+                <details class="mt-2 text-xs text-ink-600">
+                  <summary class="cursor-pointer text-ink-500">Printed Al-Baha addresses</summary>
+                  @for (a of i.albahaAuthors; track $index) { <p class="mt-1"><span class="font-medium">{{ a.name }}:</span> {{ a.addresses.join('; ') }}</p> }
+                </details>
+              }
+
+              @if (i.group === 'stored') {
+                @if (i.adds.length) {
+                  <dl class="mt-2 text-xs space-y-1">
+                    @for (a of i.adds; track $index) {
+                      <div><dt class="inline text-ink-500">Add {{ a.label }}: </dt><dd class="inline text-ink-900">{{ a.value }}</dd></div>
+                    }
+                  </dl>
+                } @else {
+                  <p class="mt-2 text-xs text-ink-500">Nothing to add.</p>
+                }
+              }
+              @for (n of i.notes; track $index) { <p class="mt-1.5 text-xs text-ink-500">{{ n }}</p> }
+            </div>
+          </li>
+        } @empty {
+          <li class="px-4 py-10 text-center text-sm text-ink-500">{{ search().trim() ? 'No record matches your search.' : 'No records in this group.' }}</li>
+        }
+      </ul>
+      @if (found().length > shown()) {
+        <div class="p-4 border-t border-ink-100 text-center">
+          <button type="button" (click)="showMore()" class="h-10 px-4 text-sm font-medium text-accent hover:underline">Show more ({{ count(found().length - shown()) }} left)</button>
+        </div>
+      }
+    </section>
+
+    @if (importError()) {
+      <div role="alert" class="mt-3 bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm text-red-800">{{ importError() }}</div>
+    }
+    <div class="sticky bottom-0 z-10 mt-3 -mx-4 px-4 py-3 bg-ink-100 border-t border-ink-200 flex flex-wrap items-center justify-between gap-3">
+      <p class="text-sm text-ink-700" aria-live="polite">{{ count(chosen().length) }} selected</p>
+      <button type="button" (click)="askToImport()" [disabled]="!chosen().length || !!outdated() || importing()"
+              class="h-10 px-4 rounded-lg bg-accent text-white text-sm font-medium hover:bg-accent-hover disabled:opacity-50 transition-colors">
+        Import selected
+      </button>
+    </div>
+  }
+
+  <!-- Earlier imports -->
+  <section class="mt-8">
+    <h2 class="text-base font-semibold text-ink-900 mb-3">Earlier imports</h2>
+    @if (overviewError()) {
+      <div role="alert" class="bg-red-50 border border-red-200 rounded-apple px-4 py-3 text-sm text-red-800">Could not load the earlier imports.
+        <button type="button" (click)="loadOverview()" class="font-medium underline">Try again</button>
+      </div>
+    } @else if (overview(); as o) {
+      <ul class="bg-white rounded-2xl border border-ink-100 divide-y divide-ink-100">
+        @for (h of o.imports; track h.importRunId) {
+          <li class="px-4 py-3 text-sm sm:flex sm:justify-between sm:gap-4">
+            <div class="min-w-0">
+              <p class="text-ink-900 break-all">{{ h.files.join(', ') || 'No file name' }}</p>
+              <p class="text-xs text-ink-500 mt-0.5">{{ h.date | date: 'd MMM y, HH:mm' }} · {{ h.user }}</p>
+            </div>
+            <p class="mt-1 sm:mt-0 shrink-0 text-xs text-ink-600 tabular-nums">
+              @if (h.counts; as c) { {{ count(c.added) }} added · {{ count(c.updated) }} updated · {{ count(c.review) }} to review }
+              @else { {{ count(h.total) }} records }
+            </p>
+          </li>
+        } @empty {
+          <li class="px-4 py-8 text-center text-sm text-ink-500">No imports yet.</li>
+        }
+      </ul>
+    } @else {
+      <div class="text-center py-8 text-sm text-ink-500" role="status">Loading…</div>
+    }
+  </section>
+</div>
+
+@if (confirming()) {
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-ink-900/40 backdrop-blur-sm" (click)="closeConfirm()">
+    <div role="dialog" aria-modal="true" aria-labelledby="wos-confirm-title" (click)="$event.stopPropagation()"
+         class="bg-white rounded-2xl shadow-hover w-full max-w-md p-5">
+      <h2 id="wos-confirm-title" class="text-lg font-semibold text-ink-900">Import {{ count(chosen().length) }} {{ chosen().length === 1 ? 'record' : 'records' }}?</h2>
+      <ul class="mt-3 space-y-1.5 text-sm text-ink-700">
+        @if (chosenCounts().ready; as n) { <li><span class="font-semibold tabular-nums">{{ count(n) }}</span> new, added as official papers</li> }
+        @if (chosenCounts().stored; as n) { <li><span class="font-semibold tabular-nums">{{ count(n) }}</span> already stored, details added</li> }
+        @if (chosenCounts().review; as n) { <li><span class="font-semibold tabular-nums">{{ count(n) }}</span> new, sent to Author Reconciliation</li> }
+      </ul>
+      @if (importing()) { <p role="status" class="mt-3 text-xs text-ink-500">Importing… Keep this page open. A large file can take a minute.</p> }
+      <div class="mt-5 flex justify-end gap-2">
+        <button type="button" (click)="closeConfirm()" [disabled]="importing()"
+                class="h-10 px-4 rounded-lg border border-ink-200 text-sm font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-50">Cancel</button>
+        <button type="button" (click)="runImport()" [disabled]="importing()"
+                class="h-10 px-4 rounded-lg bg-accent text-white text-sm font-medium hover:bg-accent-hover disabled:opacity-50">{{ importing() ? 'Importing…' : 'Import' }}</button>
+      </div>
+    </div>
+  </div>
+}
+
+<app-paper-detail-modal [paperId]="openPaper()" (closed)="openPaper.set(null)" />

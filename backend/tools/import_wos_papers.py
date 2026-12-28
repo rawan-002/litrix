@@ -41,7 +41,6 @@ import os
 import re
 import sys
 from datetime import datetime, timezone
-from difflib import SequenceMatcher
 
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _p in (os.path.join(BACKEND_DIR, 'tools'), BACKEND_DIR):
@@ -57,18 +56,17 @@ if not settings.configured:
 
 from psycopg2.extras import Json  # noqa: E402
 
-import dedup_papers as dp  # noqa: E402
-from analytics import import_provenance, manual_paper_service  # noqa: E402
+from analytics import import_provenance  # noqa: E402
 from doi_pipeline.normalize import normalize_doi  # noqa: E402
 from kpi_report import fetch_tenant_id  # noqa: E402
 from litrix_db import db, require_explicit_local, setup_utf8_stdout  # noqa: E402
 from preprint_filter import is_preprint_doi, is_review_only_preprint_doi  # noqa: E402
+from wos_service.new_papers import (  # noqa: E402
+    PROVIDER, JournalIndex, PaperIndex, close_run, create_run, evidence, insert_paper, record_replaced_field,
+    same_paper, scraper_title,
+)
 
 setup_utf8_stdout()
-
-PROVIDER = 'Web of Science'
-LINKED_CRITERIA = 'wos_import_approved'
-UNLINKED_CRITERIA = 'wos_import'
 
 IMPORT_COLUMNS = [
     'PubYear', 'DocumentType', 'Title', 'DOI', 'Source', 'ISSN', 'eISSN', 'WoSIndex', 'WoSID',
@@ -82,15 +80,6 @@ REPORT_FIELDS = [
     'Action', 'PaperID', 'JournalID', 'JournalMatch', 'Quartile', 'LinkedUserIDs', 'Reason',
     'Title', 'DOI', 'PubYear', 'Source', 'WoSID',
 ]
-
-# WoS DocumentType -> ("VenueType", "PublicationType"). The venue matters: the
-# citation KPI counts a paper with no VenueType as a journal paper.
-DOCUMENT_TYPES = {
-    'article': ('Journal', 'Research Article'),
-    'review': ('Journal', 'Review'),
-    'proceedings paper': ('Conference', 'Conference Paper'),
-}
-
 
 class ImportStop(SystemExit):
     """The input or the database does not match what was approved."""
@@ -107,18 +96,6 @@ def read_rows(path, columns):
         if missing:
             raise ImportStop(f'{path}: missing columns: {", ".join(missing)}')
         return [{k: (v or '').strip() for k, v in row.items() if k} for row in reader]
-
-
-def scraper_title(title):
-    """The "NormalizedTitle" form the scrapers write and look up (normalize_title()
-    in scrapers/scholar.py and orcid.py, which cannot be imported here: they load
-    .env). Storing it lets the next sync find this paper instead of adding it again."""
-    return ''.join(c for c in title.lower() if c.isalnum() or c.isspace()).strip()
-
-
-def given_first(printed):
-    family, _, given = printed.partition(',')
-    return f'{given.strip()} {family.strip()}'.strip()
 
 
 def parse_common(row, title, doi, label):
@@ -182,77 +159,9 @@ def check_users(cur, tenant_id, papers):
         raise ImportStop(f'Stopped, nothing written: UserIDs not in this tenant: {sorted(unknown)}')
 
 
-def issns(*values):
-    """Normalized ISSNs in free text. Stored values can carry an "ISSN-" label,
-    miss the hyphen, or hold two ISSNs."""
-    return {m.replace('-', '').upper() for v in values for m in re.findall(r'\d{4}-?\d{3}[\dXx]', v or '')}
-
-
-class JournalIndex:
-    def __init__(self, cur):
-        cur.execute('SELECT "JournalID", "JournalName", "ISSN_Print", "ISSN_Online", "IssnL", '
-                    '"MergedIntoJournalID" FROM "Journals"')
-        rows = cur.fetchall()
-        merged = {r[0]: r[5] for r in rows if r[5]}
-        self.by_issn, self.by_name = {}, {}
-        for journal_id, name, *journal_issns, _ in rows:
-            hops = set()
-            while journal_id in merged and journal_id not in hops:   # a merged journal stands for its survivor
-                hops.add(journal_id)
-                journal_id = merged[journal_id]
-            for issn in issns(*journal_issns):
-                self.by_issn.setdefault(issn, set()).add(journal_id)
-            self.by_name.setdefault(name.strip().lower(), set()).add(journal_id)
-
-    def match(self, row):
-        """(JournalID or None, how). Several candidates are never guessed between."""
-        by_name = self.by_name.get(row['Source'].lower(), set())
-        by_issn = set().union(*(self.by_issn.get(i, set()) for i in issns(row['ISSN'], row['eISSN'])))
-        if len(by_issn) > 1:
-            by_issn = by_issn & by_name or by_issn
-        for found, how in ((by_issn, 'issn'), (by_name, 'name')):
-            if len(found) == 1:
-                return next(iter(found)), how
-            if found:
-                return None, f'ambiguous: JournalIDs {sorted(found)}'
-        return None, 'unmatched'
-
-
 def quartile(cur, journal_id, year):
     cur.execute('SELECT paper_quartile(%s, %s)', (journal_id, year))
     return cur.fetchone()[0]
-
-
-def doi_owner(cur, doi):
-    """PaperID holding `doi` in any stored form, any tenant, excluded or not --
-    the unique index on "DOI" does not look at either."""
-    cur.execute('SELECT "PaperID", "DOI" FROM "ResearchPaper" WHERE strpos(lower("DOI"), %s) > 0 '
-                'ORDER BY "PaperID"', (doi,))
-    return next((pid for pid, stored in cur.fetchall() if normalize_doi(stored) == doi), None)
-
-
-def title_owner(cur, title):
-    """PaperID with the same title. Also what the two unique title indexes would refuse."""
-    cur.execute('SELECT "PaperID" FROM "ResearchPaper" WHERE lower("Title") = lower(%s) '
-                'OR "NormalizedTitle" = ANY(%s) ORDER BY "PaperID" LIMIT 1',
-                (title, [scraper_title(title), dp.norm_title(title)]))
-    row = cur.fetchone()
-    return row[0] if row else None
-
-
-def find_existing(cur, tenant_id, paper):
-    """(PaperID, how it matched) or None. Unlike find_doi_exact_match(), excluded papers count."""
-    if paper['doi']:
-        owner = doi_owner(cur, paper['doi'])
-        if owner:
-            return owner, 'same DOI'
-    owner = title_owner(cur, paper['title'])
-    if owner:
-        return owner, 'same title'
-    similar = manual_paper_service.find_title_candidates(cur, tenant_id, paper['title'])
-    if similar:
-        return similar[0]['paper_id'], f'similar title ({similar[0]["similarity"]:.2f})'
-    return None
 
 
 def linked_users(cur, paper_id):
@@ -265,50 +174,12 @@ def linked_users(cur, paper_id):
 # Writes (the caller owns the transaction)
 # ---------------------------------------------------------------------------
 
-def evidence(row, now):
-    return {'source': PROVIDER, 'wos_id': row['WoSID'], 'college_address': row['CollegeAuthorsAndAddress'],
-            'import_date': now.date().isoformat(), 'imported_by': 'tools/import_wos_papers.py'}
-
-
-def insert_paper(cur, tenant_id, paper, journal_id, now):
-    row = paper['row']
-    venue_type, publication_type = DOCUMENT_TYPES.get(
-        row['DocumentType'].split(';')[0].strip().lower(), (None, None))
-    raw_log = {
-        'source': 'wos_import', 'title': paper['title'], 'publication': row['Source'],
-        # Given name first, the form the citation refresh reads surnames from.
-        'authors': ', '.join(given_first(a) for a in paper['authors']),
-        'wos': row,
-    }
-    if journal_id is None:
-        raw_log['unmatched_journal_name'] = row['Source']
-    cur.execute(
-        '''INSERT INTO "ResearchPaper" (
-               "TenantID", "Title", "NormalizedTitle", "PubYear", "DOI", "JournalID",
-               "VenueType", "PublicationType", "Source", "IsVerified", "ScrapedAt", "RawData_Log",
-               "AffiliationVerified", "VerificationSource", "VerifiedAt", "VerificationDetails")
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, now(), %s, TRUE, 'manual-review', now(), %s)
-           RETURNING "PaperID"''',
-        (tenant_id, paper['title'], scraper_title(paper['title']) or None, paper['year'], paper['doi'], journal_id,
-         venue_type, publication_type, PROVIDER, Json(raw_log), Json({'wos_import': evidence(row, now)})))
-    paper_id = cur.fetchone()[0]
-    for order, name in enumerate(paper['authors'], 1):
-        user_id = paper['links'].get(order)
-        cur.execute(
-            '''INSERT INTO "Authors" ("UserID", "PaperID", "AuthorOrder", "IsCorrespondingAuthor",
-                   "MappingConfidence", "MappingCriteria", "AuthorNameRaw", "Is_Verified")
-               VALUES (%s, %s, %s, FALSE, %s, %s, %s, %s)''',
-            (user_id, paper_id, order, 1.0 if user_id else 0.0,
-             LINKED_CRITERIA if user_id else UNLINKED_CRITERIA, name, bool(user_id)))
-    return paper_id
-
-
 def update_to_published(cur, version, now):
     row, old = version['row'], version['old']
     previous = {k: old[k] for k in ('Title', 'DOI', 'PubYear', 'JournalID', 'VenueType', 'ExcludedReason',
                                     'ExcludedAt', 'AffiliationVerified', 'VerificationSource', 'VerifiedAt')}
     previous = {k: v.isoformat() if hasattr(v, 'isoformat') else v for k, v in previous.items()}
-    details = {'wos_import': {**evidence(row, now), 'replaced_preprint': previous}}
+    details = {'wos_import': {**evidence(row, now, 'tools/import_wos_papers.py'), 'replaced_preprint': previous}}
     cur.execute(
         '''UPDATE "ResearchPaper" SET
                "Title" = %s, "NormalizedTitle" = %s, "DOI" = %s, "PubYear" = %s, "JournalID" = %s,
@@ -323,40 +194,22 @@ def update_to_published(cur, version, now):
          version['journal_id'], Json(details), Json({'publication': row['Source'], 'wos': row}), old['PaperID']))
 
 
-def create_run(cur, tenant_id, inputs):
-    """Same row as import_provenance.create_and_commit_import_run_psycopg2(), but
-    inside this run's transaction: a rolled-back import leaves no trace."""
-    snapshot = {'script': 'tools/import_wos_papers.py', 'inputs': inputs}
-    cur.execute(
-        '''INSERT INTO "ImportRun" ("TenantID", "ImportType", "Provider", "Status", "StartedAt", "ConfigurationSnapshot")
-           VALUES (%s, 'MANUAL_ENTRY', %s, 'RUNNING', now(), %s) RETURNING "ImportRunID"''',
-        (tenant_id, PROVIDER, Json(snapshot)))
-    return cur.fetchone()[0]
-
-
 def record_replaced(cur, run_id, tenant_id, version, user_ids):
     old, wos_id = version['old'], version['row']['WoSID']
     import_provenance.record_outcome_psycopg2(
         cur, run_id, tenant_id, user_ids[0] if user_ids else None, old['PaperID'], wos_id, 'UPDATED', {}, PROVIDER)
     for field, value in (('Title', version['title']), ('DOI', version['doi']), ('PubYear', version['year']),
                          ('JournalID', version['journal_id'])):
-        if value == old[field]:
-            continue
-        before = None if old[field] is None else hashlib.sha256(str(old[field]).encode()).hexdigest()
-        cur.execute(
-            '''INSERT INTO "PaperFieldProvenance" ("PaperID", "ImportRunID", "PaperImportRecordID", "FieldName",
-                   "SourceProvider", "SourceRecordID", "PreviousValueHash", "AppliedValue", "Decision", "DecisionReason")
-               SELECT %s, %s, "RecordID", %s, %s, %s, %s, %s, 'REPLACED', 'published version of a preprint'
-               FROM "PaperImportRecord" WHERE "ImportRunID" = %s AND "SourceRecordID" = %s''',
-            (old['PaperID'], run_id, field, PROVIDER, wos_id, before, None if value is None else str(value),
-             run_id, wos_id))
+        if value != old[field]:
+            record_replaced_field(cur, run_id, old['PaperID'], wos_id, field, old[field], value,
+                                  'published version of a preprint')
 
 
 # ---------------------------------------------------------------------------
 # The run
 # ---------------------------------------------------------------------------
 
-def plan_published(cur, tenant_id, rows, journals):
+def plan_published(cur, tenant_id, rows, journals, stored):
     """Every published-version row checked against the database, before any write."""
     versions, seen = [], set()
     for number, row in enumerate(rows, 1):
@@ -385,7 +238,7 @@ def plan_published(cur, tenant_id, rows, journals):
         if not found:
             stop('no such paper in this tenant')
         old = dict(zip(fields, found))
-        owner = doi_owner(cur, doi)
+        owner = stored.doi_owner(doi)
         if owner not in (None, old['PaperID']):
             stop(f'PublishedDOI {doi} already belongs to PaperID {owner}')
         done = (owner == old['PaperID'] and old['AffiliationVerified'] and old['ExcludedReason'] != 'preprint'
@@ -412,7 +265,8 @@ def run(conn, tenant_id, papers, published_rows, inputs, apply):
         with conn.cursor() as cur:
             check_users(cur, tenant_id, papers)
             journals = JournalIndex(cur)
-            versions = plan_published(cur, tenant_id, published_rows, journals)
+            stored = PaperIndex(cur, tenant_id)
+            versions = plan_published(cur, tenant_id, published_rows, journals, stored)
             run_id, records = None, []
 
             def line(action, paper_id, journal_id, how, year, users, reason, title, doi, row):
@@ -425,16 +279,16 @@ def run(conn, tenant_id, papers, published_rows, inputs, apply):
 
             for i, p in enumerate(papers):
                 row, users = p['row'], [p['links'][k] for k in sorted(p['links'])]
-                hit = find_existing(cur, tenant_id, p)
+                hit = stored.find(p['title'], p['doi'])
                 if hit is None:
                     # A dry run inserts nothing, so repeats inside the file are looked for here.
-                    twin = next((n for n, q in enumerate(papers[:i], 1) if (p['doi'] and p['doi'] == q['doi']) or
-                                 SequenceMatcher(None, dp.norm_title(p['title']), dp.norm_title(q['title'])).ratio()
-                                 >= manual_paper_service.TITLE_SIMILARITY_THRESHOLD), None)
+                    twin = next((n for n, q in enumerate(papers[:i], 1)
+                                 if same_paper((p['title'], p['doi']), (q['title'], q['doi']))), None)
                     if twin:
-                        hit = None, f'same paper as row {twin} of the input'
+                        hit = None, f'same paper as row {twin} of the input', None
                 if hit:
-                    paper_id, how = hit
+                    paper_id, how, similarity = hit
+                    how += f' ({similarity:.2f})' if similarity else ''
                     linked, reason, journal_id, year = [], how, None, p['year']
                     if paper_id:
                         cur.execute('SELECT "TenantID", "ExcludedReason", "AffiliationVerified", "JournalID", "PubYear" '
@@ -455,6 +309,8 @@ def run(conn, tenant_id, papers, published_rows, inputs, apply):
                     continue
                 journal_id, how = journals.match(row)
                 paper_id = insert_paper(cur, tenant_id, p, journal_id, now) if apply else None
+                if paper_id:
+                    stored.add(paper_id, p['title'], p['doi'], p['year'])
                 records.append((paper_id, row['WoSID'], users[0], 'CREATED', {
                     'Title': p['title'], 'PubYear': p['year'], 'DOI': p['doi'], 'JournalID': journal_id}))
                 line('insert', paper_id, journal_id, how, p['year'], users, 'new paper', p['title'], p['doi'], row)
@@ -485,10 +341,7 @@ def run(conn, tenant_id, papers, published_rows, inputs, apply):
                      v['year'], users, reason, v['title'], v['doi'], v['row'])
 
             if run_id:
-                import_provenance.recompute_import_run_counts(cur, run_id)
-                cur.execute('UPDATE "ImportRun" SET "Status" = \'COMPLETED\', "CompletedAt" = now(), '
-                            '"SkippedRecords" = %s WHERE "ImportRunID" = %s',
-                            (sum(r[3] == 'SKIPPED' for r in records), run_id))
+                close_run(cur, run_id, skipped=sum(r[3] == 'SKIPPED' for r in records))
         if apply:
             conn.commit()
         else:

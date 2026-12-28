@@ -27,6 +27,7 @@ for _p in (os.path.join(BACKEND, 'tools'), BACKEND):
 import psycopg2  # noqa: E402
 
 import audit_identifier_links as tool  # noqa: E402
+import author_linking  # noqa: E402
 import litrix_db  # noqa: E402
 
 TENANT, OTHER_TENANT = 9906001, 9906002
@@ -389,9 +390,11 @@ class GuardTests(unittest.TestCase):
             source = f.read()
         used = set(re.findall(r"(?:STRONG|WEAK|NO_DATA), '(\w+)'(?!:)", source)) | set(re.findall(r"'reason': '(\w+)'", source))
         self.assertGreater(len(used), 10)
-        # The others come from author_linking.py itself, the book ones from the rules for new papers.
+        # The others come from author_linking.py itself, the paper ones from the rules for new papers.
         self.assertEqual(used | {'lookup_failed', 'unlinked_by_hand', 'decided_in_review', 'scholar_profile_only',
-                                 'book_role_unclear', 'book_part_unclear'}, set(tool.REASONS))
+                                 'researcher_id_other_name', 'researcher_id_differs', 'identifier_conflict',
+                                 'middle_initial_differs',
+                                 *author_linking.PAPER_REASONS}, set(tool.REASONS))
 
 
 if __name__ == '__main__':

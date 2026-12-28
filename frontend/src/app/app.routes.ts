@@ -183,6 +183,12 @@ export const routes: Routes = [
           import('./pages/admin/sync/sync.component').then((m) => m.SyncComponent),
         canActivate: [permissionGuard('trigger_sync')],
       },
+      {
+        path: 'admin/wos-import',
+        loadComponent: () =>
+          import('./pages/admin/wos-import/wos-import.component').then((m) => m.WosImportComponent),
+        canActivate: [permissionGuard('trigger_sync')],
+      },
       // Manual paper entry. Same permission that gates the backend API
       // (manual_paper_views._can_create_paper() == has_litrix_perm('trigger_sync'))
       // -- reused rather than inventing a new permission, since this is

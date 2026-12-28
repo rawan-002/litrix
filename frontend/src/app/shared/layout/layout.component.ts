@@ -161,6 +161,7 @@ export class LayoutComponent implements OnInit {
 
     if (this.auth.hasPermission('trigger_sync')) {
       admin.push({ label: 'Add Paper', icon: 'file-text', route: '/admin/papers/new' });
+      admin.push({ label: 'Web of Science import', icon: 'upload', route: '/admin/wos-import' });
       admin.push({ label: 'Sync Control', icon: 'refresh', route: '/admin/sync' });
     }
 

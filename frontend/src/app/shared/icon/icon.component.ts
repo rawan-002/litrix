@@ -23,6 +23,10 @@ import { Component, Input } from '@angular/core';
           <path d="M14 2v4a2 2 0 0 0 2 2h4"/>
           <path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/>
         }
+        @case ('upload') {
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+          <polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>
+        }
         @case ('building') {
           <path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/>
           <path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/>

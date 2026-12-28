@@ -28,10 +28,10 @@ wrote the paper and uses the rule above, with one difference: a printed
 address outside Al-Baha goes to REVIEW, not REPORT, because a member's earlier
 work is often there. Only another tenant's paper is REPORT.
 
-A book whose role is not clear (BOOK_REASONS, decided in book_part_exclusion.py
-when the paper is inserted) goes to REVIEW whatever the evidence says about the
-person, and stays there until the suggestion is decided: strong evidence proves
-who somebody is, not that they wrote the book.
+A question about the paper itself (PAPER_REASONS) goes to REVIEW whatever the
+evidence says about the person, and stays there until the suggestion is decided:
+strong evidence proves who somebody is, not that they wrote a whole book
+(BOOK_REASONS, from book_part_exclusion.py) or that a paper is not a duplicate.
 
 A new paper stored for review has no linked member, so it must not become
 official: it gets VerificationSource='manual-review', which the affiliation
@@ -81,6 +81,11 @@ REASONS = {
     'lookup_failed': 'A source did not answer',
     'unlinked_by_hand': 'This member was unlinked from this paper by hand',
     'decided_in_review': 'This suggestion was already decided on the review page',
+    # From a Web of Science export (wos_service/upload.py).
+    'researcher_id_other_name': "The member's ResearcherID is beside a different name",
+    'researcher_id_differs': 'Same name, but Web of Science lists a different ResearcherID than the member\'s',
+    'middle_initial_differs': 'The identifier matches, but the middle initial is different',
+    'identifier_conflict': 'The identifiers on the paper belong to different people',
 }
 
 BOOK_ROLE_UNCLEAR, BOOK_PART_UNCLEAR = 'book_role_unclear', 'book_part_unclear'
@@ -90,10 +95,16 @@ BOOK_REASONS = {
     BOOK_PART_UNCLEAR: 'Part of a book that is already counted: the source does not say if the whole book is by '
                        'the same authors. If it is, the part does not count, so reject it then',
 }
-REASONS.update(BOOK_REASONS)
+PAPER_REASONS = {
+    **BOOK_REASONS,
+    'similar_title': 'A paper with a very similar title is already stored: check that this is not a duplicate',
+    'repository_doi': 'The DOI belongs to a preprint server or repository: check that this is the published paper',
+    'document_type': 'Web of Science calls this a letter, an editorial or another type that may not count as a paper',
+}
+REASONS.update(PAPER_REASONS)
 
 Decision = namedtuple('Decision', 'action reason author', defaults=(None,))
-PaperState = namedtuple('PaperState', 'paper_id tenant_id excluded_reason linked unlinked unlinked_unknown decided book_review',
+PaperState = namedtuple('PaperState', 'paper_id tenant_id excluded_reason linked unlinked unlinked_unknown decided paper_review',
                         defaults=(None,))
 
 
@@ -108,7 +119,7 @@ def _run(cur, sql, params):
 
 
 def paper_state(cur, paper_id):
-    (tenant_id, excluded, linked, marks, decided, book_review), = _run(cur, '''
+    (tenant_id, excluded, linked, marks, decided, paper_review), = _run(cur, '''
         SELECT rp."TenantID", rp."ExcludedReason",
                ARRAY(SELECT a."UserID" FROM "Authors" a WHERE a."PaperID" = rp."PaperID" AND a."UserID" IS NOT NULL),
                ARRAY(SELECT a."MappingCriteria"::text FROM "Authors" a
@@ -118,10 +129,10 @@ def paper_state(cur, paper_id):
                (SELECT MIN(q."SuggestedCriteria"::text) FROM "AuthorReviewQueue" q
                 WHERE q."PaperID" = rp."PaperID" AND q."Status" = 'PENDING' AND q."SuggestedCriteria"::text = ANY(%s))
         FROM "ResearchPaper" rp WHERE rp."PaperID" = %s
-    ''', [list(BOOK_REASONS), paper_id])
+    ''', [list(PAPER_REASONS), paper_id])
     who = [_WAS_USER_RE.search(m) for m in marks]
     return PaperState(paper_id, tenant_id, excluded, set(linked), {int(m.group(1)) for m in who if m},
-                      not all(who), set(decided), book_review)
+                      not all(who), set(decided), paper_review)
 
 
 def settled(state, user_id):
@@ -144,8 +155,8 @@ def link_blocked(cur, paper_id, user_id):
         return decision.reason if decision.action == BLOCKED else None
     if state.excluded_reason == WRONG_AUTHOR:
         return 'excluded_wrong_author'
-    if state.book_review:
-        return state.book_review
+    if state.paper_review:
+        return state.paper_review
     return 'unlinked_by_hand' if state.unlinked_unknown else None
 
 
@@ -252,8 +263,8 @@ def decide(state, member, found, lookup_failed=False):
         # decided, so the next run tries again.
         if lookup_failed and found['reason'] != 'printed_orcid':
             return Decision(REPORT, 'lookup_failed', author)
-        if state and state.book_review and state.tenant_id == member['TenantID']:
-            return Decision(REVIEW, state.book_review, author)
+        if state and state.paper_review and state.tenant_id == member['TenantID']:
+            return Decision(REVIEW, state.paper_review, author)
         if not state or not (state.excluded_reason == WRONG_AUTHOR or state.unlinked_unknown):
             return Decision(LINK, found['reason'], author)
     elif found['address'] == NOT_ALBAHA:
@@ -339,7 +350,7 @@ def decide_from_scholar(cur, paper_id, member, works=()):
     found, crossref_failed = judge(authorships, doi, member)
     failed = failed or crossref_failed
     decision = decide(state, member, found, failed)
-    if decision.action == LINK or decision.reason in BOOK_REASONS:
+    if decision.action == LINK or decision.reason in PAPER_REASONS:
         return decision
     reason = found['reason']
     if failed and found['status'] in (STRONG, NO_DATA) and reason != 'printed_orcid':

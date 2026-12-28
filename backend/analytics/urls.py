@@ -33,6 +33,7 @@ from .views import (
 from . import (
     campaign_views, my_reports_views, reconciliation_views,
     network_views, public_views, ai_views, duplicate_merge_views, kpi_views,
+    wos_import_views,
 )
 
 router = DefaultRouter()
@@ -146,6 +147,12 @@ urlpatterns = [
     path('accreditation-kpis/', kpi_views.summary, name='accreditation-kpis'),
     path('accreditation-kpis/list/', kpi_views.evidence, name='accreditation-kpis-list'),
     path('accreditation-kpis/export/', kpi_views.export_excel, name='accreditation-kpis-export'),
+
+    # ---- Web of Science import (trigger_sync) ----
+    path('wos-import/', wos_import_views.overview, name='wos-import'),
+    path('wos-import/preview/', wos_import_views.preview, name='wos-import-preview'),
+    path('wos-import/export/', wos_import_views.export_excel, name='wos-import-export'),
+    path('wos-import/import/', wos_import_views.run, name='wos-import-run'),
 
     # ---- PUBLIC DASHBOARD (no auth, read-only for supervisor) ----
     # See public_views.py for the security stance + endpoint contract.

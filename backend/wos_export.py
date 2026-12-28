@@ -1,7 +1,7 @@
 """Read Web of Science "Full Record" exports (.xls) into clean records.
 
-Pure: no database, no command line, no network. tools/enrich_from_wos.py uses it
-today; an admin upload page can pass the uploaded bytes to read_export() later.
+Pure: no database, no command line, no network. Used by tools/enrich_from_wos.py
+and by the Web of Science import page (wos_service/upload.py).
 
 Only what the platform needs is kept. Abstracts, emails, funding text and
 references are never read out of the file.
@@ -23,6 +23,8 @@ REQUIRED_COLUMNS = (
     'Document Type', 'Web of Science Index', 'Author Full Names', 'Researcher Ids', 'ORCIDs',
     'Addresses', 'Date of Export',
 )
+# Also needed to add a new paper: the import page asks for these too.
+NEW_PAPER_COLUMNS = ('Source Title', 'ISSN', 'eISSN', 'Volume', 'Issue', 'Book Editors', 'Book Author Full Names')
 RECORD_URL = 'https://www.webofscience.com/wos/woscc/full-record/'
 
 # Codes as WoS prints them in "Web of Science Index" -> the usual short name.
@@ -75,6 +77,13 @@ class WosRecord:
     orcids: str
     addresses: str
     export_date: Optional[date]
+    source: str = ''                    # NEW_PAPER_COLUMNS, '' when the file does not have them
+    issn: str = ''
+    eissn: str = ''
+    volume: str = ''
+    issue: str = ''
+    book_editors: str = ''
+    book_authors: str = ''
 
     @cached_property
     def authors(self):
@@ -216,7 +225,9 @@ def parse_row(row):
         indexes=index_codes(row['Web of Science Index']),
         author_names=row['Author Full Names'], researcher_ids=row['Researcher Ids'], orcids=row['ORCIDs'],
         addresses=row['Addresses'],
-        export_date=_parse_export_date(row['Date of Export']))
+        export_date=_parse_export_date(row['Date of Export']),
+        **{field: row.get(column, '') for field, column in zip(
+            ('source', 'issn', 'eissn', 'volume', 'issue', 'book_editors', 'book_authors'), NEW_PAPER_COLUMNS)})
 
 
 def _text(value):
@@ -224,21 +235,33 @@ def _text(value):
     return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value).strip()
 
 
-def read_export(source):
+def newest_records(records):
+    """Each record once: the newest export wins."""
+    by_id = {}
+    for r in records:
+        old = by_id.get(r.wos_id)
+        if old is None or (r.export_date or date.min) > (old.export_date or date.min):
+            by_id[r.wos_id] = r
+    return list(by_id.values())
+
+
+def read_export(source, required=REQUIRED_COLUMNS):
     """(records, problems) from a path or from the bytes of an uploaded file.
     `problems` are messages about single rows that could not be read."""
     import xlrd  # only needed to open the old binary format
     try:
         book = (xlrd.open_workbook(file_contents=source) if isinstance(source, bytes)
                 else xlrd.open_workbook(source))
-    except (xlrd.XLRDError, xlrd.compdoc.CompDocError) as e:
+        sheet = book.sheet_by_index(0)
+    except OSError:
+        raise                           # the path, not the content
+    except Exception as e:              # a damaged file fails anywhere inside xlrd: struct.error, IndexError, ...
         raise WosExportError(f'not a readable .xls file: {e}') from e
-    sheet = book.sheet_by_index(0)
     header = [_text(v) for v in sheet.row_values(0)] if sheet.nrows else []
-    missing = [c for c in REQUIRED_COLUMNS if c not in header]
+    missing = [c for c in required if c not in header]
     if missing:
         raise WosExportError('not a Full Record export, missing columns: ' + ', '.join(missing))
-    columns = {name: header.index(name) for name in REQUIRED_COLUMNS}
+    columns = {name: header.index(name) for name in REQUIRED_COLUMNS + NEW_PAPER_COLUMNS if name in header}
     records, problems = [], []
     for r in range(1, sheet.nrows):
         try:
@@ -264,27 +287,32 @@ class Match:
     status: str             # 'matched' | 'ambiguous' | 'doi_conflict' | 'unmatched'
     record: WosRecord
     paper_ids: tuple = ()
-    matched_by: str = ''    # 'doi' | 'title'
+    matched_by: str = ''    # 'doi' | 'wos_id' | 'title'
     reason: str = ''
 
 
 def match_records(records, papers):
-    """One Match per record. `papers`: dicts with PaperID, Title, DOI, PubYear.
+    """One Match per record. `papers`: dicts with PaperID, Title, DOI, PubYear and,
+    when known, the WosID stored for the paper.
 
-    A record matches by normalized DOI, else by normalized title with the year
-    within 1. Nothing is guessed: two candidate papers, two records for one paper,
+    A record matches by normalized DOI, else by its WoS record number, else by
+    normalized title with the year within 1. Nothing is guessed: two candidate papers, two records for one paper,
     or an equal title whose two DOIs differ are reported instead of matched."""
-    by_doi, by_title = {}, {}
+    by_doi, by_wos_id, by_title = {}, {}, {}
     for p in papers:
         doi, key = normalize_doi(p['DOI']), title_key(p['Title'])
         if doi:
             by_doi.setdefault(doi, []).append(p)
         if key:
             by_title.setdefault(key, []).append(p)
+        if p.get('WosID'):
+            by_wos_id.setdefault(p['WosID'], []).append(p)
 
     found = []
     for record in records:
         hits, how = by_doi.get(record.doi, []) if record.doi else [], 'doi'
+        if not hits:
+            hits, how = by_wos_id.get(record.wos_id, []), 'wos_id'
         if not hits:
             how = 'title'
             hits = [p for p in by_title.get(title_key(record.title), [])
@@ -300,7 +328,8 @@ def match_records(records, papers):
         else:
             found.append(Match('matched', record, ids, how))
 
-    # Several records for one paper: the DOI decides, otherwise nobody wins.
+    # Several records for one paper: the DOI decides, then the record number,
+    # otherwise nobody wins.
     claims = Counter((m.paper_ids[0], m.matched_by) for m in found if m.status == 'matched')
     result = []
     for m in found:
@@ -308,8 +337,11 @@ def match_records(records, papers):
             pid = m.paper_ids[0]
             if claims[(pid, m.matched_by)] > 1:
                 m = Match('ambiguous', m.record, m.paper_ids, m.matched_by, 'several records match this paper')
-            elif m.matched_by == 'title' and claims[(pid, 'doi')]:
+            elif m.matched_by != 'doi' and claims[(pid, 'doi')]:
                 m = Match('ambiguous', m.record, m.paper_ids, m.matched_by,
                           'another record matches this paper by DOI')
+            elif m.matched_by == 'title' and claims[(pid, 'wos_id')]:
+                m = Match('ambiguous', m.record, m.paper_ids, m.matched_by,
+                          'the paper already has another record number')
         result.append(m)
     return result

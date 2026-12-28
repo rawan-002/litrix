@@ -323,7 +323,7 @@ BookVerdict = namedtuple('BookVerdict', 'excluded review', defaults=(None, None)
 COUNTS = BookVerdict()
 
 
-def _authorship(book_item, *chapters):
+def _authorship(book_item, *chapters, work):
     """AUTHORED, EDITED or UNKNOWN. `chapters`: author lists already known."""
     if crossref_names(book_item, 'editor') or book_item.get('type') in EDITED_TYPES:
         return 'EDITED'
@@ -333,7 +333,7 @@ def _authorship(book_item, *chapters):
             break
         if rel.get('id-type') == 'doi' and rel.get('id'):
             looked_up += 1
-            found = crossref_names(crossref_dates.work(rel['id']), 'author')
+            found = crossref_names(work(rel['id']), 'author')
             if found:
                 names.append(found)
     # The book's own authors are compared too: a chapter by other people is not
@@ -341,28 +341,30 @@ def _authorship(book_item, *chapters):
     return classify_book_authorship(book_item, names + [crossref_names(book_item, 'author')])
 
 
-def _judge_whole_book(item, name):
+def _judge_whole_book(item, name, work):
     is_author = bool(name) and name_in_list(name, crossref_names(item, 'author'))
     is_editor = bool(name) and name_in_list(name, crossref_names(item, 'editor'))
     if is_editor and not is_author:
         return BookVerdict(excluded=EDITOR_NOT_AUTHOR)
-    if is_author and _authorship(item) == 'AUTHORED':
+    if is_author and _authorship(item, work=work) == 'AUTHORED':
         return COUNTS
     return BookVerdict(review=BOOK_ROLE_UNCLEAR)
 
 
-def judge_new_paper(cur, doi, user_id, tenant_id, openalex_type=None):
+def judge_new_paper(cur, doi, user_id, tenant_id, openalex_type=None, work=None):
     """BookVerdict for a paper that is about to be inserted for this member.
-    Reads only. openalex_type: used when Crossref has no type for the work."""
+    Reads only. openalex_type: used when Crossref has no type for the work.
+    work: another source of Crossref-shaped works than Crossref, by DOI."""
+    work = work or crossref_dates.work
     doi = normalize_doi(doi)
-    item = crossref_dates.work(doi) or {}
+    item = work(doi) or {}
     kind = item.get('type')
     if kind in BOOK_TYPES or (openalex_type == 'book' and kind in (None, 'other')):
-        return _judge_whole_book(item, fetch_researcher_display_name(cur, user_id))
+        return _judge_whole_book(item, fetch_researcher_display_name(cur, user_id), work)
     book_doi, book_id = find_counted_book(cur, doi, tenant_id, parent_doi_or_isbn(item)[0])
     if not book_id:
         return COUNTS
-    book = crossref_dates.work(book_doi)
+    book = work(book_doi)
     if not book:
         # A bare "-1" at the end of a DOI is common outside books too.
         chapter = (kind or openalex_type or '').startswith('book-') or any(
@@ -370,7 +372,7 @@ def judge_new_paper(cur, doi, user_id, tenant_id, openalex_type=None):
         return BookVerdict(review=BOOK_PART_UNCLEAR) if chapter else COUNTS
     if book.get('type') not in BOOK_TYPES:
         return COUNTS
-    authorship = _authorship(book, crossref_names(item, 'author'))
+    authorship = _authorship(book, crossref_names(item, 'author'), work=work)
     if authorship == 'EDITED':
         return COUNTS
     if authorship == 'AUTHORED' and (
