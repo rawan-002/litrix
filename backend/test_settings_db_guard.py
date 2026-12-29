@@ -45,7 +45,9 @@ class SettingsGuardTests(unittest.TestCase):
             [sys.executable, '-c', SAFE + code], cwd=BACKEND, capture_output=True, text=True, timeout=60,
             encoding='utf-8', errors='replace',
             env={**clean, 'DJANGO_SETTINGS_MODULE': 'litrix_backend.settings',
-                 'DJANGO_SECRET_KEY': 'invented-for-this-test', **env})
+                 'DJANGO_SECRET_KEY': 'invented-for-this-test',
+                 'PYTHONIOENCODING': 'utf-8',     # collectstatic prints the path of this folder
+                 **env})
 
     def assert_refused(self, result):
         self.assertEqual(result.returncode, 1, result.stderr)
