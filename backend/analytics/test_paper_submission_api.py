@@ -16,14 +16,9 @@ earlier phase's report of its own shape, after that earlier phase's own
 author caught themselves making exactly this mistake once already).
 _FakeConnection takes the cursor object directly, not a list of cursors.
 
-NOT RUN in this phase's sandbox -- this file calls django.setup(), which
-triggers backend/litrix_backend/settings.py's unconditional load_dotenv()
-against the root .env (confirmed, same blocker as test_duplicate_merge_api.py
-and test_manual_paper_api.py). Written and statically reviewed against the
-real fixture signatures, but its correctness against the real view code is
-unverified by execution.
+Runs on litrix_backend.settings_local_test, which never reads .env.
 
-Run (outside this sandbox): cd backend && python analytics/test_paper_submission_api.py
+Run: cd backend && python analytics/test_paper_submission_api.py
 """
 import json
 import os
@@ -32,7 +27,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'litrix_backend.settings')
+os.environ['DJANGO_SETTINGS_MODULE'] = 'litrix_backend.settings_local_test'
 import django  # noqa: E402
 django.setup()
 

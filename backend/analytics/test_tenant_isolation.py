@@ -26,7 +26,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'litrix_backend.settings')
+os.environ['DJANGO_SETTINGS_MODULE'] = 'litrix_backend.settings_local_test'
 import django  # noqa: E402
 django.setup()
 

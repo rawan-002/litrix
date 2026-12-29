@@ -8,10 +8,7 @@ module level with a scripted _FakeCursor, RequestFactory for real
 HttpRequest objects (DRF requires the real type), SimpleNamespace fake
 users, NO real database connection ever opened here.
 
-NOT RUN in this phase's sandbox -- this file calls django.setup(), which
-transitively triggers litrix_backend/settings.py's unconditional
-load_dotenv() against the root .env. Written for correctness and to be
-run by a human (or a future phase) outside this sandbox; the plain-Python
+Runs on litrix_backend.settings_local_test, which never reads .env. The plain-Python
 test_paper_metadata_job_queue.py and lookups/test_doi_metadata.py cover
 the actual queue/parsing logic with zero Django dependency and WERE run.
 
@@ -25,7 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'litrix_backend.settings')
+os.environ['DJANGO_SETTINGS_MODULE'] = 'litrix_backend.settings_local_test'
 import django  # noqa: E402
 django.setup()
 

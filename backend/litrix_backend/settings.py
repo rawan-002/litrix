@@ -11,6 +11,8 @@ from pathlib import Path
 import os
 from dotenv import load_dotenv
 
+from litrix_db import guard_host, resolve_host
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 load_dotenv(BASE_DIR.parent / '.env')
@@ -97,6 +99,11 @@ WSGI_APPLICATION = 'litrix_backend.wsgi.application'
 
 
 _db_url = os.getenv('DATABASE_URL')
+
+# A database that is not on this machine is refused, as in the pipeline scripts,
+# unless LITRIX_ALLOW_PROD=1 or this is Render / GitHub Actions. Covers DB_HOST too.
+guard_host(resolve_host(_db_url))
+
 if _db_url:
     import dj_database_url
     DATABASES = {

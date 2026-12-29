@@ -57,6 +57,9 @@ class PassthroughAuthentication:
             return None
         return (user, None)
 
+    def authenticate_header(self, request):
+        return 'Bearer'     # an anonymous request gets 401, as with the real JWT class
+
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
