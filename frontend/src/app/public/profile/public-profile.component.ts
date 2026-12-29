@@ -202,7 +202,7 @@ const CHART_MIN_YEAR = 2021;
               </h2>
               <div class="flex flex-wrap gap-2">
                 <ng-container *ngFor="let c of visibleCoauthors()">
-                  <a *ngIf="c.is_albaha && c.litrix_id"
+                  <a *ngIf="c.has_profile && c.litrix_id"
                      [routerLink]="['/public', tenantSlug(), 'researcher', c.litrix_id]"
                      class="inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-sm
                             bg-accent-light text-accent ring-1 ring-accent/40
@@ -215,7 +215,7 @@ const CHART_MIN_YEAR = 2021;
                     <span dir="auto" class="pl-0.5">{{ memberName(c.name, c.litrix_id) }}</span>
                     <span class="text-xs">· {{ c.shared_papers }}</span>
                   </a>
-                  <span *ngIf="!(c.is_albaha && c.litrix_id)"
+                  <span *ngIf="!(c.has_profile && c.litrix_id)"
                         class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm
                                bg-ink-100 text-ink-600">
                     {{ c.is_albaha ? memberName(c.name, c.litrix_id) : c.name }}
@@ -335,12 +335,18 @@ const CHART_MIN_YEAR = 2021;
             <div *ngIf="detail.internal_authors.length || detail.external_authors.length" class="mt-8">
               <h3 class="text-sm font-semibold text-ink-500 uppercase tracking-wider mb-3">Authors</h3>
               <div class="flex flex-wrap gap-2">
-                <a *ngFor="let a of detail.internal_authors"
-                   [routerLink]="['/public', tenantSlug(), 'researcher', a.litrix_id]"
-                   class="btn btn-secondary">
-                  {{ memberName(a.name, a.litrix_id) }}
-                  <span *ngIf="a.is_corresponding" class="ml-1 text-xs text-accent">✉</span>
-                </a>
+                <ng-container *ngFor="let a of detail.internal_authors">
+                  <a *ngIf="a.has_profile"
+                     [routerLink]="['/public', tenantSlug(), 'researcher', a.litrix_id]"
+                     class="btn btn-secondary">
+                    {{ memberName(a.name, a.litrix_id) }}
+                    <span *ngIf="a.is_corresponding" class="ml-1 text-xs text-accent">✉</span>
+                  </a>
+                  <span *ngIf="!a.has_profile"
+                        class="inline-flex items-center px-3 py-1.5 rounded-full bg-ink-100 text-sm text-ink-600">
+                    {{ memberName(a.name, a.litrix_id) }}
+                  </span>
+                </ng-container>
                 <span *ngFor="let a of detail.external_authors"
                       class="inline-flex items-center px-3 py-1.5 rounded-full bg-ink-100 text-sm text-ink-600">
                   {{ a.name }}

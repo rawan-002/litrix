@@ -161,13 +161,13 @@ export class UsersComponent {
 
   // The search matches everything a name could be typed as. Every field can be
   // null, so each one is guarded.
-  readonly filtered = computed(() => {
+  private readonly matching = computed(() => {
     const q = this.search().trim().toLowerCase();
-    const department = this.departmentFilter(), role = this.roleFilter(), status = this.statusFilter();
-    const matches = this.users().filter(u =>
+    const department = this.departmentFilter(), role = this.roleFilter();
+    return this.users().filter(u =>
       (department === 'all' || u.DepartmentID === department) &&
       (role === 'all' || u.RoleID === role) &&
-      (status === 'all' || this.hasStatus(u, status)) && (!q ||
+      (!q ||
       this.email(u).toLowerCase().includes(q) ||
       (u.FullName_Ar || '').toLowerCase().includes(q) ||
       (u.ScholarDisplayName || '').toLowerCase().includes(q) ||
@@ -175,6 +175,11 @@ export class UsersComponent {
       (u.LastName || '').toLowerCase().includes(q) ||
       this.displayName(u).toLowerCase().includes(q))
     );
+  });
+
+  readonly filtered = computed(() => {
+    const status = this.statusFilter();
+    const matches = this.matching().filter(u => status === 'all' || this.hasStatus(u, status));
     if (this.sort() === 'newest') return matches;   // the order of the server
     const direction = this.sort() === 'name' ? 1 : -1;
     return matches
@@ -186,16 +191,19 @@ export class UsersComponent {
   // null means "without a department" or "without a role".
   readonly departmentFilter = signal<number | null | 'all'>('all');
   readonly roleFilter = signal<number | null | 'all'>('all');
-  readonly statusFilter = signal<'all' | 'active' | 'inactive' | 'unverified' | 'no-email'>('all');
+  readonly statusFilter = signal<'all' | 'active' | 'inactive' | 'unverified' | 'no-email'>('active');
+  /** Inactive users who match everything else, while only active ones are shown. */
+  readonly hiddenInactive = computed(() =>
+    this.statusFilter() === 'active' ? this.matching().length - this.filtered().length : 0);
   readonly sort = signal<'name' | 'name-desc' | 'newest'>('name');
   readonly hasFilter = computed(() => !!this.search().trim() || this.departmentFilter() !== 'all'
-    || this.roleFilter() !== 'all' || this.statusFilter() !== 'all');
+    || this.roleFilter() !== 'all' || this.statusFilter() !== 'active');
 
   clearFilters() {
     this.search.set('');
     this.departmentFilter.set('all');
     this.roleFilter.set('all');
-    this.statusFilter.set('all');
+    this.statusFilter.set('active');
   }
 
   private hasStatus(u: User, status: 'active' | 'inactive' | 'unverified' | 'no-email'): boolean {
@@ -377,7 +385,8 @@ export class UsersComponent {
     this.loadFailed.set(false);
     this.http.get<{ users: User[] }>(`${this.API}/users/`).subscribe({
       next: res => {
-        this.users.set(res.users || []);
+        // No value is active, as everywhere else on the site.
+        this.users.set((res.users || []).map(u => ({ ...u, IsActive: u.IsActive !== false })));
         this.loading.set(false);
       },
       error: () => { this.loadFailed.set(true); this.loading.set(false); },
@@ -388,7 +397,9 @@ export class UsersComponent {
     const verb = user.IsActive ? 'Deactivate' : 'Activate';
     if (!(await this.dialog.confirm({
       title: `${verb} ${this.displayName(user)}?`,
-      text: user.IsActive ? 'They will not be able to log in.' : 'They will be able to log in again.',
+      text: user.IsActive
+        ? 'They will not be able to log in, will not be shown on the site and will not be counted as a researcher. Their papers stay.'
+        : 'They will be able to log in, will be shown on the site and will be counted as a researcher again.',
       action: verb, destructive: user.IsActive,
     }))) return;
     this.update(user.UserID, { is_active: !user.IsActive });

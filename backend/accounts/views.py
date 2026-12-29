@@ -19,6 +19,7 @@ import academic_rank
 # parameter called academic_rank that shadows the module.
 from academic_rank import canonical_rank_or_raw, is_same_rank
 from analytics.kpi_queries import AFFILIATION_VERIFIED_SQL, NOT_RETRACTED_SQL
+from analytics.stats import ACTIVE_USER_SQL
 from json_utils import as_json
 from wos_export import normalize_researcher_id
 
@@ -376,8 +377,8 @@ def public_stats(request):
         # The empty parameter list makes execute() turn the %% of NOT_RETRACTED_SQL into %.
         cur.execute(f"""
             SELECT
-                (SELECT COUNT(*) FROM "Users"
-                 WHERE "UserType" = 'Researcher' AND "IsActive" = TRUE
+                (SELECT COUNT(*) FROM "Users" u
+                 WHERE "UserType" = 'Researcher' AND {ACTIVE_USER_SQL}
                    AND "TenantID" = 1)                           AS researchers,
                 ({official})                                     AS papers,
                 (SELECT COUNT(DISTINCT "JournalID")

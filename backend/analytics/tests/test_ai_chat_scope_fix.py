@@ -138,8 +138,8 @@ def seed(cur):
     cur.execute('INSERT INTO "Authors" ("PaperID","UserID","AuthorOrder") VALUES (%s,%s,1)',
                 [PAPER_PRE_PENDING, USER_SE])
 
-    # views.overview() selects FROM v_top_papers and aggregates
-    # v_department_stats - both are production-only views with no migration
+    # views.overview() selects FROM v_top_papers and
+    # v_researcher_h_index - both are production-only views with no migration
     # file in this repo (confirmed: neither exists on litrix_mt_test). Create
     # minimal transient stand-ins inside this same rolled-back transaction so
     # overview() is actually callable here - gone the instant this test's
@@ -163,9 +163,8 @@ def seed(cur):
         FROM "ResearchPaper" rp
     ''')
     cur.execute('''
-        CREATE VIEW v_department_stats AS
-        SELECT d."DepartmentID" AS department_id, 0::numeric AS avg_h_index
-        FROM "Department" d
+        CREATE VIEW v_researcher_h_index AS
+        SELECT u."UserID", 0 AS h_index FROM "Users" u
     ''')
 
     papers = [

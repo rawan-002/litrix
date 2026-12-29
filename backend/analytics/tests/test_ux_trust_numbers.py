@@ -153,6 +153,8 @@ class UxTrustTests(unittest.TestCase):
 
     def test_public_profile_without_papers(self):
         self.seed_tenant()
+        # An inactive member without papers has no public profile.
+        self.cur.execute('UPDATE "Users" SET "IsActive" = TRUE WHERE "UserID" = 9907103')
         data = self.profile(9907103)
         self.assertEqual((data['stats']['total_papers'], data['career'], data['papers'], data['citations_by_year_chart']),
                          (0, {'total_papers': 0, 'total_citations': 0}, [], []))

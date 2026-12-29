@@ -3,6 +3,7 @@
       @if (!loading()) {
         <span class="text-xs text-ink-500 tabular-nums whitespace-nowrap">
           {{ filtered().length }} / {{ users().length }}
+          @if (hiddenInactive()) { · {{ hiddenInactive() }} inactive hidden }
         </span>
       }
       <input type="text"
@@ -392,7 +393,7 @@
                      [ngModel]="f.is_active"
                      (ngModelChange)="patchForm('is_active', $event)"
                      class="rounded border-ink-300 text-accent focus:ring-accent">
-              Account is active (can log in)
+              Account is active (can log in, shown on the site, counted as a researcher)
             </label>
           </div>
 

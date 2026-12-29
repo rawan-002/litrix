@@ -8,6 +8,8 @@ from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from analytics.stats import ACTIVE_USER_SQL
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 BACKEND_DIR = PROJECT_ROOT / 'backend'
@@ -715,7 +717,7 @@ def list_syncable_researchers(request):
     # Compute the cooldown fields in SQL so the frontend can disable the
     # Sync button (and offer Force) without an extra round trip each.
     with connection.cursor() as cur:
-        cur.execute('''
+        cur.execute(f'''
             SELECT u."UserID", u."Litrix_ID", u."FullName_Ar", u."Email",
                    COALESCE(NULLIF(u."ScholarDisplayName", ''),
                             NULLIF(TRIM(CONCAT_WS(' ', u."FirstName", u."LastName")), '')) AS "FullName_En",
@@ -734,7 +736,7 @@ def list_syncable_researchers(request):
             FROM "Users" u
             LEFT JOIN "Researcher" r ON r."UserID" = u."UserID"
             LEFT JOIN "Authors" a ON a."UserID" = u."UserID"
-            WHERE u."TenantID" = %s
+            WHERE u."TenantID" = %s AND {ACTIVE_USER_SQL}
               AND (u."Scholar_ID" IS NOT NULL OR u."Orcid_ID" IS NOT NULL)
             GROUP BY u."UserID", u."Litrix_ID", u."FullName_Ar", u."Email",
                      u."ScholarDisplayName", u."FirstName", u."LastName",

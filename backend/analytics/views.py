@@ -8,7 +8,6 @@ are scoped to FOCUS_YEARS, so widen or narrow that list to move the window.
 
 from rest_framework import viewsets, filters, decorators, response
 from django_filters.rest_framework import DjangoFilterBackend
-from django.db.models import Avg
 from django.db.models.expressions import RawSQL
 
 
@@ -21,10 +20,10 @@ from .serializers import (
 )
 
 from .stats import (
-    CHART_YEAR_FLOOR, FOCUS_YEARS,
+    ACTIVE_USER_SQL, CHART_YEAR_FLOOR, FOCUS_YEARS,
     _resolve_years, _hod_scope_department_id, _albaha_only,
     _cites_expr, verified_affil_clause, active_affil_clause,
-    _dept_cards_windowed, _researcher_rows_windowed,
+    _dept_cards_windowed, _researcher_rows_windowed, dept_head_stats,
 )
 from .kpi_queries import AFFILIATION_VERIFIED_SQL, NOT_RETRACTED_SQL
 from .exports import export_excel, export_my_papers  # re-exported for urls.py
@@ -229,7 +228,20 @@ class DepartmentViewSet(viewsets.ReadOnlyModelViewSet):
                 w = win.get(r.get('department_id'))
                 if w:
                     r.update(w)
+            self._active_members_only(rows)
         return resp
+
+    def retrieve(self, request, *args, **kwargs):
+        resp = super().retrieve(request, *args, **kwargs)
+        self._active_members_only([resp.data])
+        return resp
+
+    @staticmethod
+    def _active_members_only(rows):
+        heads = dept_head_stats()
+        for r in rows:
+            head = heads[r['department_id']]
+            r.update(head, avg_h_index=f'{head["avg_h_index"]:.2f}')
 
     @decorators.action(detail=True, methods=['get'])
     def researchers(self, request, pk=None):
@@ -243,7 +255,7 @@ class DepartmentViewSet(viewsets.ReadOnlyModelViewSet):
             )
         qs = ResearcherStats.objects.filter(department_id=pk).filter(
             user_id__in=RawSQL(
-                'SELECT "UserID" FROM "Users" WHERE "TenantID" = %s',
+                f'SELECT "UserID" FROM "Users" u WHERE "TenantID" = %s AND {ACTIVE_USER_SQL}',
                 (request.user.tenant_id,),
             )
         ).order_by(
@@ -473,17 +485,16 @@ def overview(request):
     hod_dept_id = _hod_scope_department_id(request)
 
     # avg_h keeps the historical definition (average of dept averages).
-    _dept_qs = DepartmentStats.objects.all()
-    if hod_dept_id:
-        _dept_qs = _dept_qs.filter(department_id=hod_dept_id)
-    dept_agg = _dept_qs.aggregate(avg_h=Avg('avg_h_index'))
+    _dept_avgs = [h['avg_h_index'] for dept_id, h in dept_head_stats().items()
+                  if not hod_dept_id or dept_id == hod_dept_id]
+    dept_agg = {'avg_h': sum(_dept_avgs) / len(_dept_avgs) if _dept_avgs else None}
 
     # COUNT(DISTINCT UserID) over current positions. The old
     # Sum('total_researchers') across DepartmentStats rows double-counted anyone
     # holding positions in two departments (one row each).
     from django.db import connection as _hc_conn
     with _hc_conn.cursor() as _hc_cur:
-        _hc_cur.execute('''
+        _hc_cur.execute(f'''
             SELECT COUNT(DISTINCT u."UserID") AS researchers,
                    COUNT(DISTINCT u."UserID")
                        FILTER (WHERE r."LastSyncedAt" IS NOT NULL) AS active
@@ -492,6 +503,7 @@ def overview(request):
                              AND w."IsCurrentPosition" = TRUE
             LEFT JOIN "Researcher" r ON r."UserID" = u."UserID"
             WHERE u."UserType" = 'Researcher'
+              AND {ACTIVE_USER_SQL}
               AND u."TenantID" = %s
               AND (%s::int IS NULL OR w."DepartmentID" = %s::int)
         ''', [request.user.tenant_id, hod_dept_id, hod_dept_id])
@@ -667,6 +679,7 @@ def overview(request):
             LEFT JOIN "Works_In"   w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
             LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
             WHERE u."UserType" = 'Researcher'
+              AND {ACTIVE_USER_SQL}
               AND u."TenantID" = %s
               AND COALESCE(p.focus_papers, 0) > 0
               AND (%s::int IS NULL OR w."DepartmentID" = %s::int)
@@ -808,7 +821,7 @@ def overview(request):
                 COALESCE(MAX(dp.preprint_papers), 0) AS preprint_papers
             FROM "Department" d
             LEFT JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID" AND w."IsCurrentPosition" = TRUE
-            LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher'
+            LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL}
             LEFT JOIN "Researcher" r ON r."UserID" = u."UserID"
             LEFT JOIN dept_papers dp ON dp.department_id = d."DepartmentID"
             LEFT JOIN dept_citations dc ON dc."DepartmentID" = d."DepartmentID"
@@ -1231,6 +1244,7 @@ def universal_search(request):
             LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
             WHERE u."TenantID" = %s
               {user_type_filter}
+              AND {ACTIVE_USER_SQL}
               AND {{match}}
             ORDER BY papers DESC NULLS LAST, u."FullName_Ar"
             LIMIT %s
@@ -1240,6 +1254,12 @@ def universal_search(request):
                         [request.user.tenant_id, *[like] * match.count('%s'), PROFILE_LIMIT])
             profile_rows = cur.fetchall()
             if profile_rows:
+                break
+            # The name of an inactive member: do not offer the co-authors instead.
+            cur.execute(f'''SELECT EXISTS (SELECT 1 FROM "Users" u
+                            WHERE u."TenantID" = %s {user_type_filter} AND {own_match})''',
+                        [request.user.tenant_id, *[like] * own_match.count('%s')])
+            if cur.fetchone()[0]:
                 break
         profiles = [
             {

@@ -26,6 +26,7 @@ from .kpi_queries import AFFILIATION_VERIFIED_SQL, CITES_EXPR, NOT_RETRACTED_SQL
 from .network_views import _display_name_expr
 from .paper_enrichment import EXPORT_HEADERS, export_cells, fetch_paper_enrichment
 from .researcher_views import _normalize_interests
+from .stats import ACTIVE_USER_SQL
 
 # English name for the public Excel export: same fallback as
 # analytics/exports.py, except that the last resort is the public Litrix_ID
@@ -64,6 +65,11 @@ def _resolve_tenant_or_404(tenant_slug):
 
 # An official paper: confirmed Al-Baha, not retracted, not excluded.
 OFFICIAL_SQL = f'({AFFILIATION_VERIFIED_SQL} AND {NOT_RETRACTED_SQL})'
+
+# A member ("Users" is `u`) with a public profile: active, or the author of an official paper.
+HAS_PROFILE_SQL = f'''({ACTIVE_USER_SQL} OR EXISTS (
+    SELECT 1 FROM "Authors" pa JOIN "ResearchPaper" rp ON rp."PaperID" = pa."PaperID"
+    WHERE pa."UserID" = u."UserID" AND rp."TenantID" = u."TenantID" AND {OFFICIAL_SQL}))'''
 
 # Dashboard scope: the current biennium. Every PubYear aggregation is
 # constrained to these so the supervisor sees current output, not the
@@ -166,6 +172,7 @@ def overview(request, tenant_slug=None):
                 (SELECT COUNT(DISTINCT u."UserID")
                    FROM "Users" u
                    WHERE u."UserType" = 'Researcher'
+                     AND {ACTIVE_USER_SQL}
                      AND u."TenantID" = %s)                                    AS total_researchers,
                 (SELECT COALESCE(SUM(cites), 0) FROM attributed_papers)        AS total_citations,
                 -- Q1 is a JOURNAL ranking: exclude Conference/Book venues.
@@ -177,7 +184,8 @@ def overview(request, tenant_slug=None):
                           AND ap."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint'))))    AS q1_papers,
                 (SELECT COALESCE(ROUND(AVG(h_index))::int, 0)
                    FROM ({H_INDEX_PER_USER_SQL}) hi
-                   WHERE h_index > 0)                                          AS avg_h_index,
+                   JOIN "Users" u ON u."UserID" = hi."UserID"
+                   WHERE h_index > 0 AND {ACTIVE_USER_SQL})                AS avg_h_index,
                 -- Independent data-quality metric: attributed papers whose
                 -- Al-Baha affiliation is not yet verified (NULL). NOT counted in
                 -- total_papers above (which is confirmed-only).
@@ -265,7 +273,7 @@ def departments_list(request, tenant_slug=None):
             SELECT
                 d."DepartmentID",
                 d."DepartmentName",
-                COUNT(DISTINCT w."UserID")                              AS researchers_count,
+                COUNT(DISTINCT u."UserID")                              AS researchers_count,
                 COUNT(DISTINCT pc."PaperID")
                     FILTER (WHERE pc."PubYear" = ANY(%s))               AS papers_count,
                 COUNT(DISTINCT pc."PaperID")
@@ -283,6 +291,8 @@ def departments_list(request, tenant_slug=None):
             LEFT JOIN "Works_In" w
                 ON w."DepartmentID" = d."DepartmentID"
                AND w."IsCurrentPosition" = TRUE
+            LEFT JOIN "Users" u
+                ON u."UserID" = w."UserID" AND {ACTIVE_USER_SQL}
             LEFT JOIN paper_counts pc
                 ON pc."DepartmentID" = d."DepartmentID"
             WHERE d."TenantID" = %s
@@ -318,7 +328,7 @@ def researchers_list(request, tenant_slug=None):
     years = _resolve_years(request)
     dept_id = request.query_params.get('department_id')
     where_params: list[Any] = [tenant_id]
-    where = "WHERE u.\"UserType\" = 'Researcher' AND u.\"TenantID\" = %s"
+    where = f"WHERE u.\"UserType\" = 'Researcher' AND {ACTIVE_USER_SQL} AND u.\"TenantID\" = %s"
     if dept_id and dept_id.isdigit():
         where += " AND w.\"DepartmentID\" = %s"
         where_params.append(int(dept_id))
@@ -397,14 +407,15 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
     Researcher metadata + papers + per-year citation series. Resolves
     Litrix_ID (e.g. "Lit-000042") to UserID internally, scoped to the
     resolved tenant — a litrix_id from another tenant 404s exactly like an
-    unknown one, never leaks that it exists elsewhere.
+    unknown one, never leaks that it exists elsewhere. So does an inactive
+    member without an official paper.
     """
     tenant_id, err = _resolve_tenant_or_404(tenant_slug)
     if err is not None:
         return err
     with connection.cursor() as cur:
         cur.execute(
-            'SELECT "UserID" FROM "Users" WHERE "Litrix_ID" = %s AND "TenantID" = %s LIMIT 1',
+            f'SELECT "UserID" FROM "Users" u WHERE "Litrix_ID" = %s AND "TenantID" = %s AND {HAS_PROFILE_SQL} LIMIT 1',
             [litrix_id, tenant_id],
         )
         row = cur.fetchone()
@@ -517,20 +528,21 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
         # members (non-null UserID -> on the Al-Baha roster) carry a Litrix_ID
         # so the card can link to their profile; external names come through
         # with is_albaha = false. Al-Baha first, then by shared-paper count.
-        cur.execute('''
+        cur.execute(f'''
             SELECT user_id, litrix_id, name, photo_url,
-                   COUNT(DISTINCT paper_id) AS shared_papers
+                   COUNT(DISTINCT paper_id) AS shared_papers, has_profile
             FROM (
                 SELECT
                     co."UserID"    AS user_id,
-                    cu."Litrix_ID" AS litrix_id,
-                    cu."PhotoURL"  AS photo_url,
+                    u."Litrix_ID"  AS litrix_id,
+                    u."PhotoURL"   AS photo_url,
+                    {HAS_PROFILE_SQL} AS has_profile,
                     -- The author line is for people who are not members: it can
                     -- hold a whole author list. The page names a member without
                     -- an English name by the Litrix ID.
                     CASE WHEN co."UserID" IS NULL THEN co."AuthorNameRaw"
-                         ELSE COALESCE(NULLIF(cu."ScholarDisplayName", ''),
-                                       NULLIF(TRIM(CONCAT_WS(' ', cu."FirstName", cu."LastName")), ''))
+                         ELSE COALESCE(NULLIF(u."ScholarDisplayName", ''),
+                                       NULLIF(TRIM(CONCAT_WS(' ', u."FirstName", u."LastName")), ''))
                     END            AS name,
                     co."PaperID"   AS paper_id
                 FROM "Authors" me
@@ -539,11 +551,11 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                                         AND mp."ExcludedReason" IS NULL
                 JOIN "Authors" co ON co."PaperID" = me."PaperID"
                                   AND co."UserID" IS DISTINCT FROM me."UserID"
-                LEFT JOIN "Users" cu ON cu."UserID" = co."UserID"
+                LEFT JOIN "Users" u ON u."UserID" = co."UserID"
                 WHERE me."UserID" = %s
                   AND (co."UserID" IS NOT NULL OR co."AuthorNameRaw" IS NOT NULL)
             ) sub
-            GROUP BY user_id, litrix_id, name, photo_url
+            GROUP BY user_id, litrix_id, name, photo_url, has_profile
             ORDER BY (user_id IS NOT NULL) DESC, shared_papers DESC, name
             LIMIT 200
         ''', [tenant_id, user_id])
@@ -555,6 +567,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 'photo_url':     r[3],
                 'shared_papers': r[4],
                 'is_albaha':     r[0] is not None,
+                'has_profile':   r[0] is not None and r[5],
             }
             for r in cur.fetchall()
         ]
@@ -753,11 +766,11 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
         enrichment = fetch_paper_enrichment(cur, tenant_id, [paper_id])[paper_id]
 
         # Internal authors (registered researchers)
-        cur.execute('''
+        cur.execute(f'''
             SELECT u."UserID", u."Litrix_ID",
                    COALESCE(NULLIF(u."ScholarDisplayName", ''),
                             NULLIF(TRIM(CONCAT_WS(' ', u."FirstName", u."LastName")), '')),
-                   a."AuthorOrder", a."IsCorrespondingAuthor"
+                   a."AuthorOrder", a."IsCorrespondingAuthor", {HAS_PROFILE_SQL}
             FROM "Authors" a
             JOIN "Users" u ON u."UserID" = a."UserID" AND u."TenantID" = %s
             WHERE a."PaperID" = %s
@@ -770,6 +783,7 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
                 'name': r[2],
                 'order': r[3],
                 'is_corresponding': r[4],
+                'has_profile': r[5],
             }
             for r in cur.fetchall()
         ]
@@ -1163,12 +1177,12 @@ def export_excel(request, tenant_slug=None):
                 SELECT
                     (SELECT COUNT(DISTINCT u."UserID")
                        FROM "Users" u WHERE u."UserType" = 'Researcher'
-                         AND u."TenantID" = %s),
+                         AND {ACTIVE_USER_SQL} AND u."TenantID" = %s),
                     (SELECT COUNT(DISTINCT a."UserID")
                        FROM "Authors" a
                        JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
                        JOIN "Users" u ON u."UserID" = a."UserID"
-                       WHERE u."UserType" = 'Researcher'
+                       WHERE u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL}
                          AND rp."PubYear" = ANY(%s)
                          AND rp."TenantID" = %s
                          AND {NOT_RETRACTED_SQL}
@@ -1182,7 +1196,9 @@ def export_excel(request, tenant_slug=None):
                               AND ap."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint')))),
                     (SELECT COALESCE(SUM(cites), 0) FROM attributed_papers),
                     (SELECT COALESCE(ROUND(AVG(h_index)::numeric, 1), 0)
-                       FROM ({H_INDEX_PER_USER_SQL}) hi WHERE h_index > 0)
+                       FROM ({H_INDEX_PER_USER_SQL}) hi
+                       JOIN "Users" u ON u."UserID" = hi."UserID"
+                       WHERE h_index > 0 AND {ACTIVE_USER_SQL})
             ''', [years, tenant_id, tenant_id, years, tenant_id, tenant_id])
             (total_researchers, active_researchers, total_papers,
              q1_papers, total_citations, avg_h) = cur.fetchone()
@@ -1297,6 +1313,7 @@ def export_excel(request, tenant_slug=None):
                     SELECT
                         d."DepartmentName",
                         (SELECT COUNT(DISTINCT w2."UserID") FROM "Works_In" w2
+                           JOIN "Users" u ON u."UserID" = w2."UserID" AND {ACTIVE_USER_SQL}
                            WHERE w2."DepartmentID" = d."DepartmentID"
                              AND w2."IsCurrentPosition" = TRUE) AS researchers,
                         COUNT(DISTINCT dp."PaperID") FILTER (WHERE dp.venue = 'journal'),
@@ -1376,6 +1393,7 @@ def export_excel(request, tenant_slug=None):
                 LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
                 LEFT JOIN ({H_INDEX_PER_USER_SQL}) hi ON hi."UserID" = u."UserID"
                 WHERE u."UserType" = 'Researcher'
+                  AND {ACTIVE_USER_SQL}
                   AND u."TenantID" = %s
                 ORDER BY 4 DESC NULLS LAST, 1, u."UserID"
             ''', [years, tenant_id, years, tenant_id, tenant_id, tenant_id, tenant_id, tenant_id])

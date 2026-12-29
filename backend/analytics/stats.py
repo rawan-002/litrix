@@ -7,6 +7,11 @@ their numbers can't drift apart.
 """
 from .paper_enrichment import IN_WOS
 
+# A member who is shown on the site and counted as a researcher ("Users" is `u`).
+# NULL is active: only an explicit FALSE deactivates. For lists and head counts of
+# people only -- a paper, its citations and its author names never depend on it.
+ACTIVE_USER_SQL = 'u."IsActive" IS NOT FALSE'
+
 # YEAR_FLOOR is the institutional "all-time" floor: the College of Computing
 # was founded in 2011, so cumulative KPIs (totals strip, per-dept tables) start
 # there. CHART_YEAR_FLOOR (2019) is the trend-chart floor — stretching the
@@ -166,6 +171,33 @@ def active_affil_clause(albaha_only, alias):
     if not albaha_only:
         return excluded
     return excluded + f' AND ({alias}."AffiliationVerified" IS DISTINCT FROM FALSE)'
+
+
+def dept_head_stats():
+    """{department_id: head counts and h-index of its active researchers}. The same
+    definitions as v_department_stats, which counts inactive members too."""
+    from django.db import connection
+    with connection.cursor() as cur:
+        cur.execute(f'''
+            SELECT d."DepartmentID" AS department_id,
+                   COUNT(m."UserID") AS total_researchers,
+                   COUNT(m."UserID") FILTER (WHERE m."LastSyncedAt" IS NOT NULL) AS active_researchers,
+                   COALESCE(ROUND(AVG(m.h_index), 1), 0) AS avg_h_index,
+                   COALESCE(MAX(m.h_index), 0) AS max_h_index
+            FROM "Department" d
+            LEFT JOIN (
+                SELECT DISTINCT w."DepartmentID", u."UserID", r."LastSyncedAt",
+                       COALESCE(hi.h_index, 0) AS h_index
+                FROM "Users" u
+                JOIN "Researcher" r ON r."UserID" = u."UserID"
+                JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
+                LEFT JOIN v_researcher_h_index hi ON hi."UserID" = u."UserID"
+                WHERE u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL}
+            ) m ON m."DepartmentID" = d."DepartmentID"
+            GROUP BY d."DepartmentID"
+        ''')
+        cols = [c[0] for c in cur.description][1:]
+        return {row[0]: dict(zip(cols, row[1:])) for row in cur.fetchall()}
 
 
 # This-period (FOCUS_YEARS) per-paper stats for the /departments page.

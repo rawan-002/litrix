@@ -23,6 +23,8 @@ import re
 from rest_framework import decorators, response
 from django.db import connection
 
+from .stats import ACTIVE_USER_SQL
+
 logger = logging.getLogger(__name__)
 
 
@@ -302,7 +304,7 @@ SELECT cc."UserID",
          WHERE ax."UserID" = cc."UserID" AND rpx."ExcludedReason" IS NULL) AS papers
 FROM candidate_concepts cc
 JOIN centre_concepts c ON c.lname = cc.lname
-JOIN "Users" u ON u."UserID" = cc."UserID" AND u."TenantID" = %s
+JOIN "Users" u ON u."UserID" = cc."UserID" AND u."TenantID" = %s AND {active}
 LEFT JOIN LATERAL (
     SELECT wx."DepartmentID"
     FROM "Works_In" wx
@@ -667,6 +669,7 @@ def researcher_network(request, pk):
                         year_sql_centre=year_sql,
                         year_sql_cand=year_sql,
                         display_name_expr=_display_name_expr('u'),
+                        active=ACTIVE_USER_SQL,
                     ),
                     params,
                 )

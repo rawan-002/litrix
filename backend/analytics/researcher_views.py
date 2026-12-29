@@ -8,7 +8,7 @@ from django.db.models.expressions import RawSQL
 from .models import ResearcherStats
 from .paper_enrichment import IN_WOS, add_paper_enrichment
 from .serializers import ResearcherStatsSerializer
-from .stats import CHART_YEAR_FLOOR
+from .stats import ACTIVE_USER_SQL, CHART_YEAR_FLOOR
 
 
 # Canonical Litrix-ID is "Lit-" + 6 zero-padded digits. We accept anything
@@ -78,9 +78,11 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
     ordering = ['-h_index', '-total_papers']
 
     def get_queryset(self):
+        # Only the list leaves out inactive members; one member still opens by ID.
+        active = f' AND {ACTIVE_USER_SQL}' if self.action == 'list' else ''
         return ResearcherStats.objects.filter(
             user_id__in=RawSQL(
-                'SELECT "UserID" FROM "Users" WHERE "TenantID" = %s',
+                f'SELECT "UserID" FROM "Users" u WHERE "TenantID" = %s{active}',
                 (self.request.user.tenant_id,),
             )
         )
@@ -94,7 +96,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
         """
         from django.db import connection
         with connection.cursor() as cur:
-            cur.execute('''
+            cur.execute(f'''
                 SELECT
                     u."UserID",
                     u."Litrix_ID",
@@ -110,6 +112,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 LEFT JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
                 LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
                 WHERE u."UserType" = 'Researcher'
+                  AND {ACTIVE_USER_SQL}
                   AND u."TenantID" = %s
                 ORDER BY papers DESC NULLS LAST, u."FullName_Ar"
             ''', [request.user.tenant_id])
@@ -140,7 +143,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
         from django.db import connection
         with connection.cursor() as cur:
             like = f'%{q}%'
-            cur.execute('''
+            cur.execute(f'''
                 SELECT
                     u."UserID",
                     u."Litrix_ID",
@@ -153,6 +156,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 LEFT JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
                 LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
                 WHERE u."UserType" = 'Researcher'
+                  AND {ACTIVE_USER_SQL}
                   AND u."TenantID" = %s
                   AND (
                        u."FullName_Ar" ILIKE %s

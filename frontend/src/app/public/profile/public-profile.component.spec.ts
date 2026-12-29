@@ -51,7 +51,7 @@ describe('PublicProfileComponent', () => {
   it('names a member without an English name by the Litrix ID, never in Arabic', () => {
     const { fixture, el, request } = open();
     const person = (litrix_id: string | null, name: string | null) =>
-      ({ user_id: 1, litrix_id, name, photo_url: null, shared_papers: 1, is_albaha: !!litrix_id });
+      ({ user_id: 1, litrix_id, name, photo_url: null, shared_papers: 1, is_albaha: !!litrix_id, has_profile: !!litrix_id });
     request().flush({
       ...PROFILE, litrix_id: 'Lit-000016', full_name_en: '', full_name_ar: 'اسم تجريبي',
       coauthors: [person('Lit-000017', null), person('Lit-000018', 'اسم آخر'), person('Lit-000019', 'Sami Sample'), person(null, 'X Outsider')],
@@ -62,6 +62,18 @@ describe('PublicProfileComponent', () => {
       expect(el.textContent).toContain(name);
     }
     expect(el.textContent).not.toMatch(/[\u0600-\u06FF]/);
+  });
+
+  it('names an inactive co-author without a public profile, without a link', () => {
+    const { fixture, el, request } = open();
+    const person = (litrix_id: string, name: string, has_profile: boolean) =>
+      ({ user_id: 1, litrix_id, name, photo_url: null, shared_papers: 1, is_albaha: true, has_profile });
+    request().flush({ ...PROFILE, coauthors: [person('Lit-000017', 'Nora Example', false), person('Lit-000018', 'Sami Sample', true)] });
+    fixture.detectChanges();
+    expect(el.textContent).toContain('Nora Example');
+    const links = [...el.querySelectorAll('a')].map(a => a.textContent!);
+    expect(links.some(t => t.includes('Nora Example'))).toBe(false);
+    expect(links.some(t => t.includes('Sami Sample'))).toBe(true);
   });
 
   it('lists the Al-Baha papers first and switches to all papers', () => {

@@ -19,7 +19,7 @@ from django.db import connection
 
 from .paper_enrichment import IN_WOS
 from .public_views import H_INDEX_PER_USER_SQL, _compute_kpis
-from .stats import _cites_expr, _default_focus_years, verified_affil_clause
+from .stats import ACTIVE_USER_SQL, _cites_expr, _default_focus_years, verified_affil_clause
 
 AAV = verified_affil_clause(True, 'rp')  # AffiliationVerified = TRUE, fixed on for chat
 
@@ -217,7 +217,7 @@ def get_top_researchers(department=None, limit=10, department_id=None, *, tenant
                 ORDER BY w."StartDate" ASC NULLS LAST LIMIT 1
             ) w ON TRUE
             LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
-            WHERE u."UserType" = 'Researcher' AND u."TenantID" = %s{dept_clause}
+            WHERE u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL} AND u."TenantID" = %s{dept_clause}
             ORDER BY citations DESC NULLS LAST
             LIMIT %s
         ''', params + [limit])
@@ -315,7 +315,7 @@ def find_researcher(name, *, tenant_id):
                 ORDER BY w."StartDate" ASC NULLS LAST LIMIT 1
             ) w ON TRUE
             LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
-            WHERE u."UserType" = 'Researcher' AND u."TenantID" = %s AND ({where})
+            WHERE u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL} AND u."TenantID" = %s AND ({where})
             ORDER BY citations DESC NULLS LAST
             LIMIT 5
         ''', [tenant_id] + params)
@@ -448,7 +448,7 @@ def get_researcher_topics(name, *, tenant_id):
                 r."ResearchInterests"
             FROM "Users" u
             JOIN "Researcher" r ON r."UserID" = u."UserID"
-            WHERE u."UserType" = 'Researcher' AND u."TenantID" = %s AND ({where})
+            WHERE u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL} AND u."TenantID" = %s AND ({where})
         ''', [tenant_id] + params)
         rows = cur.fetchall()
 
@@ -560,7 +560,7 @@ def get_department_stats(department_id=None, *, tenant_id):
                 COALESCE(dp.scopus_papers, 0) AS scopus_papers
             FROM "Department" d
             LEFT JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID" AND w."IsCurrentPosition" = TRUE
-            LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher'
+            LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL}
             LEFT JOIN dept_papers dp ON dp.department_id = d."DepartmentID"
             {where}
             GROUP BY d."DepartmentID", d."DepartmentName", dp.papers, dp.scopus_papers
@@ -677,7 +677,7 @@ def compare_departments(*, tenant_id):
                 COALESCE(dp.q1_papers, 0) AS q1_papers
             FROM "Department" d
             LEFT JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID" AND w."IsCurrentPosition" = TRUE
-            LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher'
+            LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL}
             LEFT JOIN dept_papers dp ON dp.department_id = d."DepartmentID"
             WHERE d."TenantID" = %s
             GROUP BY d."DepartmentID", d."DepartmentName", dp.papers, dp.scopus_papers, dp.q1_papers

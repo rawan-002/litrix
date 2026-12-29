@@ -7,7 +7,7 @@ from rest_framework import decorators, response
 from django.http import HttpResponse
 
 from .stats import (
-    FOCUS_YEARS, _albaha_only,
+    ACTIVE_USER_SQL, FOCUS_YEARS, _albaha_only,
     _cites_expr, verified_affil_clause, _hod_scope_department_id,
 )
 from .network_views import _display_name_expr
@@ -195,21 +195,21 @@ def export_excel(request):
         with connection.cursor() as cur:
             # Researchers, and those whose data was synced at least once (scoped to current dept positions).
             if scoped:
-                cur.execute('''
+                cur.execute(f'''
                     SELECT COUNT(DISTINCT u."UserID"),
                            COUNT(DISTINCT u."UserID") FILTER (WHERE r."LastSyncedAt" IS NOT NULL)
                     FROM "Users" u
                     JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
                     LEFT JOIN "Researcher" r ON r."UserID" = u."UserID"
-                    WHERE u."UserType" = 'Researcher' AND w."DepartmentID" = %s
+                    WHERE u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL} AND w."DepartmentID" = %s
                 ''', [hod_dept_id])
             else:
-                cur.execute('''
+                cur.execute(f'''
                     SELECT COUNT(DISTINCT u."UserID"),
                            COUNT(DISTINCT u."UserID") FILTER (WHERE r."LastSyncedAt" IS NOT NULL)
                     FROM "Users" u
                     LEFT JOIN "Researcher" r ON r."UserID" = u."UserID"
-                    WHERE u."UserType" = 'Researcher'
+                    WHERE u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL}
                 ''')
             r_total, r_active = cur.fetchone()
 
@@ -255,15 +255,17 @@ def export_excel(request):
 
             # Average h-index, scoped to dept researchers.
             if scoped:
-                cur.execute('''
+                cur.execute(f'''
                     SELECT ROUND(AVG(hi.h_index)::numeric, 1)
                     FROM v_researcher_h_index hi
+                    JOIN "Users" u ON u."UserID" = hi."UserID" AND {ACTIVE_USER_SQL}
                     JOIN "Works_In" w ON w."UserID" = hi."UserID"
                                      AND w."IsCurrentPosition" = TRUE
                     WHERE w."DepartmentID" = %s
                 ''', [hod_dept_id])
             else:
-                cur.execute('SELECT ROUND(AVG(h_index)::numeric, 1) FROM v_researcher_h_index')
+                cur.execute('SELECT ROUND(AVG(hi.h_index)::numeric, 1) FROM v_researcher_h_index hi '
+                            'JOIN "Users" u ON u."UserID" = hi."UserID" AND ' + ACTIVE_USER_SQL)
             avg_h = cur.fetchone()[0]
 
         # Four cards in a row, each spanning two columns (A-B, C-D, E-F, G-H).
@@ -442,6 +444,7 @@ def export_excel(request):
                     'FROM "Department" d '
                     'LEFT JOIN "Works_In" w ON w."DepartmentID" = d."DepartmentID" AND w."IsCurrentPosition" = TRUE '
                     'LEFT JOIN "Users" u ON u."UserID" = w."UserID" AND u."UserType" = \'Researcher\' '
+                    '    AND ' + ACTIVE_USER_SQL + ' '
                     'LEFT JOIN dept_papers dp ON dp."DepartmentID" = d."DepartmentID" '
                     'LEFT JOIN dept_cites dc ON dc."DepartmentID" = d."DepartmentID" '
                 )
@@ -510,7 +513,7 @@ def export_excel(request):
                 LEFT JOIN "Authors" a_w ON a_w."UserID" = u."UserID"
                 LEFT JOIN "ResearchPaper" rp_w ON rp_w."PaperID" = a_w."PaperID"{affil_rpw}
                 LEFT JOIN v_researcher_h_index hi ON hi."UserID" = u."UserID"
-                WHERE u."UserType" = 'Researcher'
+                WHERE u."UserType" = 'Researcher' AND {active}
                 {dept_filter}
                 GROUP BY u."UserID", u."FullName_Ar", d."DepartmentName",
                          r."AcademicRank", hi.h_index, u."Scholar_ID",
@@ -528,12 +531,12 @@ def export_excel(request):
             researchers_params.update({f'y{i}': str(y) for i, y in enumerate(years)})
             if scoped:
                 researchers_sql = researchers_sql.format(
-                    cite_window=cite_window_expr, affil_rpw=AFFIL_RPW,
+                    cite_window=cite_window_expr, affil_rpw=AFFIL_RPW, active=ACTIVE_USER_SQL,
                     dept_filter='AND w."DepartmentID" = %(dept)s')
                 researchers_params['dept'] = hod_dept_id
             else:
                 researchers_sql = researchers_sql.format(
-                    cite_window=cite_window_expr, affil_rpw=AFFIL_RPW, dept_filter='')
+                    cite_window=cite_window_expr, affil_rpw=AFFIL_RPW, active=ACTIVE_USER_SQL, dept_filter='')
             cur.execute(researchers_sql, researchers_params)
             for row in cur.fetchall():
                 row = list(row)

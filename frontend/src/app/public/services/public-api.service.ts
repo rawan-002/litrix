@@ -90,6 +90,7 @@ export interface CoAuthor {
   photo_url: string | null;
   shared_papers: number;
   is_albaha: boolean;
+  has_profile: boolean;   // false: inactive and without an official paper
 }
 
 export interface TrendPoint {
@@ -278,6 +279,7 @@ export interface PaperDetailResponse {
     name: string | null;
     order: number | null;
     is_corresponding: boolean | null;
+    has_profile: boolean;
   }[];
   external_authors: { name: string; affiliation: string | null }[];
 }

@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { DialogService } from '../../../shared/feedback/dialog.service';
 import { ToastService } from '../../../shared/feedback/toast.service';
 import { UsersComponent } from './users.component';
 
@@ -72,6 +73,8 @@ describe('UsersComponent - actions menu', () => {
     http.expectOne(r => r.url.endsWith('/users/')).flush({ users: [user(1), user(2, { IsActive: false })] });
     http.expectOne(r => r.url.endsWith('/roles/')).flush({ roles: [] });
     http.expectOne(r => r.url.endsWith('/departments/')).flush({ departments: [] });
+    fixture.detectChanges();
+    fixture.componentInstance.statusFilter.set('all');
     fixture.detectChanges();
     const root = fixture.nativeElement as HTMLElement;
     document.body.appendChild(root);
@@ -215,7 +218,7 @@ describe('UsersComponent - names, roles and filters', () => {
     person(4, { FirstName: 'Adam', LastName: 'Sample', EmailVerified: false, IsActive: false, RoleID: 2, role_name: 'HoD' }),
   ];
 
-  function setup() {
+  function setup(status: 'all' | null = 'all') {
     TestBed.configureTestingModule({
       imports: [UsersComponent], providers: [provideHttpClient(), provideHttpClientTesting()],
     });
@@ -227,6 +230,8 @@ describe('UsersComponent - names, roles and filters', () => {
     fixture.detectChanges();
     const root = fixture.nativeElement as HTMLElement;
     const cmp = fixture.componentInstance;
+    if (status) cmp.statusFilter.set(status);
+    fixture.detectChanges();
     const ids = () => cmp.filtered().map(u => u.UserID);
     const row = (id: number) => root.querySelectorAll('tbody tr')[ids().indexOf(id)].textContent!.replace(/\s+/g, ' ');
     return { fixture, http, root, cmp, ids, row, user: (id: number) => cmp.users().find(u => u.UserID === id)! };
@@ -301,8 +306,40 @@ describe('UsersComponent - names, roles and filters', () => {
     cmp.roleFilter.set(null);
     expect(ids()).toEqual([3]);
     cmp.clearFilters();
+    expect([cmp.statusFilter(), cmp.hasFilter()]).toEqual(['active', false]);
     const byStatus = (s: 'active' | 'inactive' | 'unverified' | 'no-email') => { cmp.statusFilter.set(s); return ids(); };
     expect([byStatus('active'), byStatus('inactive'), byStatus('unverified'), byStatus('no-email')])
       .toEqual([[1, 2, 3], [4], [4], [2, 3]]);
+  });
+
+  it('opens with the active users and says how many inactive ones are hidden', async () => {
+    const { fixture, root, cmp, ids } = setup(null);
+    const counter = () => root.querySelector('app-page-header .tabular-nums')!.textContent!.replace(/\s+/g, ' ').trim();
+    expect(ids().includes(4)).toBe(false);
+    await fixture.whenStable();
+    expect(root.querySelector<HTMLSelectElement>('select[aria-label=Status]')!.value).toBe('active');
+    expect(counter()).toBe('3 / 4 · 1 inactive hidden');
+    cmp.search.set('adam');                       // only the inactive one matches
+    fixture.detectChanges();
+    expect(counter()).toBe('0 / 4 · 1 inactive hidden');
+    cmp.search.set('zahra');
+    fixture.detectChanges();
+    expect(counter()).toBe('1 / 4');
+    cmp.clearFilters();
+    for (const [status, text] of [['all', '4 / 4'], ['inactive', '1 / 4']] as const) {
+      cmp.statusFilter.set(status);
+      fixture.detectChanges();
+      expect(counter()).toBe(text);
+    }
+  });
+
+  it('says what deactivating does', async () => {
+    const { cmp, user } = setup();
+    const confirm = vi.spyOn(TestBed.inject(DialogService), 'confirm').mockResolvedValue(false);
+    await cmp.toggleActive(user(1));
+    const { text } = confirm.mock.calls[0][0] as { text: string };
+    for (const part of ['not be able to log in', 'not be shown on the site', 'not be counted as a researcher', 'papers stay']) {
+      expect(text).toContain(part);
+    }
   });
 });
