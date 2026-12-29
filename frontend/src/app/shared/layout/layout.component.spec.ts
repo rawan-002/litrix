@@ -85,23 +85,10 @@ describe('LayoutComponent sidebar', () => {
     expect(links('People').length).toBe(4);
   });
 
-  it('shows what is waiting, on the closed group and on the links', async () => {
-    const { http, fixture, groups, toggle, el } = await open(ALL);
-    http.expectOne(r => r.url.includes('/affiliation-review/papers/?limit=1')).flush({ papers: [], total: 12 });
-    http.expectOne(r => r.url.includes('/author-review-queue/stats/')).flush({ pending: 3 });
-    http.expectOne(r => r.url.includes('/paper-submissions/?role=reviewer')).error(new ProgressEvent('error'));
-    http.expectNone(r => r.url.includes('/duplicates/'));
-    fixture.detectChanges();
-    expect(groups()[0].textContent!.replace(/\s+/g, ' ').trim()).toBe('Review 15');
-    toggle('Review');
-    const link = (name: string) => [...el.querySelectorAll('nav a')].find(a => a.textContent!.includes(name))!
-      .textContent!.replace(/\s+/g, ' ').trim();
-    expect(link('Affiliation Review')).toBe('Affiliation Review 12');
-    expect(link('Paper Submissions')).toBe('Paper Submissions');
-  });
-
-  it('does not ask for counts the person may not see', async () => {
-    const { http } = await open([], '/', 'Researcher');
-    http.expectNone(r => /affiliation-review|author-review-queue|paper-submissions/.test(r.url));
+  it('shows no numbers in the sidebar and does not ask for them', async () => {
+    const { http, el, names, toggle } = await open(ALL);
+    names().forEach(n => toggle(n!));
+    http.expectNone(r => /affiliation-review|author-review-queue|paper-submissions|my-reports/.test(r.url));
+    expect(el.querySelector('nav')!.textContent).not.toMatch(/\d/);
   });
 });

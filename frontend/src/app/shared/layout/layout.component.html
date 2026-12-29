@@ -35,12 +35,6 @@
                   class="w-full min-h-9 mt-1 first:mt-0 px-3 flex items-center gap-2 rounded-lg text-left
                          text-xs font-medium text-ink-600 hover:bg-ink-50 transition-colors">
             <span class="flex-1">{{ section.heading }}</span>
-            @if (!isOpen(section) && waitingIn(section) > 0) {
-              <span class="min-w-[20px] h-5 px-1.5 rounded-full bg-accent text-white text-xs font-semibold
-                           flex items-center justify-center" title="Waiting for a decision">
-                {{ waitingIn(section) }}
-              </span>
-            }
             @if (!hasOpenPage(section)) {
               <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                    stroke-linecap="round" stroke-linejoin="round"
@@ -79,13 +73,6 @@
                 transition-colors">
         <app-icon [name]="item.icon" class="w-5 flex justify-center shrink-0"></app-icon>
         <span class="flex-1">{{ item.label }}</span>
-        @if (item.badge && item.badge() > 0) {
-          <span class="min-w-[20px] h-5 px-1.5 rounded-full bg-accent
-                       text-white text-xs font-semibold
-                       flex items-center justify-center">
-            {{ item.badge() }}
-          </span>
-        }
       </a>
     </ng-template>
 
@@ -116,11 +103,11 @@
         <div class="absolute bottom-full left-3 right-3 mb-2 bg-white rounded-lg
                     shadow-lg border border-ink-200 py-1 z-50">
           <a routerLink="/me" (click)="closeUserMenu()"
-             class="btn btn-secondary">
+             class="block px-4 py-2 text-sm text-ink-700 hover:bg-ink-50">
             My Profile
           </a>
           <a routerLink="/settings" (click)="closeUserMenu()"
-             class="btn btn-secondary">
+             class="block px-4 py-2 text-sm text-ink-700 hover:bg-ink-50">
             Settings
           </a>
           <div class="border-t border-ink-100 my-1"></div>

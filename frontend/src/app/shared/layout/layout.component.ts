@@ -3,13 +3,10 @@ import {
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterOutlet, RouterLink, RouterLinkActive, Router, NavigationEnd } from '@angular/router';
-import { HttpClient } from '@angular/common/http';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { Observable, filter, map } from 'rxjs';
-import { environment } from '../../../environments/environment';
+import { filter } from 'rxjs';
 import { AuthService } from '../../core/services/auth.service';
 import { NotificationsService } from '../../core/services/notifications.service';
-import { LitrixApiService } from '../../services/litrix-api.service';
 import { AffiliationService } from '../../core/services/affiliation.service';
 import { IconComponent } from '../icon/icon.component';
 
@@ -19,9 +16,6 @@ interface NavItem {
   icon: string;
   route: string;
   permission?: string;
-  // Optional badge count (e.g. pending reports) - a signal getter so the
-  // template re-reads it without rebuilding the whole nav.
-  badge?: () => number;
 }
 
 // Sidebar sections: everyday items, then the admin tools in groups that open
@@ -54,9 +48,7 @@ export class LayoutComponent implements OnInit {
   protected auth = inject(AuthService);
   protected notifs = inject(NotificationsService);
   protected affiliation = inject(AffiliationService);
-  private api = inject(LitrixApiService);
   private router = inject(Router);
-  private http = inject(HttpClient);
   private destroyRef = inject(DestroyRef);
 
   readonly userMenuOpen = signal(false);
@@ -65,17 +57,9 @@ export class LayoutComponent implements OnInit {
   // off-canvas drawer below that; this only drives the small-screen overlay.
   readonly sidebarOpen = signal(false);
 
-  // Unfinished campaign submissions (pending / in_progress / reopened),
-  // shown as the badge on "My Reports". Loaded once on init; the
-  // my-reports page calls reloadPendingReports() after a submit.
-  readonly pendingReports = signal(0);
-
   ngOnInit() {
     this.notifs.load(true).subscribe({ error: () => {} });
-    this.reloadPendingReports();
     this.followNavigation();
-    this.navSections().flatMap(s => s.items).filter(i => i.route in this.waitingSources)
-      .forEach(i => this.loadWaiting(i.route));
     // Refresh the cached user so fields added after their last login (e.g.
     // photo_url) populate without forcing a re-login. Silent on failure -
     // the stored session stays valid.
@@ -109,51 +93,12 @@ export class LayoutComponent implements OnInit {
     } catch { /* storage is off: the choice lasts until the page is closed */ }
   }
 
-  /** Waiting items of a closed group, so they are not hidden with it. */
-  waitingIn(section: NavSection): number {
-    return section.items.reduce((sum, i) => sum + (i.badge?.() ?? 0), 0);
-  }
-
-  // --- waiting items on the review links ---
-  // The lists of the review pages, asked for one row where they send a total.
-  private readonly waitingSources: Record<string, () => Observable<number>> = {
-    '/admin/affiliation-review': () => this.http
-      .get<{ total: number }>(`${environment.apiBaseUrl}/affiliation-review/papers/?limit=1`).pipe(map(r => r.total)),
-    '/admin/author-reconciliation': () => this.http
-      .get<{ pending: number }>(`${environment.apiBaseUrl}/admin/author-review-queue/stats/`).pipe(map(r => r.pending)),
-    '/admin/paper-submissions': () => this.http
-      .get<{ results: unknown[] }>(`${environment.apiBaseUrl}/paper-submissions/?role=reviewer&limit=100`)
-      .pipe(map(r => r.results.length)),
-  };
-  private readonly waiting = signal<Record<string, number>>({});
-
-  private reviewLink(label: string, icon: string, route: string): NavItem {
-    return { label, icon, route, badge: () => this.waiting()[route] ?? 0 };
-  }
-
-  private loadWaiting(route: string) {
-    this.waitingSources[route]().subscribe({
-      next: n => this.waiting.update(w => ({ ...w, [route]: n || 0 })),
-      error: () => {},   // a count is only a hint
-    });
-  }
-
   private followNavigation() {
     this.router.events.pipe(
       filter((e): e is NavigationEnd => e instanceof NavigationEnd),
       takeUntilDestroyed(this.destroyRef),
     ).subscribe(e => {
-      // Leaving a review page: something was probably decided there.
-      const left = Object.keys(this.waitingSources).find(r => this.isAt(r, this.currentUrl()));
       this.currentUrl.set(e.urlAfterRedirects);
-      if (left && !this.isAt(left, e.urlAfterRedirects)) this.loadWaiting(left);
-    });
-  }
-
-  reloadPendingReports() {
-    this.api.getMyReports().subscribe({
-      next: r => this.pendingReports.set(r.pending_count ?? 0),
-      error: () => this.pendingReports.set(0),
     });
   }
 
@@ -171,14 +116,8 @@ export class LayoutComponent implements OnInit {
       { label: 'Dashboard',     icon: 'home',   route: '/' },
       { label: 'Search',        icon: 'search', route: '/search' },
 
-      // Always present; the badge surfaces pending work, and the page
-      // itself is an empty state when no campaigns are active.
-      {
-        label: 'My Reports',
-        icon:  'file-text',
-        route: '/my-reports',
-        badge: () => this.pendingReports(),
-      },
+      // Always present; the page itself is an empty state when no campaigns are active.
+      { label: 'My Reports', icon: 'file-text', route: '/my-reports' },
     ];
 
     // Shown to anyone with a "view researchers" perm (Admin/Dean/HoD);
@@ -204,16 +143,15 @@ export class LayoutComponent implements OnInit {
       { heading: 'Review', items: [
         // Deliberately separate from manage_users: a different review queue.
         can('review_affiliation') &&
-          this.reviewLink('Affiliation Review', 'shield-check', '/admin/affiliation-review'),
+          { label: 'Affiliation Review', icon: 'shield-check', route: '/admin/affiliation-review' },
         // By user type, not by permission: the API allows Admin accounts only.
         this.auth.user()?.user_type === 'Admin' &&
-          this.reviewLink('Author Reconciliation', 'user-check', '/admin/author-reconciliation'),
-        // Same permission the backend's can_approve_merge() checks. No count: the
-        // server would have to compare every pair of papers for it.
+          { label: 'Author Reconciliation', icon: 'user-check', route: '/admin/author-reconciliation' },
+        // Same permission the backend's can_approve_merge() checks.
         manageUsers && { label: 'Duplicate Papers', icon: 'file-text', route: '/admin/duplicate-papers' },
         // Every reviewer (Dean/HoD) already holds this permission.
         can('approve_paper_submissions') &&
-          this.reviewLink('Paper Submissions', 'file-text', '/admin/paper-submissions'),
+          { label: 'Paper Submissions', icon: 'file-text', route: '/admin/paper-submissions' },
       ] },
       { heading: 'Data', items: [
         can('trigger_sync') && { label: 'Add Paper', icon: 'file-text', route: '/admin/papers/new' },
