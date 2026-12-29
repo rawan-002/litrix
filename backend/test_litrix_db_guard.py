@@ -14,6 +14,7 @@ import subprocess
 import sys
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from litrix_db import (  # noqa: E402
@@ -200,8 +201,11 @@ class DbFunctionGuardIntegrationTests(unittest.TestCase):
     def test_db_refuses_remote_url_without_flag(self):
         from litrix_db import db
         os.environ['DATABASE_URL'] = 'postgres://user:pass@prod.example.com:5432/db'
-        with self.assertRaises(ProductionGuardError):
-            db()
+        # db() reads .env first; this test must not.
+        with patch('litrix_db._load_dotenv_once'), patch('litrix_db.psycopg2.connect') as connect:
+            with self.assertRaises(ProductionGuardError):
+                db()
+        connect.assert_not_called()
 
 
 class SubprocessInheritanceTests(unittest.TestCase):
