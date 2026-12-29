@@ -154,6 +154,8 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly loading  = signal<boolean>(false);
   readonly loadingMore = signal<boolean>(false);
   readonly profiles = signal<SearchProfileResult[]>([]);
+  /** The numbers on the shown cards are official Al-Baha papers. Follows the answer, not the toggle. */
+  readonly officialCounts = signal(false);
   readonly papers   = signal<SearchPaperResult[]>([]);
   readonly papersHasMore = signal<boolean>(false);
   readonly paperLimit    = signal<number>(this.PAGE);
@@ -212,9 +214,9 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
           this.error.set(null);
           // Every fresh query restarts paging from the first page.
           this.paperLimit.set(this.PAGE);
-          const tab = this.activeTab();
-          return this.api.search(q, this.PAGE, this.albahaOnly(), this.venueTypeParam(), this.monthRange()).pipe(
-            map(res => ({ res, q, tab })),
+          const tab = this.activeTab(), official = this.albahaOnly();
+          return this.api.search(q, this.PAGE, official, this.venueTypeParam(), this.monthRange()).pipe(
+            map(res => ({ res, q, tab, official })),
             catchError(err => {
               this.error.set(
                 err?.error?.error ||
@@ -233,8 +235,9 @@ export class SearchComponent implements OnInit, AfterViewInit, OnDestroy {
       .subscribe(answer => {
         this.loading.set(false);
         if (!answer) return;
-        const { res, q, tab } = answer;
+        const { res, q, tab, official } = answer;
         this.profiles.set(res.profiles ?? []);
+        this.officialCounts.set(official);
         this.papers.set(res.papers ?? []);
         this.papersHasMore.set(!!res.papers_has_more);
         this.monthUnknown.set(res.month_unknown_count ?? 0);

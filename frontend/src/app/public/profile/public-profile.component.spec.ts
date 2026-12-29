@@ -48,6 +48,22 @@ describe('PublicProfileComponent', () => {
     expect(el.textContent).toContain('College of Computing and Information');
   });
 
+  it('names a member without an English name by the Litrix ID, never in Arabic', () => {
+    const { fixture, el, request } = open();
+    const person = (litrix_id: string | null, name: string | null) =>
+      ({ user_id: 1, litrix_id, name, photo_url: null, shared_papers: 1, is_albaha: !!litrix_id });
+    request().flush({
+      ...PROFILE, litrix_id: 'Lit-000016', full_name_en: '', full_name_ar: 'اسم تجريبي',
+      coauthors: [person('Lit-000017', null), person('Lit-000018', 'اسم آخر'), person('Lit-000019', 'Sami Sample'), person(null, 'X Outsider')],
+    });
+    fixture.detectChanges();
+    expect(el.querySelector('h1')!.textContent!.trim()).toBe('Researcher Lit-000016');
+    for (const name of ['Researcher Lit-000017', 'Researcher Lit-000018', 'Sami Sample', 'X Outsider']) {
+      expect(el.textContent).toContain(name);
+    }
+    expect(el.textContent).not.toMatch(/[\u0600-\u06FF]/);
+  });
+
   it('lists the Al-Baha papers first and switches to all papers', () => {
     const { fixture, el, request } = open();
     request().flush(PROFILE);

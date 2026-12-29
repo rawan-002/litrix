@@ -137,6 +137,20 @@ describe('SearchComponent tabs', () => {
     expect(fixture.componentInstance.activeTab()).toBe('researchers');
   });
 
+  it('says which papers the number on a researcher card counts', async () => {
+    fixture.componentInstance.setTab('researchers');
+    fixture.componentInstance.albahaOnly.set(true);
+    await type('person', { publications: 0, books: 0, researchers: 1 }, { profiles: [{ ...profile, papers: 171 }] });
+    expect(text()).toContain('171 Al-Baha papers');
+    fixture.componentInstance.albahaOnly.set(false);
+    await settle();
+    expect(text()).toContain('171 Al-Baha papers');         // until the new number is here
+    answer({ publications: 0, books: 0, researchers: 1 }, { profiles: [{ ...profile, papers: 304 }] });
+    fixture.componentInstance.albahaOnly.set(true);         // the choice is stored: leave the default
+    expect(text()).toContain('304 papers');
+    expect(text()).not.toContain('Al-Baha papers');
+  });
+
   it('says where the results are when a tab opened by hand is empty', async () => {
     await type('person', { publications: 5, books: 0, researchers: 1 }, { papers: [paper(1)] });
     fixture.componentInstance.setTab('books');

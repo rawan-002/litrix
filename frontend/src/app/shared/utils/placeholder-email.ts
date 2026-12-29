@@ -3,3 +3,8 @@ export function realEmail(email: string | null | undefined): string {
   const e = (email || '').trim();
   return /@litrix\.placeholder$/i.test(e) ? '' : e;
 }
+
+/** The address as a page shows it. */
+export function shownEmail(email: string | null | undefined): string {
+  return realEmail(email) || 'No email yet';
+}

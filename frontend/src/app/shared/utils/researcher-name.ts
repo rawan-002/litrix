@@ -29,3 +29,8 @@ export function researcherPrimaryName(p: NameSource | null | undefined, fallback
   const en = p?.full_name_en || '';
   return (isLatinName(en) ? en : '') || fallback;
 }
+
+/** Name of a member on the public pages. Without an English name: the Litrix ID, never the Arabic name. */
+export function publicMemberName(name: string | null | undefined, litrixId: string | null | undefined): string {
+  return researcherPrimaryName({ full_name_en: name }, `Researcher ${litrixId ?? ''}`.trim());
+}

@@ -5,6 +5,7 @@ import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
 import { DialogService } from '../../../shared/feedback/dialog.service';
 import { ToastService } from '../../../shared/feedback/toast.service';
+import { realEmail, shownEmail } from '../../../shared/utils/placeholder-email';
 import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
 import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
@@ -87,7 +88,7 @@ export class SyncComponent implements OnDestroy {
     const q = this.search().toLowerCase();
     return q
       ? this.researchers().filter(r =>
-          r.Email.toLowerCase().includes(q) ||
+          realEmail(r.Email).toLowerCase().includes(q) ||
           (r.FullName_Ar || '').toLowerCase().includes(q))
       : this.researchers();
   });
@@ -159,7 +160,12 @@ export class SyncComponent implements OnDestroy {
 
   private researcherName(userId: number): string {
     const r = this.researchers().find(x => x.UserID === userId);
-    return r?.FullName_En || r?.FullName_Ar || r?.Email || 'this researcher';
+    return r ? this.nameOf(r) : 'this researcher';
+  }
+
+  protected readonly email = shownEmail;
+  protected nameOf(r: Researcher): string {
+    return r.FullName_En || r.FullName_Ar || realEmail(r.Email) || `Researcher ${r.Litrix_ID}`;
   }
 
   async forceSync(userId: number, source: 'scholar' | 'orcid', papers: number) {
@@ -246,7 +252,7 @@ export class SyncComponent implements OnDestroy {
     const en = [j.FirstName, j.LastName].filter(Boolean).join(' ').trim();
     if (en && /[A-Za-z]/.test(en)) return en;
     if (j.FullName_Ar) return j.FullName_Ar;
-    if (j.Email) return j.Email;
+    if (realEmail(j.Email)) return realEmail(j.Email);
     // Institution-wide jobs carry no researcher.
     if (j.Source === 'citations') return 'All papers';
     if (j.Source === 'scrape_new') return 'All researchers';

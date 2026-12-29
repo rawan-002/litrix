@@ -39,10 +39,12 @@ def _rank_en(rank):
 
 
 # Correlated subquery: the paper's Al-Baha (internal) authors, English name
-# only (ScholarDisplayName -> Latin FirstName+LastName -> email; never
-# FullName_Ar) - same no-Arabic policy as everywhere else on the site.
+# only (ScholarDisplayName -> Latin FirstName+LastName -> email, unless the
+# import made it up -> Litrix ID; never FullName_Ar) - same no-Arabic policy as everywhere else on the site.
 _ALBAHA_AUTHORS_EN_SQL = (
-    '(SELECT string_agg(COALESCE({name_expr}, u."Email"), \', \' ORDER BY a."AuthorOrder") '
+    '(SELECT string_agg(COALESCE({name_expr}, '
+    '  CASE WHEN POSITION(\'@litrix.placeholder\' IN LOWER(u."Email")) = 0 THEN u."Email" END, '
+    '  \'Researcher \' || u."Litrix_ID"), \', \' ORDER BY a."AuthorOrder") '
     ' FROM "Authors" a JOIN "Users" u ON u."UserID" = a."UserID" '
     ' WHERE a."PaperID" = v.paper_id)'
 ).format(name_expr=_display_name_expr('u'))

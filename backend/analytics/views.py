@@ -26,6 +26,7 @@ from .stats import (
     _cites_expr, verified_affil_clause, active_affil_clause,
     _dept_cards_windowed, _researcher_rows_windowed,
 )
+from .kpi_queries import AFFILIATION_VERIFIED_SQL, NOT_RETRACTED_SQL
 from .exports import export_excel, export_my_papers  # re-exported for urls.py
 from .paper_enrichment import IN_WOS, add_paper_enrichment, month_range_clauses, parse_month, wos_breakdowns
 from .researcher_views import ResearcherViewSet  # re-exported for urls.py
@@ -1173,12 +1174,34 @@ def universal_search(request):
     user_type_filter = ''' AND u."UserType" NOT IN ('Admin', 'Pending')'''
 
     with connection.cursor() as cur:
-        # Cross-script aware: we match Arabic name, English first/last, the
-        # email/Litrix_ID identifiers, and Authors.AuthorNameRaw. That last one
-        # is the bridge — scrapers populate it with the English-script author
-        # string per paper, so an English query finds an Arabic-only profile (and
-        # vice versa) without any transliteration heuristics.
-        cur.execute(f'''
+        # What belongs to the member decides first: names, email, Litrix ID.
+        # Authors.AuthorNameRaw is only the fallback, for a member whose name is
+        # not stored in the script of the query: it can hold the whole author
+        # list of a paper, and then it also finds everybody else on that paper.
+        own_match = '''(
+                   u."FullName_Ar" ILIKE %s
+                OR u."ScholarDisplayName" ILIKE %s
+                OR CONCAT_WS(' ', u."FirstName", u."LastName") ILIKE %s
+                OR CONCAT_WS(' ', u."FirstName", u."MiddleName", u."LastName") ILIKE %s
+                OR u."Email"       ILIKE %s
+                OR u."Litrix_ID"   ILIKE %s
+              )'''
+        author_line_match = '''EXISTS (
+                    SELECT 1 FROM "Authors" a
+                    WHERE a."UserID" = u."UserID"
+                      AND a."AuthorNameRaw" ILIKE %s
+              )'''
+        # With the Al-Baha toggle on, the card shows the official papers, the same
+        # number as the member's public profile.
+        papers_sql = '''SELECT COUNT(*) FROM "Authors" a
+                   JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+                  WHERE a."UserID" = u."UserID" AND rp."ExcludedReason" IS NULL'''
+        if albaha_only:
+            papers_sql = f'''SELECT COUNT(DISTINCT rp."PaperID") FROM "Authors" a
+                   JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+                  WHERE a."UserID" = u."UserID" AND rp."TenantID" = u."TenantID"
+                    AND {AFFILIATION_VERIFIED_SQL} AND {NOT_RETRACTED_SQL}'''
+        profiles_sql = f'''
             SELECT
                 u."UserID",
                 u."Litrix_ID",
@@ -1187,9 +1210,7 @@ def universal_search(request):
                          TRIM(CONCAT_WS(' ', u."FirstName", u."LastName"))) AS full_name_en,
                 u."UserType",
                 d."DepartmentName",
-                (SELECT COUNT(*) FROM "Authors" a
-                   JOIN "ResearchPaper" rps ON rps."PaperID" = a."PaperID"
-                  WHERE a."UserID" = u."UserID" AND rps."ExcludedReason" IS NULL) AS papers,
+                ({papers_sql}) AS papers,
                 u."PhotoURL",
                 COUNT(*) OVER () AS found
             FROM "Users" u
@@ -1210,22 +1231,16 @@ def universal_search(request):
             LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
             WHERE u."TenantID" = %s
               {user_type_filter}
-              AND (
-                   u."FullName_Ar" ILIKE %s
-                OR u."FirstName"   ILIKE %s
-                OR u."LastName"    ILIKE %s
-                OR u."Email"       ILIKE %s
-                OR u."Litrix_ID"   ILIKE %s
-                OR EXISTS (
-                    SELECT 1 FROM "Authors" a
-                    WHERE a."UserID" = u."UserID"
-                      AND a."AuthorNameRaw" ILIKE %s
-                )
-              )
+              AND {{match}}
             ORDER BY papers DESC NULLS LAST, u."FullName_Ar"
             LIMIT %s
-        ''', [request.user.tenant_id, like, like, like, like, like, like, PROFILE_LIMIT])
-        profile_rows = cur.fetchall()
+        '''
+        for match in (own_match, author_line_match):
+            cur.execute(profiles_sql.replace('{match}', match),
+                        [request.user.tenant_id, *[like] * match.count('%s'), PROFILE_LIMIT])
+            profile_rows = cur.fetchall()
+            if profile_rows:
+                break
         profiles = [
             {
                 'user_id':         r[0],

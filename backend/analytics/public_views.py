@@ -525,11 +525,13 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                     co."UserID"    AS user_id,
                     cu."Litrix_ID" AS litrix_id,
                     cu."PhotoURL"  AS photo_url,
-                    COALESCE(
-                        NULLIF(cu."ScholarDisplayName", ''),
-                        NULLIF(TRIM(CONCAT_WS(' ', cu."FirstName", cu."LastName")), ''),
-                        co."AuthorNameRaw"
-                    )              AS name,
+                    -- The author line is for people who are not members: it can
+                    -- hold a whole author list. The page names a member without
+                    -- an English name by the Litrix ID.
+                    CASE WHEN co."UserID" IS NULL THEN co."AuthorNameRaw"
+                         ELSE COALESCE(NULLIF(cu."ScholarDisplayName", ''),
+                                       NULLIF(TRIM(CONCAT_WS(' ', cu."FirstName", cu."LastName")), ''))
+                    END            AS name,
                     co."PaperID"   AS paper_id
                 FROM "Authors" me
                 JOIN "ResearchPaper" mp ON mp."PaperID" = me."PaperID"
@@ -539,9 +541,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                                   AND co."UserID" IS DISTINCT FROM me."UserID"
                 LEFT JOIN "Users" cu ON cu."UserID" = co."UserID"
                 WHERE me."UserID" = %s
-                  AND COALESCE(NULLIF(cu."ScholarDisplayName", ''),
-                               NULLIF(TRIM(CONCAT_WS(' ', cu."FirstName", cu."LastName")), ''),
-                               co."AuthorNameRaw") IS NOT NULL
+                  AND (co."UserID" IS NOT NULL OR co."AuthorNameRaw" IS NOT NULL)
             ) sub
             GROUP BY user_id, litrix_id, name, photo_url
             ORDER BY (user_id IS NOT NULL) DESC, shared_papers DESC, name

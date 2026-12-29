@@ -13,7 +13,7 @@ import { Chart, registerables } from 'chart.js';
 import {
   PublicApiService, ResearcherProfile, PaperSummary, PaperDetailResponse,
 } from '../services/public-api.service';
-import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { publicMemberName, researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { LoadErrorComponent, LoadingComponent, EmptyComponent } from '../../shared/load-state/load-state.component';
 import { COLLEGE_NAME } from '../../core/college';
 import { ACCENT } from '../../shared/utils/accent';
@@ -211,14 +211,14 @@ const CHART_MIN_YEAR = 2021;
                          class="w-6 h-6 rounded-full object-cover bg-white shrink-0" />
                     <span *ngIf="!c.photo_url"
                           class="w-6 h-6 rounded-full bg-accent-light text-accent text-xs
-                                 font-semibold flex items-center justify-center shrink-0">{{ c.name[0] }}</span>
-                    <span dir="auto" class="pl-0.5">{{ c.name }}</span>
+                                 font-semibold flex items-center justify-center shrink-0">{{ memberName(c.name, c.litrix_id)[0] }}</span>
+                    <span dir="auto" class="pl-0.5">{{ memberName(c.name, c.litrix_id) }}</span>
                     <span class="text-xs">· {{ c.shared_papers }}</span>
                   </a>
                   <span *ngIf="!(c.is_albaha && c.litrix_id)"
                         class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm
                                bg-ink-100 text-ink-600">
-                    {{ c.name }}
+                    {{ c.is_albaha ? memberName(c.name, c.litrix_id) : c.name }}
                     <span class="text-xs">· {{ c.shared_papers }}</span>
                   </span>
                 </ng-container>
@@ -338,7 +338,7 @@ const CHART_MIN_YEAR = 2021;
                 <a *ngFor="let a of detail.internal_authors"
                    [routerLink]="['/public', tenantSlug(), 'researcher', a.litrix_id]"
                    class="btn btn-secondary">
-                  {{ a.name }}
+                  {{ memberName(a.name, a.litrix_id) }}
                   <span *ngIf="a.is_corresponding" class="ml-1 text-xs text-accent">✉</span>
                 </a>
                 <span *ngFor="let a of detail.external_authors"
@@ -425,8 +425,9 @@ export class PublicProfileComponent implements OnInit {
   });
 
   primaryName(p: ResearcherProfile | null): string {
-    return researcherPrimaryName(p);
+    return p ? publicMemberName(p.full_name_en, p.litrix_id) : '';
   }
+  protected readonly memberName = publicMemberName;
 
   readonly initials = computed(() => {
     const name = researcherPrimaryName(this.profile());

@@ -217,9 +217,9 @@
   <!-- Pieces shared by the card and table views. -->
   <ng-template #syncName let-r>
     <div class="text-sm font-medium text-ink-900 break-words" dir="auto">
-      {{ r.FullName_En || r.FullName_Ar || r.Email }}
+      {{ nameOf(r) }}
     </div>
-    <div class="text-xs text-ink-500 truncate" [title]="r.Email || ''">{{ r.Email }}</div>
+    <div class="text-xs text-ink-500 truncate" [title]="email(r.Email)">{{ email(r.Email) }}</div>
   </ng-template>
 
   <ng-template #syncIds let-r>

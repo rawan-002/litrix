@@ -3,6 +3,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
 import { environment } from '../../../../environments/environment';
+import { shownEmail } from '../../../shared/utils/placeholder-email';
 import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
 import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
@@ -33,6 +34,7 @@ export class AuditComponent {
   readonly loading = signal(true);
   readonly loadFailed = signal(false);
   readonly actionFilter = signal('');
+  protected readonly email = shownEmail;
 
   constructor() { this.load(); }
 

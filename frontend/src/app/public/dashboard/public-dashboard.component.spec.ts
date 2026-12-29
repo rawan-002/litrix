@@ -251,6 +251,20 @@ describe('PublicDashboardComponent - researchers table', () => {
     };
   }
 
+  it('names a member without an English name by the Litrix ID, and keeps them last by name', () => {
+    const { fixture, cmp, el, names } = open();
+    cmp.researchers.set([
+      { ...RESEARCHERS[0], litrix_id: 'Lit-000016', full_name_en: '', full_name_ar: 'اسم تجريبي' },
+      { ...RESEARCHERS[1], litrix_id: 'Lit-000017', full_name_en: 'Zed Example' },
+    ] as any);
+    fixture.detectChanges();
+    expect(names()).toContain('Researcher Lit-000016');
+    expect(el.textContent).not.toMatch(/[\u0600-\u06FF]/);
+    cmp.sortBy('name');
+    fixture.detectChanges();
+    expect(names()).toEqual(['Zed Example', 'Researcher Lit-000016']);
+  });
+
   it('shows 25 rows, and 25 more on request', () => {
     const { el, names, click } = open();
     expect(names().length).toBe(25);

@@ -73,7 +73,7 @@
   <!-- Pieces shared by the card and table views. -->
   <ng-template #logUser let-log>
     <div class="text-xs text-ink-900 break-words" dir="auto">{{ log.FullName_En || log.FullName_Ar || '-' }}</div>
-    <div class="text-xs text-ink-500 truncate" [title]="log.Email || ''">{{ log.Email || 'system' }}</div>
+    <div class="text-xs text-ink-500 truncate" [title]="log.Email ? email(log.Email) : ''">{{ log.Email ? email(log.Email) : 'system' }}</div>
   </ng-template>
 
   <ng-template #logAction let-log>

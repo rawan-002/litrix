@@ -749,8 +749,10 @@ def campaign_export(request, campaign_id):
             [campaign_id],
         )
         for r in cur.fetchall():
+            # Members without an address have one made up by the import.
+            has_email = r[2] and not r[2].lower().endswith('@litrix.placeholder')
             ws.append([
-                r[0], r[1], r[2], r[3], r[4], r[5],
+                r[0], r[1], r[2] if has_email else 'No email yet', r[3], r[4], r[5],
                 r[6].strftime('%Y-%m-%d %H:%M') if r[6] else '',
                 'Yes' if r[7] else '',
                 r[8], r[9], r[10],

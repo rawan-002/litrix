@@ -9,6 +9,7 @@ import { researcherPrimaryName } from '../../../shared/utils/researcher-name';
 import { WosBadgeComponent } from '../../../shared/wos-badge/wos-badge.component';
 import { DialogService } from '../../../shared/feedback/dialog.service';
 import { QuartileBadgeComponent } from '../../../shared/quartile-badge/quartile-badge.component';
+import { realEmail, shownEmail } from '../../../shared/utils/placeholder-email';
 import { PageHeaderComponent } from '../../../shared/page-header/page-header.component';
 import { LoadingComponent, EmptyComponent, LoadErrorComponent } from '../../../shared/load-state/load-state.component';
 
@@ -76,8 +77,9 @@ export class CampaignsComponent {
   readonly showDetailFor = signal<any | null>(null);
 
   primaryName(r: any): string {
-    return researcherPrimaryName(r, r?.email ?? r?.Email ?? '');
+    return researcherPrimaryName(r, realEmail(r?.email ?? r?.Email) || `Researcher ${r?.litrix_id ?? r?.Litrix_ID ?? ''}`.trim());
   }
+  protected readonly email = shownEmail;
   readonly detailLoading = signal(false);
 
   // Create modal state

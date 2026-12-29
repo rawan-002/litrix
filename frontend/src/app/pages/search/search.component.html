@@ -164,7 +164,7 @@
                   <span class="truncate">{{ p.department_name }}</span>
                   <span class="text-ink-500">·</span>
                 }
-                <span>{{ p.papers }} {{ p.papers === 1 ? 'paper' : 'papers' }}</span>
+                <span>{{ p.papers }} {{ officialCounts() ? 'Al-Baha ' : '' }}{{ p.papers === 1 ? 'paper' : 'papers' }}</span>
               </div>
               <div class="text-xs font-mono text-ink-500 mt-1.5">
                 {{ p.litrix_id }}

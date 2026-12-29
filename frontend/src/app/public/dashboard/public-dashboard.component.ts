@@ -15,7 +15,7 @@ import {
   PublicApiService, OverviewResponse, DepartmentSummary,
   ResearcherSummary, TrendPoint, KpisResponse,
 } from '../services/public-api.service';
-import { researcherPrimaryName } from '../../shared/utils/researcher-name';
+import { publicMemberName, researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { yearRange } from '../../shared/utils/year-range';
 import { LoadErrorComponent, LoadingComponent, EmptyComponent } from '../../shared/load-state/load-state.component';
 import { COLLEGE_NAME } from '../../core/college';
@@ -285,7 +285,7 @@ type SortKey = 'name' | 'department' | 'rank' | 'papers' | 'citations';
                     <div *ngIf="!r.photo_url"
                          class="w-9 h-9 rounded-full bg-ink-900 text-white text-xs font-semibold
                                 flex items-center justify-center flex-shrink-0">
-                      {{ initials(primaryName(r)) }}
+                      {{ initials(englishName(r)) }}
                     </div>
                     <div class="min-w-0">
                       <p class="font-medium text-ink-900 group-hover:text-accent transition-colors truncate" dir="auto">
@@ -526,7 +526,7 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
 
   private sortValue(r: ResearcherSummary, key: SortKey): string | number | null {
     switch (key) {
-      case 'name':       return this.primaryName(r) || null;
+      case 'name':       return this.englishName(r) || null;
       case 'department': return r.department_name;
       case 'papers':     return r.total_papers;
       case 'citations':  return r.total_citations;
@@ -577,6 +577,11 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
   }
 
   primaryName(r: ResearcherSummary): string {
+    return publicMemberName(r.full_name_en, r.litrix_id);
+  }
+
+  /** Empty when there is none. */
+  englishName(r: ResearcherSummary): string {
     return researcherPrimaryName(r);
   }
 

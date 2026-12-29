@@ -389,7 +389,7 @@
               @if (d.researcher.department_name) {
                 <span>{{ d.researcher.department_name }}</span>
               }
-              <span class="min-w-0 break-all">· {{ d.researcher.email }}</span>
+              <span class="min-w-0 break-all">· {{ email(d.researcher.email) }}</span>
               @if (d.submission.submitted_at) {
                 <span>· Submitted {{ d.submission.submitted_at | date:'mediumDate' }}</span>
               }

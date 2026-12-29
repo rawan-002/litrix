@@ -86,7 +86,7 @@ export interface ResearcherProfile extends ResearcherSummary {
 export interface CoAuthor {
   user_id: number | null;
   litrix_id: string | null;
-  name: string;
+  name: string | null;   // null: a member without an English name
   photo_url: string | null;
   shared_papers: number;
   is_albaha: boolean;
@@ -275,7 +275,7 @@ export interface PaperDetailResponse {
   internal_authors: {
     user_id: number;
     litrix_id: string;
-    name: string;
+    name: string | null;
     order: number | null;
     is_corresponding: boolean | null;
   }[];
