@@ -13,7 +13,9 @@ export const jwtInterceptor: HttpInterceptorFn = (req, next) => {
       req.url.includes('/auth/register') ||
       req.url.includes('/auth/verify-email') ||
       req.url.includes('/auth/password-reset') ||
-      req.url.includes('/auth/refresh')) {
+      req.url.includes('/auth/refresh') ||
+      // Public pages work without a login, also with an expired one in the browser.
+      req.url.includes('/api/public/')) {
     return next(req);
   }
 
