@@ -279,7 +279,7 @@ def decide(state, member, found, lookup_failed=False):
             return Decision(REPORT, 'lookup_failed', author)
         if state and state.paper_review and state.tenant_id == member['TenantID']:
             return Decision(REVIEW, state.paper_review, author)
-        # None: one side has no middle name, nothing to compare.
+        # None: no middle names in the same script, nothing to compare.
         if (state and member['UserID'] in state.held) or (author and middle_initial_conflict(author['name'], member)):
             reason = MIDDLE_INITIAL
         elif not state or not (state.excluded_reason == WRONG_AUTHOR or state.unlinked_unknown):

@@ -181,7 +181,7 @@ class _Members:
                 unsure[uid] = author, 'printed_orcid_differs'
             elif self._other_researcher_id(user, author):
                 unsure[uid] = author, 'researcher_id_differs'
-            elif stored_papers.middle_initial_conflict(author.name, user):      # None: one side has no middle name
+            elif stored_papers.middle_initial_conflict(author.name, user):      # None: nothing to compare
                 unsure[uid] = author, author_linking.MIDDLE_INITIAL
             elif not _has_albaha(author):
                 unsure[uid] = author, 'identifier_not_albaha'

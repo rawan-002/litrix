@@ -33,6 +33,7 @@ initial is reported as weak evidence and never decides anything.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from author_affiliation import (
     OPENALEX_LIST_AUTHOR_CAP, _albaha_university_re, _name_key, college_match, main_orcid, near_miss,
@@ -126,12 +127,21 @@ def _match_basis(entry, user):
     return 'name' if any(near_miss(a, b) for a in keys for b in user['name_keys']) else None
 
 
+def _middle_initials(name_key):
+    """{(script, initial)} of the middle names, e.g. {('LATIN', 'i')}."""
+    return {(unicodedata.name(t[0], '?').split()[0], t[0]) for t in name_key[1:-1]}
+
+
 def middle_initial_conflict(printed_name, user):
-    """True when both sides have a middle name and no initial agrees; None
-    when either side has none. Weak evidence: reported, never decisive."""
-    theirs = {t[0] for t in _name_key(printed_name)[1:-1]}
-    ours = {t[0] for key in user['name_keys'] for t in key[1:-1]}
-    return not (theirs & ours) if theirs and ours else None
+    """True when both sides have a middle name in the same script and no
+    initial agrees; None when there is nothing to compare. An Arabic initial
+    says nothing about a Latin one: "Y." can be يحيى. Weak evidence: reported,
+    never decisive."""
+    theirs = _middle_initials(_name_key(printed_name))
+    ours = {i for key in user['name_keys'] for i in _middle_initials(key)}
+    if not {script for script, _ in theirs} & {script for script, _ in ours}:
+        return None
+    return not theirs & ours
 
 
 def _message(status, name, printed, reason):
