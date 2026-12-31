@@ -253,11 +253,11 @@ class ActiveMembersTests(unittest.TestCase):
         self.assertEqual({uid: profile(uid).status_code for uid in NAMES},
                          {ANNA: 200, NULLA: 200, EMPTY: 404, WRITER: 200, REVIEW: 404})
         self.assertEqual(profile(WRITER).data, before[WRITER])
-        # A co-author keeps the name and the count, and has no link to a missing page.
-        people = {c['litrix_id']: c for c in profile(ANNA).data['coauthors']}
-        self.assertEqual([people[lit(uid)]['has_profile'] for uid in (WRITER, REVIEW)], [True, False])
-        for c in before[ANNA]['coauthors']:
-            self.assertEqual({**c, 'has_profile': None}, {**people[c['litrix_id']], 'has_profile': None})
+        # The co-authors stay. REVIEW shares only a paper that is not official, so is not one.
+        self.assertEqual(profile(ANNA).data['coauthors'], before[ANNA]['coauthors'])
+        people = {c['litrix_id']: c['has_profile'] for c in before[ANNA]['coauthors']}
+        self.assertIs(people[lit(WRITER)], True)
+        self.assertNotIn(lit(REVIEW), people)
 
     def test_searching_an_inactive_member_does_not_offer_the_co_authors(self):
         self.deactivate()

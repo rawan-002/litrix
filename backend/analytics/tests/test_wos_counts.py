@@ -187,10 +187,10 @@ class WosCountTests(unittest.TestCase):
         self.assertEqual((cards[DEPT_A]['total_isi_papers'], cards[DEPT_B]['total_isi_papers']), (2, 2))
         self.assertEqual(ai_tools.get_overview_stats(tenant_id=TENANT)['web_of_science_papers'], 3)
         self.assertEqual(ai_tools.get_overview_stats(tenant_id=TENANT, department_id=DEPT_A)['web_of_science_papers'], 2)
-        # The profile never filtered on affiliation, only on excluded papers. That is unchanged,
-        # so its count includes UNDECIDED and NOT_OURS.
+        # The profile follows the Al-Baha filter: UNDECIDED and NOT_OURS count for an Admin without it.
         profile = researcher_views.ResearcherViewSet.as_view({'get': 'profile'})
-        self.assertEqual(self.get(profile, ADMIN, pk=str(ALI))['stats']['isi_papers'], 4)
+        self.assertEqual(self.get(profile, ADMIN, pk=str(ALI))['stats']['isi_papers'], 2)
+        self.assertEqual(self.get(profile, ADMIN, {'affiliation': 'all'}, pk=str(ALI))['stats']['isi_papers'], 4)
 
     def test_views(self):
         self.add_records()

@@ -141,13 +141,12 @@ class UxTrustTests(unittest.TestCase):
     def profile(self, uid):
         return public_views.researcher_profile(RequestFactory().get('/'), litrix_id=f'Lit-{uid}', tenant_slug=SLUG).data
 
-    def test_public_profile_shows_official_numbers_and_the_full_career(self):
+    def test_public_profile_shows_official_numbers_and_papers_only(self):
         self.seed_tenant()
         data = self.profile(ANA)
         self.assertEqual((data['stats']['total_papers'], data['stats']['total_citations']), (3, 22))
-        self.assertEqual(data['career'], {'total_papers': 6, 'total_citations': 172})
-        self.assertEqual([p['paper_id'] for p in data['papers'] if p['official']], [SOLO, SHARED, OLD])
-        self.assertEqual([p['official'] for p in data['papers']], [True] * 3 + [False] * 3)
+        self.assertNotIn('career', data)
+        self.assertEqual([p['paper_id'] for p in data['papers']], [SOLO, SHARED, OLD])
         self.assertEqual(data['citations_by_year_chart'],
                          [{'year': YEAR - 1, 'citations': 6}, {'year': YEAR, 'citations': 10}])
 
@@ -156,8 +155,8 @@ class UxTrustTests(unittest.TestCase):
         # An inactive member without papers has no public profile.
         self.cur.execute('UPDATE "Users" SET "IsActive" = TRUE WHERE "UserID" = 9907103')
         data = self.profile(9907103)
-        self.assertEqual((data['stats']['total_papers'], data['career'], data['papers'], data['citations_by_year_chart']),
-                         (0, {'total_papers': 0, 'total_citations': 0}, [], []))
+        self.assertEqual((data['stats']['total_papers'], data['papers'], data['citations_by_year_chart']),
+                         (0, [], []))
 
     def test_public_dashboard_says_which_years_it_covers(self):
         self.seed_tenant()

@@ -78,7 +78,8 @@ class UxDailyTests(unittest.TestCase):
 
     def search(self, **params):
         request = RequestFactory().get('/', {'q': 'zebra', **params})
-        request.user = SimpleNamespace(is_authenticated=True, user_id=ANA, tenant_id=TENANT, has_litrix_perm=lambda code: True)
+        request.user = SimpleNamespace(is_authenticated=True, user_id=ANA, tenant_id=TENANT, user_type='Admin',
+                                       has_litrix_perm=lambda code: True)
         force_authenticate(request, user=request.user)
         return views.universal_search(request).data
 

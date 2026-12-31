@@ -53,10 +53,9 @@ export class ResearcherDashboardComponent implements OnInit {
   @Input({ required: true }) litrixId!: string;
 
   // Al-Baha filter, identical rule to the profile page so the two never
-  // disagree: when the header toggle is ON, keep only papers CONFIRMED
-  // Al-Baha (affiliation_verified === true) - foreign + still-unverified are
-  // both hidden. Every KPI/chart below reads statsPapers(), so flipping the
-  // toggle recomputes them instantly (no re-fetch; the payload has all papers).
+  // disagree: count only papers CONFIRMED Al-Baha (affiliation_verified ===
+  // true). The server leaves out papers of another university; the ones that
+  // are not checked yet are in the payload and never counted.
   readonly statsPapers = computed(() => {
     const all = this.data()?.papers ?? [];
     return this.affiliation.albahaOnly()

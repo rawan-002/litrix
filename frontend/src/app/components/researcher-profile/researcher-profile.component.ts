@@ -106,10 +106,7 @@ export class ResearcherProfileComponent implements OnInit {
 
   /** Paper counts per venue tab (respecting the affiliation filter). */
   readonly venueCounts = computed(() => {
-    let papers = this.data()?.papers ?? [];
-    if (this.effectiveAlbahaOnly()) {
-      papers = papers.filter(p => this.isAlbahaFor(p));
-    }
+    const papers = this.listPapers();
     let conf = 0;
     let book = 0;
     let bookChapter = 0;
@@ -129,10 +126,11 @@ export class ResearcherProfileComponent implements OnInit {
     this.visibleCount.set(this.LOAD_BATCH);
   }
 
-  // Mirrors the platform-wide Al-Baha switch (the header toggle). 'albaha'
-  // keeps only papers confirmed Al-Baha (affiliation_verified === true);
-  // confirmed-foreign and still-unverified papers are both hidden. Drives BOTH
-  // the headline KPIs and the papers list, so they always agree.
+  // Mirrors the platform-wide Al-Baha switch (always on, except for an Admin
+  // who turned it off). 'albaha' counts only papers confirmed Al-Baha
+  // (affiliation_verified === true) in the headline numbers. The list also has
+  // the papers that are not checked yet, with their badge. Papers of another
+  // university are in neither: the server sends them to an Admin only.
   readonly affiliationFilter = computed<'albaha' | 'all'>(() =>
     this.affiliation.albahaOnly() ? 'albaha' : 'all'
   );
@@ -142,11 +140,19 @@ export class ResearcherProfileComponent implements OnInit {
     return p.affiliation_verified === true;
   }
 
-  // The papers the KPIs are computed over - same Al-Baha filter as the list.
+  // The papers the KPIs are computed over.
   readonly statsPapers = computed(() => {
     const all = this.data()?.papers ?? [];
     return this.effectiveAlbahaOnly()
       ? all.filter(p => this.isAlbahaFor(p))
+      : all;
+  });
+
+  /** The papers of the list. */
+  private readonly listPapers = computed(() => {
+    const all = this.data()?.papers ?? [];
+    return this.effectiveAlbahaOnly()
+      ? all.filter(p => p.affiliation_verified !== false)
       : all;
   });
 
@@ -158,9 +164,9 @@ export class ResearcherProfileComponent implements OnInit {
     this.statsPapers().filter(p => p.quartile === 'Q1').length
   );
 
-  /** Papers hidden by the "Al-Baha only" view (confirmed foreign + unverified). */
+  /** Papers of another university, hidden by the "Al-Baha only" view of an Admin. */
   readonly hiddenCount = computed(() =>
-    (this.data()?.papers ?? []).filter(p => !this.isAlbahaFor(p)).length
+    (this.data()?.papers ?? []).filter(p => p.affiliation_verified === false).length
   );
 
   // Phase 3.5 Slice 1b: read-only indicator for papers whose Al-Baha
@@ -286,11 +292,7 @@ export class ResearcherProfileComponent implements OnInit {
 
   // Apply the affiliation/venue/quartile filters, then sort.
   readonly sortedPapers = computed(() => {
-    let all = [...(this.data()?.papers ?? [])];
-
-    if (this.effectiveAlbahaOnly()) {
-      all = all.filter(p => this.isAlbahaFor(p));
-    }
+    let all = [...this.listPapers()];
 
     const venue = this.activeVenue();
     if (venue === 'journal') {

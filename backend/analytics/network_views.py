@@ -23,7 +23,7 @@ import re
 from rest_framework import decorators, response
 from django.db import connection
 
-from .stats import ACTIVE_USER_SQL
+from .stats import ACTIVE_USER_SQL, _albaha_only, active_affil_clause, verified_affil_clause
 
 logger = logging.getLogger(__name__)
 
@@ -244,8 +244,7 @@ coauthor_ids AS (
     JOIN "Authors" a2 ON a2."PaperID" = a1."PaperID"
                       AND a2."UserID" <> a1."UserID"
     JOIN "ResearchPaper" rp1 ON rp1."PaperID" = a1."PaperID"
-                             AND rp1."TenantID" = %s
-                             AND rp1."ExcludedReason" IS NULL
+                             AND rp1."TenantID" = %s{affil_rp1}
     WHERE a1."UserID" = %s
 ),
 candidate_concepts AS (
@@ -301,7 +300,7 @@ SELECT cc."UserID",
        (cc."UserID" IN (SELECT "UserID" FROM coauthor_ids))         AS already_collab,
        (SELECT COUNT(*) FROM "Authors" ax
           JOIN "ResearchPaper" rpx ON rpx."PaperID" = ax."PaperID"
-         WHERE ax."UserID" = cc."UserID" AND rpx."ExcludedReason" IS NULL) AS papers
+         WHERE ax."UserID" = cc."UserID"{affil_rpx}) AS papers
 FROM candidate_concepts cc
 JOIN centre_concepts c ON c.lname = cc.lname
 JOIN "Users" u ON u."UserID" = cc."UserID" AND u."TenantID" = %s AND {active}
@@ -436,7 +435,11 @@ def researcher_network(request, pk):
     if year_to:
         year_clauses.append('rp."PubYear" <= %s')
         year_params.append(year_to)
-    year_sql = ('AND ' + ' AND '.join(year_clauses)) if year_clauses else ''
+    # The Al-Baha filter goes with the year filter: both are on every paper `rp`.
+    # The links may use a paper that is not checked yet; the paper counts do not.
+    albaha = _albaha_only(request)
+    year_sql = ''.join(f' AND {c}' for c in year_clauses) + active_affil_clause(albaha, 'rp')
+    affil_rpc = verified_affil_clause(albaha, 'rpc')
 
     with connection.cursor() as cur:
 
@@ -448,7 +451,7 @@ def researcher_network(request, pk):
             '       d."DepartmentName", '
             '       (SELECT COUNT(*) FROM "Authors" a '
             '          JOIN "ResearchPaper" rpc ON rpc."PaperID" = a."PaperID" '
-            '         WHERE a."UserID" = u."UserID" AND rpc."ExcludedReason" IS NULL) '
+            f'         WHERE a."UserID" = u."UserID"{affil_rpc}) '
             'FROM "Users" u '
             'LEFT JOIN LATERAL ('
             '    SELECT wx."DepartmentID", dx."DepartmentName" '
@@ -499,7 +502,7 @@ def researcher_network(request, pk):
                    cp.shared,
                    (SELECT COUNT(*) FROM "Authors" a
                       JOIN "ResearchPaper" rpc ON rpc."PaperID" = a."PaperID"
-                     WHERE a."UserID" = u."UserID" AND rpc."ExcludedReason" IS NULL) AS total_papers
+                     WHERE a."UserID" = u."UserID"{affil_rpc}) AS total_papers
             FROM coauthor_papers cp
             JOIN "Users" u ON u."UserID" = cp.coauthor_id AND u."TenantID" = %s
             LEFT JOIN LATERAL (
@@ -670,6 +673,8 @@ def researcher_network(request, pk):
                         year_sql_cand=year_sql,
                         display_name_expr=_display_name_expr('u'),
                         active=ACTIVE_USER_SQL,
+                        affil_rp1=active_affil_clause(albaha, 'rp1'),
+                        affil_rpx=verified_affil_clause(albaha, 'rpx'),
                     ),
                     params,
                 )

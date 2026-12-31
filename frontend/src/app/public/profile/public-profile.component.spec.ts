@@ -5,16 +5,15 @@ import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/route
 import { of } from 'rxjs';
 import { PublicProfileComponent } from './public-profile.component';
 
-const paper = (paper_id: number, citations: number, official?: boolean) => ({
+const paper = (paper_id: number, citations: number) => ({
   paper_id, title: `Paper ${paper_id}`, doi: null, pub_year: 2025, source: null, citations,
-  journal_name: null, quartile: null, official,
+  journal_name: null, quartile: null,
 });
 const PROFILE = {
   user_id: 1, litrix_id: 'Lit-000001', full_name_en: 'Test Person', academic_rank: null, department_name: null,
   research_interests: [], coauthors: [], citations_by_year_chart: [],
   stats: { total_papers: 2, total_citations: 12, q1_papers: 1 },
-  career: { total_papers: 304, total_citations: 10439 },
-  papers: [paper(1, 10, true), paper(2, 2, true), paper(3, 900, false)],
+  papers: [paper(1, 10), paper(2, 2)],
 };
 
 describe('PublicProfileComponent', () => {
@@ -38,13 +37,13 @@ describe('PublicProfileComponent', () => {
   const button = (el: HTMLElement, text: string) =>
     [...el.querySelectorAll('button')].find(b => b.textContent!.includes(text))!;
 
-  it('has the Al-Baha numbers as the main ones and one line for the full career', () => {
+  it('has the Al-Baha numbers and nothing about the full career', () => {
     const { fixture, el, request } = open();
     request().flush(PROFILE);
     fixture.detectChanges();
     expect([...el.querySelectorAll('header .text-2xl.sm\\:text-3xl:not(h1)')].map(e => e.textContent!.trim()))
       .toEqual(['2', '12', '2', '1']);
-    expect(el.textContent!.replace(/\s+/g, ' ')).toContain('Full career: 304 publications, 10,439 citations');
+    expect(el.textContent).not.toMatch(/full career|All papers/i);
     expect(el.textContent).toContain('College of Computing and Information');
   });
 
@@ -76,23 +75,20 @@ describe('PublicProfileComponent', () => {
     expect(links.some(t => t.includes('Sami Sample'))).toBe(true);
   });
 
-  it('lists the Al-Baha papers first and switches to all papers', () => {
+  it('lists the papers it gets, with their number', () => {
     const { fixture, el, request } = open();
     request().flush(PROFILE);
     fixture.detectChanges();
     expect(titles(el)).toEqual(['Paper 1', 'Paper 2']);
-    expect(button(el, 'Al-Baha papers (2)').getAttribute('aria-pressed')).toBe('true');
-    button(el, 'All papers (3)').click();
-    fixture.detectChanges();
-    expect(titles(el)).toEqual(['Paper 1', 'Paper 2', 'Paper 3']);
+    expect(el.textContent!.replace(/\s+/g, ' ')).toContain('Publications (2)');
   });
 
-  it('works with a server that does not send the new fields yet', () => {
+  it('says so when there is no confirmed paper', () => {
     const { fixture, el, request } = open();
-    request().flush({ ...PROFILE, career: undefined, papers: [paper(1, 10), paper(2, 2)] });
+    request().flush({ ...PROFILE, papers: [] });
     fixture.detectChanges();
-    expect(titles(el)).toEqual(['Paper 1', 'Paper 2']);
-    expect(el.textContent).not.toContain('Full career');
+    expect(el.textContent).toContain('No confirmed Al-Baha papers.');
+    expect(el.textContent).not.toContain('Select');
   });
 
   it('offers Try again when there is no answer', () => {

@@ -59,6 +59,12 @@ describe('LayoutComponent sidebar', () => {
     ]);
   });
 
+  it('has the Al-Baha switch for an Admin only', async () => {
+    const button = (el: HTMLElement) => [...el.querySelectorAll('button')].filter(b => b.textContent!.trim() === 'Al-Baha only').length;
+    expect(button((await open(ALL)).el)).toBe(1);
+    for (const type of ['Dean', 'HoD', 'Researcher']) expect(button((await open(ALL, '/', type)).el)).toBe(0);
+  });
+
   it('shows only the links the person may open', async () => {
     const { names, toggle, links } = await open(['approve_paper_submissions', 'view_dept_researchers'], '/', 'HoD');
     expect(names()).toEqual(['Review', 'Reports']);

@@ -37,11 +37,12 @@ def paper_detail(request, paper_id):
 
     Full paper details for the modal popup, pulled from ResearchPaper plus the
     original scraped RawData_Log: metadata, raw author string, citation graph,
-    journal info, and the Al-Baha researchers attributed to the paper.
+    journal info, and the Al-Baha researchers attributed to the paper. A paper of
+    another university is a 404 for everybody who is not an Admin.
     """
     from django.db import connection
     with connection.cursor() as cur:
-        cur.execute('''
+        cur.execute(f'''
             SELECT
                 rp."PaperID",
                 rp."Title",
@@ -70,8 +71,7 @@ def paper_detail(request, paper_id):
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
             LEFT JOIN LATERAL (    SELECT "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = j."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
             WHERE rp."PaperID" = %s
-              AND rp."TenantID" = %s
-              AND rp."ExcludedReason" IS NULL
+              AND rp."TenantID" = %s{active_affil_clause(_albaha_only(request), 'rp')}
         ''', [paper_id, request.user.tenant_id])
         row = cur.fetchone()
         if not row:
@@ -286,7 +286,8 @@ class TopPaperViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         return TopPaper.objects.filter(
             paper_id__in=RawSQL(
-                'SELECT "PaperID" FROM "ResearchPaper" WHERE "TenantID" = %s',
+                'SELECT "PaperID" FROM "ResearchPaper" rp WHERE "TenantID" = %s'
+                + active_affil_clause(_albaha_only(self.request), 'rp'),
                 (self.request.user.tenant_id,),
             )
         )
@@ -453,11 +454,9 @@ def overview(request):
     One-shot payload for the Admin/Dean/HoD landing page; HoDs are auto-scoped
     to their own department.
 
-    Pass ?affiliation=albaha to restrict every paper-derived metric to papers
-    not confirmed authored elsewhere (AffiliationVerified IS DISTINCT FROM FALSE
-    keeps confirmed-Al-Baha TRUE and not-yet-verified NULL, drops only
-    confirmed-elsewhere FALSE). The default leaves the historical numbers
-    untouched. Citation totals come from Scholar's author-level CitationsByYear
+    The Al-Baha filter (always on, except for an Admin without
+    ?affiliation=albaha, see _albaha_only) counts confirmed Al-Baha papers only.
+    Citation totals come from Scholar's author-level CitationsByYear
     graph and can't be paper-filtered, so the toggle only affects paper counts.
     """
     years = _resolve_years(request)

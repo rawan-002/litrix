@@ -70,7 +70,8 @@ class UxFixesTests(unittest.TestCase):
                                  [uid, PAPER + i, order, LINE + (' et al' if i % 2 else '')])
 
     def user(self):
-        return SimpleNamespace(is_authenticated=True, user_id=ZED, tenant_id=TENANT, has_litrix_perm=lambda code: True)
+        # An Admin: for everybody else the Al-Baha filter is always on.
+        return SimpleNamespace(is_authenticated=True, user_id=ZED, tenant_id=TENANT, user_type='Admin', has_litrix_perm=lambda code: True)
 
     def search(self, q, **params):
         request = RequestFactory().get('/', {'q': q, **params})
@@ -104,7 +105,7 @@ class UxFixesTests(unittest.TestCase):
                          "VALUES (NULL,%s,4,'X Outsider')", [PAPER])
         people = public_views.researcher_profile(RequestFactory().get('/'), litrix_id=f'Lit-{ZED}', tenant_slug=SLUG).data['coauthors']
         self.assertEqual([(p['litrix_id'], p['name'], p['shared_papers']) for p in people],
-                         [(f'Lit-{BOB}', 'Robert Bobson', 5), (f'Lit-{AMAL}', None, 5), (None, 'X Outsider', 1)])
+                         [(f'Lit-{BOB}', 'Robert Bobson', 2), (f'Lit-{AMAL}', None, 2), (None, 'X Outsider', 1)])
 
     def test_made_up_addresses_stay_out_of_the_excel_files(self):
         self.cur.execute('INSERT INTO "ReportCampaign" ("TenantID","Title","TargetYears","OpensAt","ClosesAt","Status","ScopeType",'

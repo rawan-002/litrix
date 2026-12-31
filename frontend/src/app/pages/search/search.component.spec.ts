@@ -2,6 +2,8 @@ import { TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { provideRouter } from '@angular/router';
+import { AffiliationService } from '../../core/services/affiliation.service';
+import { AuthService, AuthUser } from '../../core/services/auth.service';
 import { SearchComponent } from './search.component';
 
 const WOS = { indexes: ['SCIE', 'SSCI'], url: 'https://www.webofscience.com/wos/woscc/full-record/WOS:1' };
@@ -138,15 +140,16 @@ describe('SearchComponent tabs', () => {
   });
 
   it('says which papers the number on a researcher card counts', async () => {
+    TestBed.inject(AuthService).user.set({ user_type: 'Admin' } as AuthUser);
     fixture.componentInstance.setTab('researchers');
-    fixture.componentInstance.albahaOnly.set(true);
+    expect(fixture.componentInstance.albahaOnly()).toBe(true);
     await type('person', { publications: 0, books: 0, researchers: 1 }, { profiles: [{ ...profile, papers: 171 }] });
     expect(text()).toContain('171 Al-Baha papers');
-    fixture.componentInstance.albahaOnly.set(false);
+    TestBed.inject(AffiliationService).toggle();
     await settle();
     expect(text()).toContain('171 Al-Baha papers');         // until the new number is here
     answer({ publications: 0, books: 0, researchers: 1 }, { profiles: [{ ...profile, papers: 304 }] });
-    fixture.componentInstance.albahaOnly.set(true);         // the choice is stored: leave the default
+    TestBed.inject(AffiliationService).toggle();            // the choice is stored: leave the default
     expect(text()).toContain('304 papers');
     expect(text()).not.toContain('Al-Baha papers');
   });

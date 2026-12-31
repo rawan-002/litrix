@@ -93,7 +93,7 @@ H_INDEX_PER_USER_SQL = f'''
             ) AS rnk
         FROM "Authors" a
         JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
-        WHERE {NOT_RETRACTED_SQL}
+        WHERE {OFFICIAL_SQL}
           AND rp."TenantID" = %s
     ) ranked
     WHERE cites >= rnk
@@ -452,9 +452,8 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
         ''', [tenant_id, user_id, tenant_id])
         bio = cur.fetchone()
 
-        # All years, not only the dashboard years. The same query gives the
-        # official numbers (the main ones) and the full career.
-        stats_sql = '''
+        # Official papers of all years, not only the dashboard years.
+        cur.execute(f'''
             SELECT
                 COUNT(DISTINCT rp."PaperID")                         AS total_papers,
                 COALESCE(SUM(COALESCE(
@@ -470,13 +469,9 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 MAX(rp."PubYear")                                    AS last_year
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-            WHERE a."UserID" = %s AND rp."TenantID" = %s
-              AND rp."ExcludedReason" IS NULL
-        '''
-        cur.execute(f'{stats_sql} AND {OFFICIAL_SQL}', [user_id, tenant_id])
+            WHERE a."UserID" = %s AND rp."TenantID" = %s AND {OFFICIAL_SQL}
+        ''', [user_id, tenant_id])
         stats_row = cur.fetchone()
-        cur.execute(stats_sql, [user_id, tenant_id])
-        career_row = cur.fetchone()
 
         # Citations received per year by the official papers, so the chart
         # belongs to the main numbers. Researcher.CitationsByYear cannot be
@@ -492,7 +487,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
         ''', [tenant_id, user_id])
         citations_by_year_chart = [{'year': y, 'citations': int(n)} for y, n in cur.fetchall()]
 
-        # Papers list: the whole record, official papers first.
+        # Papers list: official papers of all years.
         cur.execute(f'''
             SELECT
                 rp."PaperID",
@@ -507,8 +502,7 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                     0)                                              AS citations,
                 j."JournalName",
                 paper_quartile(rp."JournalID", rp."PubYear") AS "Quartile",
-                jr."ImpactFactor",
-                COALESCE({OFFICIAL_SQL}, FALSE)                     AS official
+                jr."ImpactFactor"
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
@@ -517,14 +511,13 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 WHERE "JournalID" = rp."JournalID"
                 ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
             ) jr ON TRUE
-            WHERE a."UserID" = %s AND rp."TenantID" = %s
-              AND rp."ExcludedReason" IS NULL
-            ORDER BY official DESC, rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
+            WHERE a."UserID" = %s AND rp."TenantID" = %s AND {OFFICIAL_SQL}
+            ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
         ''', [user_id, tenant_id])
         papers = cur.fetchall()
         extra = fetch_paper_enrichment(cur, tenant_id, [p[0] for p in papers])
 
-        # Co-authors: everyone sharing a paper with this researcher. Platform
+        # Co-authors: everyone sharing an official paper with this researcher. Platform
         # members (non-null UserID -> on the Al-Baha roster) carry a Litrix_ID
         # so the card can link to their profile; external names come through
         # with is_albaha = false. Al-Baha first, then by shared-paper count.
@@ -546,9 +539,9 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                     END            AS name,
                     co."PaperID"   AS paper_id
                 FROM "Authors" me
-                JOIN "ResearchPaper" mp ON mp."PaperID" = me."PaperID"
-                                        AND mp."TenantID" = %s
-                                        AND mp."ExcludedReason" IS NULL
+                JOIN "ResearchPaper" rp ON rp."PaperID" = me."PaperID"
+                                        AND rp."TenantID" = %s
+                                        AND {OFFICIAL_SQL}
                 JOIN "Authors" co ON co."PaperID" = me."PaperID"
                                   AND co."UserID" IS DISTINCT FROM me."UserID"
                 LEFT JOIN "Users" u ON u."UserID" = co."UserID"
@@ -594,10 +587,6 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
             'first_year':       stats_row[3],
             'last_year':        stats_row[4],
         },
-        'career': {
-            'total_papers':     career_row[0] or 0,
-            'total_citations':  career_row[1] or 0,
-        },
         'citations_by_year_chart': citations_by_year_chart,
         'papers': [
             {
@@ -611,7 +600,6 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
                 'journal_name':     p[7],
                 'quartile':         p[8],
                 'impact_factor':    p[9],
-                'official':         p[10],
                 **extra[p[0]],
             }
             for p in papers
@@ -624,8 +612,8 @@ def researcher_profile(request, litrix_id: str, tenant_slug=None):
 def papers_list(request, tenant_slug=None):
     """
     GET /u/<tenant_slug>/papers/?department_id=N&year=Y&quartile=Q1&page=1
-    Paginated paper list for the dashboard's papers tab, scoped to the
-    resolved tenant.
+    Paginated list of official papers for the dashboard's papers tab, scoped to
+    the resolved tenant.
     """
     tenant_id, err = _resolve_tenant_or_404(tenant_slug)
     if err is not None:
@@ -638,7 +626,7 @@ def papers_list(request, tenant_slug=None):
     offset = (page - 1) * page_size
 
     params: list[Any] = [tenant_id]
-    filters_sql: list[str] = ['rp."TenantID" = %s', 'rp."ExcludedReason" IS NULL']
+    filters_sql: list[str] = ['rp."TenantID" = %s', OFFICIAL_SQL]
     if dept_id and dept_id.isdigit():
         # COUNTING, not access (AllowAny, no permission concept here):
         # filters on the paper's ATTRIBUTED department, same rule as
@@ -719,14 +707,14 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
     """
     GET /u/<tenant_slug>/papers/{paper_id}/detail/
     Rich metadata for one paper — drives the detail modal opened from a
-    researcher profile. A paper_id from another tenant 404s exactly like an
-    unknown one.
+    researcher profile. A paper_id from another tenant, or of a paper that is
+    not official, 404s exactly like an unknown one.
     """
     tenant_id, err = _resolve_tenant_or_404(tenant_slug)
     if err is not None:
         return err
     with connection.cursor() as cur:
-        cur.execute('''
+        cur.execute(f'''
             SELECT
                 rp."PaperID",
                 rp."Title",
@@ -757,8 +745,7 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
                 WHERE "JournalID" = rp."JournalID"
                 ORDER BY "RankingYear" DESC NULLS LAST, "Source" LIMIT 1
             ) jr ON TRUE
-            WHERE rp."PaperID" = %s AND rp."TenantID" = %s
-              AND rp."ExcludedReason" IS NULL
+            WHERE rp."PaperID" = %s AND rp."TenantID" = %s AND {OFFICIAL_SQL}
         ''', [paper_id, tenant_id])
         row = cur.fetchone()
         if not row:

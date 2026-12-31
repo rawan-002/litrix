@@ -59,8 +59,6 @@ export interface PaperSummary {
   quartile: string | null;
   citations_by_year?: Record<string, number> | null;
   impact_factor?: number | null;
-  /** Counts in the main numbers: confirmed Al-Baha, not retracted, not excluded. */
-  official?: boolean;
 }
 
 export interface ResearcherProfile extends ResearcherSummary {
@@ -76,9 +74,8 @@ export interface ResearcherProfile extends ResearcherSummary {
     first_year: number | null;
     last_year: number | null;
   };
-  /** Every paper, whatever the affiliation. `stats` has only the official ones. */
-  career?: { total_papers: number; total_citations: number };
   citations_by_year_chart: { year: number; citations: number }[];
+  /** Official papers only, like the numbers and the co-authors. */
   papers: PaperSummary[];
   coauthors: CoAuthor[];
 }

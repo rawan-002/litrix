@@ -8,7 +8,10 @@ from django.db.models.expressions import RawSQL
 from .models import ResearcherStats
 from .paper_enrichment import IN_WOS, add_paper_enrichment
 from .serializers import ResearcherStatsSerializer
-from .stats import ACTIVE_USER_SQL, CHART_YEAR_FLOOR
+from .stats import (
+    ACTIVE_USER_SQL, CHART_YEAR_FLOOR, _albaha_only, active_affil_clause,
+    official_researcher_stats, verified_affil_clause,
+)
 
 
 # Canonical Litrix-ID is "Lit-" + 6 zero-padded digits. We accept anything
@@ -87,6 +90,22 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
             )
         )
 
+    def list(self, request, *args, **kwargs):
+        resp = super().list(request, *args, **kwargs)
+        self._official_numbers(resp.data['results'] if isinstance(resp.data, dict) else resp.data)
+        return resp
+
+    def retrieve(self, request, *args, **kwargs):
+        resp = super().retrieve(request, *args, **kwargs)
+        self._official_numbers([resp.data])
+        return resp
+
+    def _official_numbers(self, rows):
+        if _albaha_only(self.request):
+            numbers = official_researcher_stats([r['user_id'] for r in rows])
+            for r in rows:
+                r.update(numbers[r['user_id']])
+
     @decorators.action(detail=False, methods=['get'])
     def all(self, request):
         """
@@ -107,7 +126,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                     (SELECT COUNT(*) FROM "Authors" a
                        JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
                       WHERE a."UserID" = u."UserID"
-                        AND rp."ExcludedReason" IS NULL) AS papers
+                        {verified_affil_clause(_albaha_only(request), 'rp')}) AS papers
                 FROM "Users" u
                 LEFT JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
                 LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
@@ -192,7 +211,14 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
         chart-ready per-year citations, and the papers list. The page renders
         all of these from the same data, so batching avoids three round-trips
         and a flash of empty-then-filled UI.
+
+        With the Al-Baha filter (always, except for an Admin) the numbers are of
+        official papers, and the lists leave out papers of another university. A
+        paper that is not checked yet stays in the list, for its "Pending" badge.
         """
+        albaha = _albaha_only(request)
+        official = verified_affil_clause(albaha, 'rp')
+        shown = active_affil_clause(albaha, 'rp')
         from django.db import connection
 
         # Litrix-ID gets normalized then looked up; a pure number is treated as
@@ -293,19 +319,19 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                         FILTER (WHERE {IN_WOS})                      AS isi_papers
                 FROM "ResearchPaper" rp
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-                WHERE a."UserID" = %s
-                  AND rp."ExcludedReason" IS NULL
+                WHERE a."UserID" = %s{official}
             ''', [resolved_user_id])
             stats_row = cur.fetchone()
 
             # When Scholar gives us an author-level per-year graph, prefer its
-            # total over the per-paper aggregation above.
+            # total over the per-paper aggregation above. It covers every paper
+            # of the member, so not with the Al-Baha filter.
             try:
                 cur.execute(
                     'SELECT "CitationsByYear" FROM "Researcher" WHERE "UserID" = %s',
                     [resolved_user_id],
                 )
-                rcby = cur.fetchone()
+                rcby = None if albaha else cur.fetchone()
                 if rcby and rcby[0]:
                     raw = rcby[0]
                     if isinstance(raw, str):
@@ -339,14 +365,15 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
 
             # Prefer Researcher.CitationsByYear — the author-level graph straight
             # from Scholar's cited_by.graph, which is what Scholar shows on the
-            # profile. Fall back to summing the per-paper CitationsByYear.
+            # profile. Fall back to summing the per-paper CitationsByYear, also
+            # with the Al-Baha filter: Scholar's graph cannot be split.
             citations_by_year = []
             try:
                 cur.execute('''
                     SELECT "CitationsByYear" FROM "Researcher"
                     WHERE "UserID" = %s
                 ''', [resolved_user_id])
-                rcby = cur.fetchone()
+                rcby = None if albaha else cur.fetchone()
                 if rcby and rcby[0]:
                     raw = rcby[0]
                     if isinstance(raw, str):
@@ -362,7 +389,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                         key=lambda x: x['year'],
                     )
                 else:
-                    cur.execute('''
+                    cur.execute(f'''
                         SELECT
                             yr.year::int AS year,
                             SUM(CASE WHEN yr.cnt ~ '^[0-9]+$'
@@ -371,11 +398,10 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                         FROM "ResearchPaper" rp
                         JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                         CROSS JOIN LATERAL jsonb_each_text(
-                            COALESCE(rp."CitationsByYear", '{}'::jsonb)
+                            COALESCE(rp."CitationsByYear", '{{}}'::jsonb)
                         ) AS yr(year, cnt)
                         WHERE a."UserID" = %s
-                          AND yr.year ~ '^[0-9]+$'
-                          AND rp."ExcludedReason" IS NULL
+                          AND yr.year ~ '^[0-9]+$'{official}
                         GROUP BY yr.year
                         ORDER BY yr.year
                     ''', [resolved_user_id])
@@ -396,7 +422,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
             # Papers with full metadata. When there's no linked JournalID, the
             # journal name falls back to Scholar's free-text "publication" string
             # (e.g. "Sustainability 14 (2), 829, 2022").
-            cur.execute('''
+            cur.execute(f'''
                 SELECT
                     rp."PaperID", rp."Title", rp."DOI", rp."PubYear",
                     rp."Source", rp."Indexing", rp."CitationsByYear",
@@ -416,8 +442,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                 LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
                 LEFT JOIN LATERAL (    SELECT "ImpactFactor"    FROM "JournalRankings"    WHERE "JournalID" = rp."JournalID"    ORDER BY "RankingYear" DESC NULLS LAST, "Source"    LIMIT 1) jr ON TRUE
-                WHERE a."UserID" = %s
-                  AND rp."ExcludedReason" IS NULL
+                WHERE a."UserID" = %s{shown}
                 ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
             ''', [resolved_user_id])
             papers = [dict(zip([
@@ -433,7 +458,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
             # roster, i.e. Al-Baha) carry a Litrix_ID so the card can link to
             # their profile; external names come through with is_albaha = false.
             # Sorted Al-Baha-first, then by how many papers they share.
-            cur.execute('''
+            cur.execute(f'''
                 SELECT user_id, litrix_id, name, photo_url,
                        COUNT(DISTINCT paper_id) AS shared_papers
                 FROM (
@@ -452,8 +477,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                                       AND co."UserID" IS DISTINCT FROM me."UserID"
                     JOIN "ResearchPaper" rp ON rp."PaperID" = me."PaperID"
                     LEFT JOIN "Users" cu ON cu."UserID" = co."UserID"
-                    WHERE me."UserID" = %s
-                      AND rp."ExcludedReason" IS NULL
+                    WHERE me."UserID" = %s{shown}
                       AND COALESCE(NULLIF(cu."ScholarDisplayName", ''),
                                    NULLIF(TRIM(CONCAT_WS(' ', cu."FirstName", cu."LastName")), ''),
                                    co."AuthorNameRaw") IS NOT NULL
@@ -527,11 +551,12 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
     def papers(self, request, pk=None):
         """
         GET /api/researchers/{user_id}/papers/
-        Returns ALL papers authored by this researcher (newest first).
+        Returns the papers of this researcher (newest first), without papers of
+        another university when the Al-Baha filter is on.
         """
         from django.db import connection
         with connection.cursor() as cur:
-            cur.execute('''
+            cur.execute(f'''
                 SELECT
                     rp."PaperID", rp."Title", rp."Title_En", rp."Abstract",
                     rp."Language", rp."DOI", rp."PubYear",
@@ -540,8 +565,7 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
                 FROM "ResearchPaper" rp
                 JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                 WHERE a."UserID" = %s
-                  AND rp."TenantID" = %s
-                  AND rp."ExcludedReason" IS NULL
+                  AND rp."TenantID" = %s{active_affil_clause(_albaha_only(request), 'rp')}
                 ORDER BY rp."PubYear" DESC NULLS LAST, rp."PaperID" DESC
             ''', [pk, request.user.tenant_id])
             rows = cur.fetchall()

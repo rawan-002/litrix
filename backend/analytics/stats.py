@@ -95,8 +95,11 @@ def _hod_scope_department_id(request):
 
 
 def _albaha_only(request):
-    """True when the caller asked to exclude papers confirmed authored under a
-    non-Al-Baha affiliation (?affiliation=albaha). Mirrors the overview parse."""
+    """True when papers of another university are left out. Always for everybody
+    who is not an Admin, whatever the request says: this is the one place that
+    decides it. An Admin asks for it with ?affiliation=albaha."""
+    if getattr(getattr(request, 'user', None), 'user_type', None) != 'Admin':
+        return True
     qp = getattr(request, 'query_params', None) or getattr(request, 'GET', {})
     v = (qp.get('affiliation') or '').strip().lower()
     return v in ('albaha', 'al-baha', 'verified', 'true', '1')
@@ -282,6 +285,37 @@ def _dept_cards_windowed(years, albaha_only=False):
             rec = dict(zip(cols, row))
             out[rec.pop('department_id')] = {k: int(v or 0) for k, v in rec.items()}
     return out
+
+
+def official_researcher_stats(user_ids):
+    """{user_id: the paper numbers of v_researcher_stats over official papers only}.
+    The view counts every paper of the member. h_index is not here."""
+    from django.db import connection
+    with connection.cursor() as cur:
+        cur.execute(f'''
+            SELECT u.id,
+                   COUNT(rp."PaperID") AS total_papers,
+                   COUNT(rp."PaperID") FILTER (WHERE rp."PubYear" >= EXTRACT(year FROM CURRENT_DATE) - 4) AS papers_last_5_years,
+                   COALESCE(SUM(pc.citations), 0) AS total_citations,
+                   COALESCE(ROUND(SUM(pc.citations)::numeric / NULLIF(COUNT(rp."PaperID"), 0), 2), 0)::text AS avg_citations_per_paper,
+                   MIN(rp."PubYear") AS first_pub_year,
+                   MAX(rp."PubYear") AS last_pub_year,
+                   COUNT(rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = 'Q1'
+                       AND (rp."VenueType" IS NULL OR (rp."VenueType" NOT ILIKE 'Conference%%'
+                            AND rp."VenueType" NOT IN ('Book', 'BookChapter', 'Preprint')))) AS q1_papers,
+                   COUNT(rp."PaperID") FILTER (WHERE rp."Source" = 'Both') AS cross_validated_papers,
+                   COUNT(rp."PaperID") FILTER (WHERE rp."Indexing" = 'Scopus'
+                       OR paper_quartile(rp."JournalID", rp."PubYear") IS NOT NULL) AS scopus_papers,
+                   COUNT(rp."PaperID") FILTER (WHERE {IN_WOS}) AS isi_papers,
+                   COUNT(rp."PaperID") FILTER (WHERE rp."Source" = 'Manual') AS manual_papers
+            FROM UNNEST(%s::int[]) AS u(id)
+            LEFT JOIN "Authors" a ON a."UserID" = u.id
+            LEFT JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"{verified_affil_clause(True, 'rp')}
+            LEFT JOIN v_paper_citations pc ON pc."PaperID" = rp."PaperID"
+            GROUP BY u.id
+        ''', [list(user_ids)])
+        cols = [c[0] for c in cur.description][1:]
+        return {row[0]: dict(zip(cols, row[1:])) for row in cur.fetchall()}
 
 
 def _researcher_rows_windowed(years, user_ids, albaha_only=False):

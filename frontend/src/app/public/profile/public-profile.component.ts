@@ -125,9 +125,6 @@ const CHART_MIN_YEAR = 2021;
                 </div>
               </div>
               <p class="mt-4 text-xs text-ink-500">Confirmed Al-Baha papers, all years</p>
-              <p *ngIf="p.career as c" class="mt-1 text-xs text-ink-500">
-                Full career: {{ c.total_papers | number }} publications, {{ c.total_citations | number }} citations
-              </p>
             </div>
           </header>
 
@@ -138,21 +135,14 @@ const CHART_MIN_YEAR = 2021;
           <!-- Publications -->
           <section class="lg:col-span-2">
             <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-              <h2 class="text-lg font-semibold text-ink-900">Publications</h2>
-              <div role="group" aria-label="Papers to show" class="inline-flex gap-1 p-1 rounded-xl bg-ink-100">
-                @for (v of paperViews(); track v.key) {
-                  <button type="button" (click)="paperView.set(v.key)" [attr.aria-pressed]="paperView() === v.key"
-                          class="px-3 py-1.5 rounded-lg text-sm font-medium transition-all"
-                          [ngClass]="paperView() === v.key ? 'bg-white text-ink-900 shadow-sm' : 'text-ink-500 hover:text-ink-900'">
-                    {{ v.label }} ({{ v.count | number }})
-                  </button>
-                }
-              </div>
+              <h2 class="text-lg font-semibold text-ink-900">
+                Publications <span class="text-ink-500 font-normal">({{ p.papers.length | number }})</span>
+              </h2>
             </div>
 
             <div class="rounded-2xl border border-ink-100 overflow-hidden bg-white">
               <ul class="divide-y divide-ink-100">
-                <li *ngFor="let paper of visiblePapers()"
+                <li *ngFor="let paper of p.papers"
                     class="px-5 py-4 hover:bg-ink-50 transition-colors">
                   <div class="flex items-start justify-between gap-4">
                     <div class="flex-1 min-w-0">
@@ -176,8 +166,7 @@ const CHART_MIN_YEAR = 2021;
                   </div>
                 </li>
               </ul>
-              <app-empty *ngIf="visiblePapers().length === 0" inline
-                         [heading]="p.papers.length ? 'No confirmed Al-Baha papers. Select &quot;All papers&quot; to see the full career.' : 'No publications found.'" />
+              <app-empty *ngIf="p.papers.length === 0" inline heading="No confirmed Al-Baha papers." />
             </div>
           </section>
 
@@ -198,7 +187,7 @@ const CHART_MIN_YEAR = 2021;
             <section *ngIf="p.coauthors?.length"
                      class="bg-white rounded-2xl border border-ink-100 shadow-sm p-5">
               <h2 class="text-sm font-semibold text-ink-900 mb-4">
-                Co-authors <span class="text-ink-500 font-normal">({{ p.coauthors.length }}, full career)</span>
+                Co-authors <span class="text-ink-500 font-normal">({{ p.coauthors.length }})</span>
               </h2>
               <div class="flex flex-wrap gap-2">
                 <ng-container *ngFor="let c of visibleCoauthors()">
@@ -406,21 +395,9 @@ export class PublicProfileComponent implements OnInit {
   // never a particular university.
   readonly tenantSlug = signal<string>('');
 
-  // A server that does not send `official` yet gets the old page: every paper.
-  private readonly officialPapers = computed(() =>
-    (this.profile()?.papers ?? []).filter(p => p.official !== false));
-
-  readonly paperView = signal<'official' | 'all'>('official');
-  readonly paperViews = computed(() => [
-    { key: 'official' as const, label: 'Al-Baha papers', count: this.officialPapers().length },
-    { key: 'all' as const, label: 'All papers', count: this.profile()?.papers.length ?? 0 },
-  ]);
-  readonly visiblePapers = computed(() =>
-    this.paperView() === 'official' ? this.officialPapers() : this.profile()?.papers ?? []);
-
   // Over the official papers of all years, with their total citations.
   readonly hIndex = computed(() => {
-    const cites = this.officialPapers()
+    const cites = (this.profile()?.papers ?? [])
       .map(p => p.citations ?? 0)
       .sort((a, b) => b - a);
     let h = 0;
@@ -480,7 +457,6 @@ export class PublicProfileComponent implements OnInit {
         this.profile.set(null);
         this.errorMsg.set(null);
         this.loadFailed.set(false);
-        this.paperView.set('official');
         this.avatarError.set(false);
         this.coauthorsShown.set(this.COAUTHOR_BATCH);
 

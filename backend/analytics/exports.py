@@ -8,7 +8,7 @@ from django.http import HttpResponse
 
 from .stats import (
     ACTIVE_USER_SQL, FOCUS_YEARS, _albaha_only,
-    _cites_expr, verified_affil_clause, _hod_scope_department_id,
+    _cites_expr, active_affil_clause, verified_affil_clause, _hod_scope_department_id,
 )
 from .network_views import _display_name_expr
 from .paper_enrichment import EXPORT_HEADERS, export_cells, fetch_paper_enrichment
@@ -150,7 +150,7 @@ def export_excel(request):
     if not years:
         years = list(FOCUS_YEARS)
 
-    # In "Al-Baha only" mode (?affiliation=albaha) every paper/citation query
+    # In "Al-Baha only" mode (see _albaha_only) every paper/citation query
     # below drops papers confirmed authored elsewhere, so the workbook matches
     # the screen.
     albaha_only = _albaha_only(request)
@@ -483,12 +483,12 @@ def export_excel(request):
                     -- All-time stats. Citations here stay the lifetime snapshot
                     -- (every citation the paper ever earned) — a distinct,
                     -- explicitly-labelled "all-time" column.
-                    COUNT(DISTINCT a_w."PaperID") AS papers_all,
+                    COUNT(DISTINCT rp_w."PaperID") AS papers_all,
                     COALESCE(SUM(COALESCE((rp_w."RawData_Log"->'cited_by'->>'value')::int, 0)), 0) AS citations_all,
                     COALESCE(hi.h_index, 0) AS h_index,
                     -- Status with clear priority:
                     --   1. Has papers in the focus window  → Active
-                    --   2. Has all-time papers (manual OR scraped) → Historical
+                    --   2. Has all-time papers (manual OR scraped, any affiliation) → Historical
                     --   3. Has a public profile but no papers yet → Pending Sync
                     --   4. Nothing at all → No Profile (manual outreach needed)
                     CASE
@@ -557,9 +557,6 @@ def export_excel(request):
             ])
             style_header(ws, 14)
             with connection.cursor() as cur:
-                # v_paper_details has no paper_id, so to attach Abstract we
-                # match ResearchPaper by DOI when available and fall back to a
-                # case-insensitive title match when either side lacks a DOI.
                 journals_sql = (
                     'SELECT '
                     '    v.department_name, v.title, '
@@ -568,9 +565,7 @@ def export_excel(request):
                     '    v.journal_name, v.quartile, v.impact_factor, v.indexing, '
                     '    v.citations, v.doi, v.paper_id '
                     'FROM v_paper_details v '
-                    'LEFT JOIN "ResearchPaper" rp ON '
-                    '    (v.doi IS NOT NULL AND LOWER(rp."DOI") = LOWER(v.doi)) '
-                    '    OR ((v.doi IS NULL OR rp."DOI" IS NULL) AND LOWER(rp."Title") = LOWER(v.title)) '
+                    'JOIN "ResearchPaper" rp ON rp."PaperID" = v.paper_id '
                     'WHERE v.pub_year = %s AND v.venue_type = \'Journal\''
                 )
                 journals_params = [year]
@@ -601,9 +596,7 @@ def export_excel(request):
                     f'    {_ALBAHA_AUTHORS_EN_SQL}, v.all_authors_en, '
                     '    v.journal_name, v.indexing, v.citations, v.doi, v.paper_id '
                     'FROM v_paper_details v '
-                    'LEFT JOIN "ResearchPaper" rp ON '
-                    '    (v.doi IS NOT NULL AND LOWER(rp."DOI") = LOWER(v.doi)) '
-                    '    OR ((v.doi IS NULL OR rp."DOI" IS NULL) AND LOWER(rp."Title") = LOWER(v.title)) '
+                    'JOIN "ResearchPaper" rp ON rp."PaperID" = v.paper_id '
                     'WHERE v.pub_year = %s AND v.venue_type = \'Conference\''
                 )
                 conf_params = [year]
@@ -663,7 +656,9 @@ def export_my_papers(request):
         except ValueError:
             return response.Response({'error': 'years must be a comma-separated list of integers'}, status=400)
 
-    where = ['a."UserID" = %s', 'rp."ExcludedReason" IS NULL']
+    # The member's own list, not an official count: a paper that is not checked yet
+    # stays in it and the last column says so.
+    where = ['a."UserID" = %s' + active_affil_clause(_albaha_only(request), 'rp')]
     params = [request.user.user_id]
     if years:
         where.append('rp."PubYear" = ANY(%s)')
@@ -681,7 +676,10 @@ def export_my_papers(request):
                     (rp."RawData_Log"->'cited_by'->>'value')::int,
                     (rp."RawData_Log"->>'cited_by_count')::int,
                     0)                                            AS citations,
-                rp."DOI", rp."PaperID"
+                rp."DOI",
+                CASE rp."AffiliationVerified" WHEN TRUE THEN 'Confirmed' WHEN FALSE THEN 'Other university'
+                     ELSE 'Pending' END,
+                rp."PaperID"
             FROM "ResearchPaper" rp
             JOIN "Authors" a ON a."PaperID" = rp."PaperID"
             LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
@@ -690,14 +688,15 @@ def export_my_papers(request):
         ''', params)
         rows = cur.fetchall()
         extra = fetch_paper_enrichment(cur, request.user.tenant_id, [r[-1] for r in rows])
-        rows = [[*r[:-1], *export_cells(extra.get(r[-1]))] for r in rows]
+        rows = [[*r[:-2], *export_cells(extra.get(r[-1])), r[-2]] for r in rows]
 
-    headers = ['Title', 'Year', 'Journal', 'Venue Type', 'Quartile', 'Citations', 'DOI', *EXPORT_HEADERS]
+    headers = ['Title', 'Year', 'Journal', 'Venue Type', 'Quartile', 'Citations', 'DOI', *EXPORT_HEADERS,
+               'Al-Baha Affiliation']
     stamp = request.user.litrix_id or request.user.user_id
 
     if fmt == 'json':
         keys = ['title', 'year', 'journal', 'venue_type', 'quartile', 'citations', 'doi',
-                'publication_date', 'web_of_science', 'web_of_science_record']
+                'publication_date', 'web_of_science', 'web_of_science_record', 'albaha_affiliation']
         data = [dict(zip(keys, row)) for row in rows]
         resp = HttpResponse(
             json_lib.dumps(data, indent=2, default=str, ensure_ascii=False),
@@ -735,7 +734,7 @@ def export_my_papers(request):
     for row in rows:
         ws.append(list(row))
 
-    widths = [50, 8, 30, 14, 10, 10, 24, 16, 16, 40]
+    widths = [50, 8, 30, 14, 10, 10, 24, 16, 16, 40, 18]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = w
 
