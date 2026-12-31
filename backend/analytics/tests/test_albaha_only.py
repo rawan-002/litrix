@@ -195,6 +195,8 @@ class AlbahaOnlyTests(unittest.TestCase):
             public_views.papers_list, public_views.trends, public_views.kpis, public_views.export_excel)])
         self.assertIn('Zeta confirmed', everything)
         self.assertNotRegex(everything, 'Zeta (pending|foreign)')
+        # Not even the number of papers that are not checked yet.
+        self.assertNotIn('pending', everything.lower())
         people = self.public(public_views.researchers_list)['results']
         self.assertEqual({p['full_name_en']: (p['total_papers'], p['total_citations'], p['h_index']) for p in people},
                          {'Mona Member': (1, 10, 1), 'Omar Other': (1, 10, 1), 'Ella Elsewhere': (0, 0, 0)})

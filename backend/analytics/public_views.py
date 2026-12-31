@@ -185,18 +185,8 @@ def overview(request, tenant_slug=None):
                 (SELECT COALESCE(ROUND(AVG(h_index))::int, 0)
                    FROM ({H_INDEX_PER_USER_SQL}) hi
                    JOIN "Users" u ON u."UserID" = hi."UserID"
-                   WHERE h_index > 0 AND {ACTIVE_USER_SQL})                AS avg_h_index,
-                -- Independent data-quality metric: attributed papers whose
-                -- Al-Baha affiliation is not yet verified (NULL). NOT counted in
-                -- total_papers above (which is confirmed-only).
-                (SELECT COUNT(DISTINCT rp."PaperID")
-                   FROM "ResearchPaper" rp
-                   JOIN "Authors" a ON a."PaperID" = rp."PaperID"
-                   WHERE rp."PubYear" = ANY(%s)
-                     AND rp."TenantID" = %s
-                     AND {NOT_RETRACTED_SQL}
-                     AND rp."AffiliationVerified" IS NULL)                     AS pending_review
-        ''', [years, tenant_id, tenant_id, tenant_id, years, tenant_id])
+                   WHERE h_index > 0 AND {ACTIVE_USER_SQL})                AS avg_h_index
+        ''', [years, tenant_id, tenant_id, tenant_id])
         row = cur.fetchone()
     return response.Response({
         'total_papers':       row[0] or 0,
@@ -204,7 +194,6 @@ def overview(request, tenant_slug=None):
         'total_citations':    row[2] or 0,
         'q1_papers':          row[3] or 0,
         'avg_h_index':        int(row[4] or 0),
-        'pending_review':     row[5] or 0,
         # Every year the dashboard covers, whatever ?year= asked for.
         'dashboard_years':    list(DASHBOARD_YEARS),
     })
