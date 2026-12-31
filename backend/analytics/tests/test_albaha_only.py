@@ -28,6 +28,7 @@ django.setup()
 from django.db import connection, transaction  # noqa: E402
 from django.test import RequestFactory  # noqa: E402
 from openpyxl import load_workbook  # noqa: E402
+from rest_framework.pagination import PageNumberPagination  # noqa: E402
 from rest_framework.test import force_authenticate  # noqa: E402
 
 from analytics import ai_tools, exports, network_views, public_views, views  # noqa: E402
@@ -256,7 +257,7 @@ class AlbahaOnlyTests(unittest.TestCase):
 
     def test_the_excel_file_of_a_head_counts_official_papers(self):
         book = self.places(HEAD, 'all')['excel']
-        member = next(r for r in book['Researchers'] if r[3] == 1 and r[4] == 10 and r[7] == 3)
+        member = next(r for r in book['Researchers'] if r[3] == 1 and r[4] == 10)
         self.assertEqual(member[5:7], [1, 10])          # all-time papers and citations too
         self.assertEqual([r[1] for r in book[f'Journals {YEAR}'][1:]], ['Zeta confirmed'])
 
@@ -305,6 +306,96 @@ class AlbahaOnlyTests(unittest.TestCase):
         top = views.TopPaperViewSet.as_view({'get': 'retrieve'})
         self.ask(HEAD, top, status=404, pk=FOREIGN)
         self.ask(ADMIN, top, pk=FOREIGN)
+
+    # -- the h-index -----------------------------------------------------------
+    def h_indexes(self, uid, affiliation=None):
+        """The h-index of every member, in the order of each list, and the averages."""
+        site = self.places(uid, affiliation)
+        out = {
+            'researchers': [(NAMES[r['user_id']], r['h_index']) for r in site['researchers']],
+            'department researchers': [(NAMES[r['user_id']], r['h_index']) for r in site['department researchers']],
+            'researcher': site['researcher']['h_index'],
+            'departments': (float(site['departments'][0]['avg_h_index']), site['departments'][0]['max_h_index']),
+            'department': (float(site['department']['avg_h_index']), site['department']['max_h_index']),
+        }
+        if 'overview' in site:
+            out['overview'] = site['overview']['totals']['avg_h_index']
+            out['excel average'] = float(site['excel']['Overview'][4][6])
+            out['excel'] = sorted(r[7] for r in site['excel']['Researchers'][1:])
+        return out
+
+    def add_official_paper(self, uid, paper, cites):
+        self.cur.execute('INSERT INTO "ResearchPaper" ("PaperID","Title","TenantID","PubYear","VenueType","AffiliationVerified",'
+                         '"RawData_Log") OVERRIDING SYSTEM VALUE VALUES (%s,%s,%s,%s,%s,TRUE,%s::jsonb)',
+                         [paper, f'Paper {paper}', TENANT, YEAR, 'Journal', json.dumps({'cited_by': {'value': cites}})])
+        self.cur.execute('INSERT INTO "Authors" ("UserID","PaperID","AuthorOrder","AuthorNameRaw") VALUES (%s,%s,1,%s)',
+                         [uid, paper, NAMES[uid]])
+
+    def test_everybody_gets_the_official_h_index(self):
+        # Every paper: Mona 3, Omar 2, Ella 1. Official papers: Omar 2, Mona 1, Ella 0.
+        self.add_official_paper(OTHER, 9911205, 5)
+        official = {
+            'researchers': [('Omar Other', 2), ('Mona Member', 1), ('Ella Elsewhere', 0)],
+            'department researchers': [('Omar Other', 2), ('Mona Member', 1), ('Ella Elsewhere', 0)],
+            'researcher': 1, 'departments': (1.0, 2), 'department': (1.0, 2),
+        }
+        # The average of the Excel file leaves out members without an h-index, like the public file.
+        more = {'overview': 1.0, 'excel average': 1.5, 'excel': [0, 1, 2]}
+        for uid in (MEMBER, OTHER):
+            for affiliation in ('albaha', *SWITCHES):
+                self.assertEqual(self.h_indexes(uid, affiliation), official)
+        for affiliation in ('albaha', *SWITCHES):
+            self.assertEqual(self.h_indexes(HEAD, affiliation), {**official, **more})
+        self.assertEqual(self.h_indexes(ADMIN, 'albaha'), {**official, **more})
+
+        # The public site and Litrix AI say the same.
+        for uid, expected in ((MEMBER, 1), (OTHER, 2), (ELSEWHERE, 0)):
+            self.assertEqual(self.public(public_views.researcher_profile, litrix_id=lit(uid))['h_index'], expected)
+            self.assertEqual(ai_tools.get_my_stats(user_id=uid, tenant_id=TENANT)['h_index'], expected)
+        book = self.public(public_views.export_excel)
+        self.assertEqual((float(book['Overview'][4][6]), sorted(r[7] for r in book['Researchers'][1:])), (1.5, [0, 1, 2]))
+
+        # An Admin without the filter: the h-index of every paper, as before. The average of
+        # that Excel file covers the whole database, which has other test tenants too.
+        self.cur.execute('SELECT ROUND(AVG(h_index)::numeric, 1) FROM v_researcher_h_index JOIN "Users" u USING ("UserID") '
+                         'WHERE u."IsActive" IS NOT FALSE')
+        whole_view = float(self.cur.fetchone()[0])
+        self.assertEqual(self.h_indexes(ADMIN), {
+            'researchers': [('Mona Member', 3), ('Omar Other', 2), ('Ella Elsewhere', 1)],
+            'department researchers': [('Mona Member', 3), ('Omar Other', 2), ('Ella Elsewhere', 1)],
+            'researcher': 3, 'departments': (2.0, 3), 'department': (2.0, 3),
+            'overview': 2.0, 'excel average': whole_view, 'excel': [1, 2, 3],
+        })
+
+    def test_the_pages_of_a_list_follow_the_h_index_that_is_shown(self):
+        self.add_official_paper(OTHER, 9911205, 5)
+
+        class OnePerPage(PageNumberPagination):
+            page_size = 1
+
+        def pages(uid, viewset, action, affiliation=None, **kwargs):
+            view = viewset.as_view({'get': action}, pagination_class=OnePerPage)
+            answers = [self.ask(uid, view, {'page': n}, affiliation, **kwargs) for n in (1, 2, 3)]
+            self.assertEqual([a['count'] for a in answers], [3] * 3)
+            return [NAMES[a['results'][0]['user_id']].split()[0] for a in answers]
+        for viewset, action, kwargs in ((ResearcherViewSet, 'list', {}), (views.DepartmentViewSet, 'researchers', {'pk': DEPT})):
+            self.assertEqual(pages(MEMBER, viewset, action, **kwargs), ['Omar', 'Mona', 'Ella'])
+            self.assertEqual(pages(ADMIN, viewset, action, **kwargs), ['Mona', 'Omar', 'Ella'])
+        rows = self.ask(MEMBER, ResearcherViewSet.as_view({'get': 'list'}), {'ordering': 'h_index'})
+        self.assertEqual([r['h_index'] for r in rows], [0, 1, 2])
+
+    def test_departments_are_sorted_by_the_h_index_that_is_shown(self):
+        # Omar moves to a second department: official 2 against 0.5 for Mona and Ella; every paper: 2 against 2.
+        self.add_official_paper(OTHER, 9911205, 5)
+        self.add_official_paper(ELSEWHERE, 9911206, 0)
+        second = DEPT + 1
+        self.cur.execute('INSERT INTO "Department" ("DepartmentID","DepartmentName","TenantID") OVERRIDING SYSTEM VALUE '
+                         'VALUES (%s,%s,%s)', [second, 'Dept 9912', TENANT])
+        self.cur.execute('UPDATE "Works_In" SET "DepartmentID" = %s WHERE "UserID" = %s', [second, OTHER])
+        view = views.DepartmentViewSet.as_view({'get': 'list'})
+        for ordering, expected in (('avg_h_index', [(DEPT, 0.5), (second, 2.0)]), ('-avg_h_index', [(second, 2.0), (DEPT, 0.5)])):
+            rows = self.ask(MEMBER, view, {'ordering': ordering})
+            self.assertEqual([(r['department_id'], float(r['avg_h_index'])) for r in rows], expected)
 
     # -- Litrix AI -------------------------------------------------------------
     def test_litrix_ai_counts_official_papers(self):

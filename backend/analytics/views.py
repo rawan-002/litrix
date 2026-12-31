@@ -23,7 +23,7 @@ from .stats import (
     ACTIVE_USER_SQL, CHART_YEAR_FLOOR, FOCUS_YEARS,
     _resolve_years, _hod_scope_department_id, _albaha_only,
     _cites_expr, verified_affil_clause, active_affil_clause,
-    _dept_cards_windowed, _researcher_rows_windowed, dept_head_stats,
+    _dept_cards_windowed, _researcher_rows_windowed, dept_head_stats, official_h_index, sort_rows,
 )
 from .kpi_queries import AFFILIATION_VERIFIED_SQL, NOT_RETRACTED_SQL
 from .exports import export_excel, export_my_papers  # re-exported for urls.py
@@ -218,27 +218,30 @@ class DepartmentViewSet(viewsets.ReadOnlyModelViewSet):
         return qs
 
     def list(self, request, *args, **kwargs):
-        resp = super().list(request, *args, **kwargs)
-        data = resp.data
-        rows = data.get('results') if isinstance(data, dict) else data
+        albaha = _albaha_only(request)
+        departments = self.filter_queryset(self.get_queryset())
+        rows = [dict(r) for r in self.get_serializer(departments, many=True).data]
         if rows:
-            albaha = _albaha_only(request)
             win = _dept_cards_windowed(list(FOCUS_YEARS), albaha)
             for r in rows:
                 w = win.get(r.get('department_id'))
                 if w:
                     r.update(w)
             self._active_members_only(rows)
-        return resp
+        ordering = filters.OrderingFilter().get_ordering(request, departments, self)
+        # The h-index that is shown is not the one of the view: sort before cutting the page.
+        if albaha and any(term.lstrip('-') == 'avg_h_index' for term in ordering):
+            rows.sort(key=lambda r: float(r['avg_h_index']), reverse='-avg_h_index' in ordering)
+        page = self.paginate_queryset(rows)
+        return response.Response(rows) if page is None else self.get_paginated_response(page)
 
     def retrieve(self, request, *args, **kwargs):
         resp = super().retrieve(request, *args, **kwargs)
         self._active_members_only([resp.data])
         return resp
 
-    @staticmethod
-    def _active_members_only(rows):
-        heads = dept_head_stats()
+    def _active_members_only(self, rows):
+        heads = dept_head_stats(_albaha_only(self.request), self.request.user.tenant_id)
         for r in rows:
             head = heads[r['department_id']]
             r.update(head, avg_h_index=f'{head["avg_h_index"]:.2f}')
@@ -261,14 +264,20 @@ class DepartmentViewSet(viewsets.ReadOnlyModelViewSet):
         ).order_by(
             '-h_index', '-total_papers'
         )
-        page = self.paginate_queryset(qs)
-        rows = [dict(r) for r in ResearcherStatsSerializer(page or qs, many=True).data]
+        albaha = _albaha_only(request)
+        rows = [dict(r) for r in ResearcherStatsSerializer(qs, many=True).data]
         win = _researcher_rows_windowed(
-            list(FOCUS_YEARS), [r['user_id'] for r in rows], _albaha_only(request))
+            list(FOCUS_YEARS), [r['user_id'] for r in rows], albaha)
         for r in rows:
             w = win.get(r['user_id'])
             r.update(w if w else {'total_papers': 0, 'q1_papers': 0, 'total_citations': 0})
-        return self.get_paginated_response(rows) if page else response.Response(rows)
+        if albaha:
+            h_index = official_h_index([r['user_id'] for r in rows], request.user.tenant_id)
+            for r in rows:
+                r['h_index'] = h_index[r['user_id']]
+            sort_rows(rows, ['-h_index', '-total_papers'])
+        page = self.paginate_queryset(rows)
+        return self.get_paginated_response(page) if page else response.Response(rows)
 
 
 class TopPaperViewSet(viewsets.ReadOnlyModelViewSet):
@@ -484,7 +493,7 @@ def overview(request):
     hod_dept_id = _hod_scope_department_id(request)
 
     # avg_h keeps the historical definition (average of dept averages).
-    _dept_avgs = [h['avg_h_index'] for dept_id, h in dept_head_stats().items()
+    _dept_avgs = [h['avg_h_index'] for dept_id, h in dept_head_stats(_albaha_only(request), request.user.tenant_id).items()
                   if not hod_dept_id or dept_id == hod_dept_id]
     dept_agg = {'avg_h': sum(_dept_avgs) / len(_dept_avgs) if _dept_avgs else None}
 

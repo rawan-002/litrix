@@ -10,7 +10,7 @@ from .paper_enrichment import IN_WOS, add_paper_enrichment
 from .serializers import ResearcherStatsSerializer
 from .stats import (
     ACTIVE_USER_SQL, CHART_YEAR_FLOOR, _albaha_only, active_affil_clause,
-    official_researcher_stats, verified_affil_clause,
+    official_researcher_stats, sort_rows, verified_affil_clause,
 )
 
 
@@ -91,9 +91,15 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
         )
 
     def list(self, request, *args, **kwargs):
-        resp = super().list(request, *args, **kwargs)
-        self._official_numbers(resp.data['results'] if isinstance(resp.data, dict) else resp.data)
-        return resp
+        if not _albaha_only(request):
+            return super().list(request, *args, **kwargs)
+        # The official numbers are not in the view: sort by them before cutting the page.
+        members = self.filter_queryset(self.get_queryset())
+        rows = [dict(r) for r in self.get_serializer(members, many=True).data]
+        self._official_numbers(rows)
+        sort_rows(rows, filters.OrderingFilter().get_ordering(request, members, self))
+        page = self.paginate_queryset(rows)
+        return response.Response(rows) if page is None else self.get_paginated_response(page)
 
     def retrieve(self, request, *args, **kwargs):
         resp = super().retrieve(request, *args, **kwargs)
@@ -102,7 +108,8 @@ class ResearcherViewSet(viewsets.ReadOnlyModelViewSet):
 
     def _official_numbers(self, rows):
         if _albaha_only(self.request):
-            numbers = official_researcher_stats([r['user_id'] for r in rows])
+            numbers = official_researcher_stats(
+                [r['user_id'] for r in rows], self.request.user.tenant_id)
             for r in rows:
                 r.update(numbers[r['user_id']])
 

@@ -22,7 +22,9 @@ from rest_framework.permissions import AllowAny
 import academic_rank
 
 from . import kpi_queries
-from .kpi_queries import AFFILIATION_VERIFIED_SQL, CITES_EXPR, NOT_RETRACTED_SQL
+from .kpi_queries import (
+    AFFILIATION_VERIFIED_SQL, H_INDEX_PER_USER_SQL, NOT_RETRACTED_SQL, OFFICIAL_SQL,
+)
 from .network_views import _display_name_expr
 from .paper_enrichment import EXPORT_HEADERS, export_cells, fetch_paper_enrichment
 from .researcher_views import _normalize_interests
@@ -63,9 +65,6 @@ def _resolve_tenant_or_404(tenant_slug):
     return row[0], None
 
 
-# An official paper: confirmed Al-Baha, not retracted, not excluded.
-OFFICIAL_SQL = f'({AFFILIATION_VERIFIED_SQL} AND {NOT_RETRACTED_SQL})'
-
 # A member ("Users" is `u`) with a public profile: active, or the author of an official paper.
 HAS_PROFILE_SQL = f'''({ACTIVE_USER_SQL} OR EXISTS (
     SELECT 1 FROM "Authors" pa JOIN "ResearchPaper" rp ON rp."PaperID" = pa."PaperID"
@@ -75,34 +74,6 @@ HAS_PROFILE_SQL = f'''({ACTIVE_USER_SQL} OR EXISTS (
 # constrained to these so the supervisor sees current output, not the
 # lifetime archive. To add a year later, append here and redeploy.
 DASHBOARD_YEARS = (2025, 2026)
-
-# Compute h-index live from the paper × citations data rather than trust the
-# stale Researcher.H_Index column. Definition: a researcher has h-index h if
-# h of their papers each have >= h citations. We rank papers per author by
-# citations DESC and take MAX(rank) where cites >= rank. Returns ("UserID",
-# h_index); researchers with no attributed papers drop out (COALESCE downstream).
-H_INDEX_PER_USER_SQL = f'''
-    SELECT "UserID", COALESCE(MAX(rnk), 0)::int AS h_index
-    FROM (
-        SELECT
-            a."UserID",
-            {CITES_EXPR} AS cites,
-            ROW_NUMBER() OVER (
-                PARTITION BY a."UserID"
-                ORDER BY {CITES_EXPR} DESC
-            ) AS rnk
-        FROM "Authors" a
-        JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
-        WHERE {OFFICIAL_SQL}
-          AND rp."TenantID" = %s
-    ) ranked
-    WHERE cites >= rnk
-    GROUP BY "UserID"
-'''
-# Every embedding of H_INDEX_PER_USER_SQL adds exactly ONE new %s to its
-# parent query (the TenantID above) -- insert tenant_id into the parent's
-# param list at the matching textual position.
-
 
 # Decorator stack shared by every public endpoint. No throttle here so the
 # dashboard stays snappy — if scraping becomes a problem, add a

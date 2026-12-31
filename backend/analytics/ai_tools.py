@@ -18,7 +18,8 @@ from datetime import date
 from django.db import connection
 
 from .paper_enrichment import IN_WOS
-from .public_views import H_INDEX_PER_USER_SQL, _compute_kpis
+from .kpi_queries import H_INDEX_PER_USER_SQL
+from .public_views import _compute_kpis
 from .stats import ACTIVE_USER_SQL, _cites_expr, _default_focus_years, verified_affil_clause
 
 AAV = verified_affil_clause(True, 'rp')  # AffiliationVerified = TRUE, fixed on for chat

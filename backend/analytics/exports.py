@@ -9,6 +9,7 @@ from django.http import HttpResponse
 from .stats import (
     ACTIVE_USER_SQL, FOCUS_YEARS, _albaha_only,
     _cites_expr, active_affil_clause, verified_affil_clause, _hod_scope_department_id,
+    h_index_source,
 )
 from .network_views import _display_name_expr
 from .paper_enrichment import EXPORT_HEADERS, export_cells, fetch_paper_enrichment
@@ -158,6 +159,7 @@ def export_excel(request):
     AFFIL     = verified_affil_clause(albaha_only, 'rp')
     AFFIL_RP2 = verified_affil_clause(albaha_only, 'rp2')
     AFFIL_RPW = verified_affil_clause(albaha_only, 'rp_w')
+    h_sql, h_params = h_index_source(albaha_only, request.user.tenant_id)
 
     sheets_param = request.query_params.get('sheets', '').strip()
     if sheets_param:
@@ -257,15 +259,15 @@ def export_excel(request):
             if scoped:
                 cur.execute(f'''
                     SELECT ROUND(AVG(hi.h_index)::numeric, 1)
-                    FROM v_researcher_h_index hi
+                    FROM ({h_sql}) hi
                     JOIN "Users" u ON u."UserID" = hi."UserID" AND {ACTIVE_USER_SQL}
                     JOIN "Works_In" w ON w."UserID" = hi."UserID"
                                      AND w."IsCurrentPosition" = TRUE
                     WHERE w."DepartmentID" = %s
-                ''', [hod_dept_id])
+                ''', [*h_params, hod_dept_id])
             else:
-                cur.execute('SELECT ROUND(AVG(hi.h_index)::numeric, 1) FROM v_researcher_h_index hi '
-                            'JOIN "Users" u ON u."UserID" = hi."UserID" AND ' + ACTIVE_USER_SQL)
+                cur.execute(f'SELECT ROUND(AVG(hi.h_index)::numeric, 1) FROM ({h_sql}) hi '
+                            f'JOIN "Users" u ON u."UserID" = hi."UserID" AND {ACTIVE_USER_SQL}', h_params)
             avg_h = cur.fetchone()[0]
 
         # Four cards in a row, each spanning two columns (A-B, C-D, E-F, G-H).
@@ -512,7 +514,7 @@ def export_excel(request):
                 LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
                 LEFT JOIN "Authors" a_w ON a_w."UserID" = u."UserID"
                 LEFT JOIN "ResearchPaper" rp_w ON rp_w."PaperID" = a_w."PaperID"{affil_rpw}
-                LEFT JOIN v_researcher_h_index hi ON hi."UserID" = u."UserID"
+                LEFT JOIN ({h_index}) hi ON hi."UserID" = u."UserID"
                 WHERE u."UserType" = 'Researcher' AND {active}
                 {dept_filter}
                 GROUP BY u."UserID", u."FullName_Ar", d."DepartmentName",
@@ -527,16 +529,18 @@ def export_excel(request):
                 f'COALESCE((rp_w."CitationsByYear"->>%(y{i})s)::int, 0)'
                 for i in range(len(years))
             ]) or '0'
-            researchers_params = {'years': years}
+            researchers_params = {'years': years, 'tenant': request.user.tenant_id}
+            h_named = h_sql.replace('%s', '%(tenant)s')
             researchers_params.update({f'y{i}': str(y) for i, y in enumerate(years)})
             if scoped:
                 researchers_sql = researchers_sql.format(
-                    cite_window=cite_window_expr, affil_rpw=AFFIL_RPW, active=ACTIVE_USER_SQL,
+                    cite_window=cite_window_expr, affil_rpw=AFFIL_RPW, active=ACTIVE_USER_SQL, h_index=h_named,
                     dept_filter='AND w."DepartmentID" = %(dept)s')
                 researchers_params['dept'] = hod_dept_id
             else:
                 researchers_sql = researchers_sql.format(
-                    cite_window=cite_window_expr, affil_rpw=AFFIL_RPW, active=ACTIVE_USER_SQL, dept_filter='')
+                    cite_window=cite_window_expr, affil_rpw=AFFIL_RPW, active=ACTIVE_USER_SQL, h_index=h_named,
+                    dept_filter='')
             cur.execute(researchers_sql, researchers_params)
             for row in cur.fetchall():
                 row = list(row)

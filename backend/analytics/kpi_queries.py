@@ -69,6 +69,38 @@ CITES_EXPR = (
     '0)'
 )
 
+# An official paper: confirmed Al-Baha, not retracted, not excluded.
+OFFICIAL_SQL = f'({AFFILIATION_VERIFIED_SQL} AND {NOT_RETRACTED_SQL})'
+
+# The one definition of the official h-index: the public site, the signed-in pages
+# with the Al-Baha filter, their Excel files and Litrix AI.
+# Compute h-index live from the paper × citations data rather than trust the
+# stale Researcher.H_Index column. Definition: a researcher has h-index h if
+# h of their papers each have >= h citations. We rank papers per author by
+# citations DESC and take MAX(rank) where cites >= rank. Returns ("UserID",
+# h_index); researchers with no attributed papers drop out (COALESCE downstream).
+H_INDEX_PER_USER_SQL = f'''
+    SELECT "UserID", COALESCE(MAX(rnk), 0)::int AS h_index
+    FROM (
+        SELECT
+            a."UserID",
+            {CITES_EXPR} AS cites,
+            ROW_NUMBER() OVER (
+                PARTITION BY a."UserID"
+                ORDER BY {CITES_EXPR} DESC
+            ) AS rnk
+        FROM "Authors" a
+        JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
+        WHERE {OFFICIAL_SQL}
+          AND rp."TenantID" = %s
+    ) ranked
+    WHERE cites >= rnk
+    GROUP BY "UserID"
+'''
+# Every embedding of H_INDEX_PER_USER_SQL adds exactly ONE new %s to its
+# parent query (the TenantID above) -- insert tenant_id into the parent's
+# param list at the matching textual position.
+
 
 class Member(NamedTuple):
     """An active researcher in one current position (two positions, two rows)."""

@@ -5,6 +5,7 @@ citation/affiliation SQL fragments, and the per-department / per-researcher
 windowed aggregates. The views and the Excel export both import from here so
 their numbers can't drift apart.
 """
+from .kpi_queries import H_INDEX_PER_USER_SQL
 from .paper_enrichment import IN_WOS
 
 # A member who is shown on the site and counted as a researcher ("Users" is `u`).
@@ -176,10 +177,30 @@ def active_affil_clause(albaha_only, alias):
     return excluded + f' AND ({alias}."AffiliationVerified" IS DISTINCT FROM FALSE)'
 
 
-def dept_head_stats():
+def h_index_source(albaha_only, tenant_id):
+    """(SQL, params) of the rows "UserID", h_index, to join as `(SQL) hi`: the official
+    h-index with the Al-Baha filter, the one of every paper without it. A member can
+    have no row."""
+    if albaha_only:
+        return H_INDEX_PER_USER_SQL, [tenant_id]
+    return 'SELECT "UserID", h_index FROM v_researcher_h_index', []
+
+
+def sort_rows(rows, ordering):
+    """Sort serialized rows by the numbers they show, for terms like '-h_index'. No
+    value counts as the largest one, as in the database."""
+    for term in reversed(ordering or ()):
+        key = term.lstrip('-')
+        rows.sort(key=lambda r: (r[key] is None, 0 if r[key] is None else r[key]), reverse=term.startswith('-'))
+
+
+def dept_head_stats(albaha_only, tenant_id):
     """{department_id: head counts and h-index of its active researchers}. The same
-    definitions as v_department_stats, which counts inactive members too."""
+    definitions as v_department_stats, which counts inactive members too. With the
+    Al-Baha filter the h-index is the official one, of the departments of the tenant."""
     from django.db import connection
+    h_sql, h_params = h_index_source(albaha_only, tenant_id)
+    tenant = 'WHERE d."TenantID" = %s' if albaha_only else ''
     with connection.cursor() as cur:
         cur.execute(f'''
             SELECT d."DepartmentID" AS department_id,
@@ -194,11 +215,12 @@ def dept_head_stats():
                 FROM "Users" u
                 JOIN "Researcher" r ON r."UserID" = u."UserID"
                 JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
-                LEFT JOIN v_researcher_h_index hi ON hi."UserID" = u."UserID"
+                LEFT JOIN ({h_sql}) hi ON hi."UserID" = u."UserID"
                 WHERE u."UserType" = 'Researcher' AND {ACTIVE_USER_SQL}
             ) m ON m."DepartmentID" = d."DepartmentID"
+            {tenant}
             GROUP BY d."DepartmentID"
-        ''')
+        ''', h_params + ([tenant_id] if albaha_only else []))
         cols = [c[0] for c in cur.description][1:]
         return {row[0]: dict(zip(cols, row[1:])) for row in cur.fetchall()}
 
@@ -287,10 +309,20 @@ def _dept_cards_windowed(years, albaha_only=False):
     return out
 
 
-def official_researcher_stats(user_ids):
-    """{user_id: the paper numbers of v_researcher_stats over official papers only}.
-    The view counts every paper of the member. h_index is not here."""
+def official_h_index(user_ids, tenant_id):
+    """{user_id: official h-index}, 0 for a member without one."""
     from django.db import connection
+    with connection.cursor() as cur:
+        cur.execute(f'SELECT "UserID", h_index FROM ({H_INDEX_PER_USER_SQL}) hi WHERE "UserID" = ANY(%s)',
+                    [tenant_id, list(user_ids)])
+        return {**dict.fromkeys(user_ids, 0), **dict(cur.fetchall())}
+
+
+def official_researcher_stats(user_ids, tenant_id):
+    """{user_id: the numbers of v_researcher_stats over official papers only}. The view
+    counts every paper of the member."""
+    from django.db import connection
+    h_index = official_h_index(user_ids, tenant_id)
     with connection.cursor() as cur:
         cur.execute(f'''
             SELECT u.id,
@@ -315,7 +347,7 @@ def official_researcher_stats(user_ids):
             GROUP BY u.id
         ''', [list(user_ids)])
         cols = [c[0] for c in cur.description][1:]
-        return {row[0]: dict(zip(cols, row[1:])) for row in cur.fetchall()}
+        return {row[0]: {**dict(zip(cols, row[1:])), 'h_index': h_index[row[0]]} for row in cur.fetchall()}
 
 
 def _researcher_rows_windowed(years, user_ids, albaha_only=False):
