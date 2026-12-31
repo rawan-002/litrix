@@ -24,10 +24,16 @@ total, so a Scholar-only result becomes {"<PubYear>": total}, flagged
 "Researcher"."CitationsByYear" — that author-level graph is the single source
 of truth for dashboard totals (see CLAUDE.md).
 
+A citation count is never lowered: a result below the stored total changes
+nothing on that paper. The old values of every written paper are kept in the
+JSON audit, and during the run in a .partial.jsonl file beside it, so --undo
+also works after a run that stopped in the middle.
+
     python citations/refresh_hybrid.py --dry-run --user 106
     python citations/refresh_hybrid.py --apply --user 106 --limit 3 --serp-budget 2
     python citations/refresh_hybrid.py --apply --serp-budget 50
     python citations/refresh_hybrid.py --apply --all --no-serp
+    python citations/refresh_hybrid.py --undo data/citation_audit/refresh_hybrid_<time>.json
 """
 
 import os
@@ -37,6 +43,7 @@ import csv
 import json
 import time
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -63,6 +70,15 @@ CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "noreply@example.com")
 OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY")
 AUDIT_DIR = PROJECT_ROOT / "data" / "citation_audit"
 
+# In the audit: the key or column did not exist (a stored JSON null is null).
+MISSING = "was missing"
+LOWER = "no (lower than current)"
+
+# The number the dashboard shows.
+TOTAL_SQL = '''COALESCE(
+                   (rp."RawData_Log"->'cited_by'->>'value')::int,
+                   (rp."RawData_Log"->>'cited_by_count')::int,
+                   0)'''
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from litrix_db import db
@@ -113,8 +129,16 @@ def to_year_dict(counts_by_year):
     }
 
 
+def openalex_counts(work):
+    """(total, year_dict) of one OpenAlex work. The total is cited_by_count:
+    counts_by_year covers recent years only, so its sum can be too low. The
+    total is None when OpenAlex sent none."""
+    total = work.get("cited_by_count")
+    return (None if total is None else int(total)), to_year_dict(work.get("counts_by_year"))
+
+
 def openalex_fetch_one(paper_row, oa_client, strict=False):
-    """Returns (pid, year_dict|None, method). DOI lookup first (deterministic,
+    """Returns (pid, year_dict|None, method, total|None). DOI lookup first (deterministic,
     trusted even in strict mode, and free), else a title search (paid, capped
     by oa_client's search budget).
 
@@ -130,24 +154,25 @@ def openalex_fetch_one(paper_row, oa_client, strict=False):
     if doi:
         oa = oa_client.lookup_by_doi(doi)
         if oa:
-            cby = to_year_dict(oa.get("counts_by_year") or [])
-            return (pid, cby, 'doi') if cby else (pid, {}, 'doi_empty')
+            total, cby = openalex_counts(oa)
+            if total is not None:
+                return (pid, cby, 'doi' if total else 'doi_empty', total)
 
     n_target = normalize_title(title)
     if len(n_target) < 15:
-        return (pid, None, 'title_too_short')
+        return (pid, None, 'title_too_short', None)
     lastnames = extract_lastnames(authors_str)
     if strict and not lastnames:
         # No author lastnames to verify a title-only match against — too
         # risky to accept in strict mode; leave unresolved rather than guess.
-        return (pid, None, 'strict_no_lastnames')
+        return (pid, None, 'strict_no_lastnames', None)
 
     if oa_client.search_budget is not None and oa_client.searches_used >= oa_client.search_budget:
-        return (pid, None, 'openalex_budget_exhausted')
+        return (pid, None, 'openalex_budget_exhausted', None)
 
     data = oa_client.search_by_title(title, per_page=8 if strict else 5)
     if not data:
-        return (pid, None, 'no_match')
+        return (pid, None, 'no_match', None)
 
     for w in (data.get("results") or []):
         if normalize_title(w.get("title") or "") != n_target:
@@ -158,11 +183,13 @@ def openalex_fetch_one(paper_row, oa_client, strict=False):
             w_year = w.get("publication_year")
             if w_year and abs(int(w_year) - int(pub_year)) > 1:
                 continue
-        cby = to_year_dict(w.get("counts_by_year") or [])
+        total, cby = openalex_counts(w)
+        if total is None:
+            continue
         method = 'title_strict' if strict else 'title'
-        return (pid, cby, method) if cby else (pid, {}, method + '_empty')
+        return (pid, cby, method if total else method + '_empty', total)
 
-    return (pid, None, 'no_match')
+    return (pid, None, 'no_match', None)
 
 
 def serp_scholar_search(title, retries=5):
@@ -199,6 +226,136 @@ def serp_best_match(title, results):
             cited = (res.get("inline_links", {}) or {}).get("cited_by", {}).get("total")
             best = (cited, cand, score)
     return best
+
+
+def read_current(cur, pid):
+    """(total, old values for the audit) of one paper, locked until the end of
+    the transaction, or None when the paper is gone."""
+    cur.execute(f'''
+        SELECT {TOTAL_SQL},
+               rp."CitationsByYear" IS NOT NULL, rp."CitationsByYear",
+               COALESCE(jsonb_typeof(rp."RawData_Log"->'cited_by') = 'object'
+                        AND rp."RawData_Log"->'cited_by' ? 'value', FALSE),
+               rp."RawData_Log"->'cited_by'->'value',
+               COALESCE(rp."RawData_Log" ? 'cited_by_count', FALSE), rp."RawData_Log"->'cited_by_count',
+               rp."RawData_Log" IS NOT NULL
+        FROM "ResearchPaper" rp WHERE rp."PaperID" = %s FOR UPDATE
+    ''', (pid,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    total, has_years, years, has_value, value, has_count, count, has_log = row
+    old = {"CitationsByYear": years if has_years else MISSING,
+           "cited_by.value": value if has_value else MISSING,
+           "cited_by_count": count if has_count else MISSING}
+    if not has_log:
+        old["RawData_Log"] = MISSING
+    return total, old
+
+
+def restore_paper(cur, pid, old):
+    """Put back what read_current() returned. Nothing else in RawData_Log changes."""
+    def put(expr, path, value):
+        if value == MISSING:
+            return f"({expr} #- '{path}')", []
+        return f"jsonb_set({expr}, '{path}', %s)", [Json(value)]
+
+    log, params = put('''COALESCE("RawData_Log", '{}'::jsonb)''', '{cited_by_count}', old["cited_by_count"])
+    with_value, more = put('log', '{cited_by,value}', old["cited_by.value"])
+    result = f"CASE WHEN jsonb_typeof(log->'cited_by') = 'object' THEN {with_value} ELSE log END"
+    if old.get("RawData_Log") == MISSING:
+        result = f"NULLIF({result}, '{{}}'::jsonb)"
+    years = old["CitationsByYear"]
+    cur.execute(f'''
+        UPDATE "ResearchPaper" rp SET "CitationsByYear" = %s, "RawData_Log" = {result}
+        FROM (SELECT "PaperID", {log} AS log FROM "ResearchPaper" WHERE "PaperID" = %s) x
+        WHERE rp."PaperID" = x."PaperID"
+    ''', [None if years == MISSING else Json(years), *more, *params, pid])
+
+
+class UndoLog:
+    """The old values of the papers a run writes, one JSON line per paper. Each
+    line is on disk before its paper is committed."""
+
+    def __init__(self, path, args):
+        self.path, self.entries = path, {}
+        self._file = open(path, "x", encoding="utf-8", newline="\n")
+        self._line({"args": args})
+
+    def _line(self, data):
+        self._file.write(json.dumps(data, ensure_ascii=False, default=str) + "\n")
+        self._file.flush()
+        os.fsync(self._file.fileno())
+
+    def add(self, entry):
+        self._line(entry)
+        self.entries[entry["paper_id"]] = entry
+
+    def close(self):
+        self._file.close()
+
+
+def save_json(path, data):
+    """Complete or not at all: a crash never leaves half a file under this name."""
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, default=str)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_undo_entries(path):
+    """({PaperID: entry}, args of that run) from a JSON audit or a .partial.jsonl."""
+    text = Path(path).read_text(encoding="utf-8")
+    if Path(path).suffix != ".jsonl":
+        data = json.loads(text)
+        if not isinstance(data, dict) or "undo" not in data:
+            sys.exit(f"ERROR: {path} holds no old values (it is from an older version of this script).")
+        return {e["paper_id"]: e for e in data["undo"]}, data["args"]
+    entries, args = {}, {}
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        try:
+            data = json.loads(line)
+        except ValueError:
+            if i == len(lines) - 1:
+                break           # cut off by the crash; its paper was not committed
+            raise
+        if "paper_id" in data:
+            entries[data["paper_id"]] = data
+        else:
+            args = data["args"]
+    return entries, args
+
+
+def run_undo(path):
+    """All or nothing: one transaction."""
+    entries, args = load_undo_entries(path)
+    conn = db()
+    try:
+        print(f"Connected to: {conn.info.host}")
+        print(f"Mode: UNDO | {path} | {len(entries)} papers")
+        restored, skipped = 0, []
+        with conn.cursor() as cur:
+            for pid, entry in sorted(entries.items()):
+                current = read_current(cur, pid)
+                if current is None:
+                    skipped.append((pid, "the paper no longer exists"))
+                elif current[0] != entry["new_total"]:
+                    skipped.append((pid, f"the total is now {current[0]}, this run wrote {entry['new_total']}"))
+                else:
+                    restore_paper(cur, pid, entry["old"])
+                    restored += 1
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"  Restored : {restored}")
+    print(f"  Skipped  : {len(skipped)}")
+    for pid, why in skipped:
+        print(f"    paper {pid}: {why}")
+    if args.get("write_citations_table") and restored:
+        print('  [warn] that run also wrote "Citations" and "CitationsHistory"; those two tables were not changed back.')
 
 
 def write_paper(cur, pid, year_dict, total, write_citations_table):
@@ -276,10 +433,7 @@ def select_papers(cur, user_id, only_missing, limit, years=None):
         SELECT DISTINCT rp."PaperID", rp."DOI", rp."Title",
                rp."RawData_Log"->>'authors',
                rp."PubYear",
-               COALESCE(
-                   (rp."RawData_Log"->'cited_by'->>'value')::int,
-                   (rp."RawData_Log"->>'cited_by_count')::int,
-                   0) AS old_total,
+               {TOTAL_SQL} AS old_total,
                (rp."CitationsByYear" IS NOT NULL
                 AND rp."CitationsByYear"::text <> '{{}}') AS has_year_dict,
                rp."Source"
@@ -304,6 +458,10 @@ def main():
                            "unless --serp-budget is passed explicitly.")
     mode.add_argument("--apply", action="store_true",
                       help="Fetch and write CitationsByYear + RawData_Log totals.")
+    mode.add_argument("--undo", metavar="AUDIT_JSON", default=None,
+                      help="Restore the old values kept in this audit (.json, or the "
+                           ".partial.jsonl of a run that stopped early), only for papers "
+                           "whose total is still the one that run wrote.")
     ap.add_argument("--user", type=int, default=None, help="Scope to one researcher (UserID).")
     ap.add_argument("--year", type=str, default=None,
                     help="Restrict to PubYear(s), comma-separated (e.g. 2025,2026).")
@@ -334,6 +492,8 @@ def main():
                          "SerpAPI; non-Scholar papers are left unresolved (no OpenAlex "
                          "cross-check available, so strict mode has nothing to run).")
     args = ap.parse_args()
+    if args.undo is not None:
+        return run_undo(args.undo)
 
     serp_budget = args.serp_budget
     if serp_budget is None:
@@ -385,13 +545,13 @@ def main():
 
     residuals = []              # pids eligible for Stage 2 (Scholar-sourced only)
     strict_unresolved = []      # non-Scholar pids OpenAlex couldn't resolve — left as-is
-    oa_results = {}              # pid -> (year_dict, method)
+    oa_results = {}              # pid -> (year_dict, method, total)
 
     if args.skip_openalex:
         print("=== Stage 1: OpenAlex SKIPPED (--skip-openalex) ===")
         for p in papers:
             pid, source = p[0], p[7]
-            oa_results[pid] = (None, 'skipped_openalex')
+            oa_results[pid] = (None, 'skipped_openalex', None)
             if source == 'Scholar':
                 residuals.append(pid)
             else:
@@ -407,11 +567,11 @@ def main():
             for fut in as_completed(futures):
                 pid_fallback = futures[fut]
                 try:
-                    pid, cby, method = fut.result()
+                    pid, cby, method, total = fut.result()
                 except Exception:
-                    pid, cby, method = pid_fallback, None, 'error'
-                oa_results[pid] = (cby, method)
-                if not cby:
+                    pid, cby, method, total = pid_fallback, None, 'error', None
+                oa_results[pid] = (cby, method, total)
+                if not total:
                     if meta[pid]["source"] == 'Scholar':
                         residuals.append(pid)
                     else:
@@ -476,17 +636,44 @@ def main():
             time.sleep(1.0)
         print()
 
+    AUDIT_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    audit_path = AUDIT_DIR / f"refresh_hybrid_{ts}.json"
+    undo_log = None
+    if args.apply:
+        undo_log = UndoLog(audit_path.with_suffix(".partial.jsonl"), vars(args))
+        print(f"Old values are saved during the run in {undo_log.path}\n"
+              f"(if this run stops early: --undo that file)\n", flush=True)
+
     def commit_write(pid, year_dict, total, write_citations_table):
-        # One retry with a fresh connection — a dropped connection here would
-        # otherwise silently discard an entire batch of already-paid-for
-        # SerpAPI/OpenAlex results.
+        """(result, stored total before): 'raised', 'same', 'lower' (nothing
+        written), 'gone' or 'failed'. Compared with the total of this moment, not
+        of the start of the run. One retry with a fresh connection — a dropped
+        connection here would otherwise silently discard an entire batch of
+        already-paid-for SerpAPI/OpenAlex results."""
         nonlocal conn, cur
+        sent = None             # the entry whose commit was sent
         for attempt in range(2):
             try:
+                current = read_current(cur, pid)
+                if current is None:
+                    conn.rollback()
+                    return 'gone', 0
+                old_total, old = current
+                if sent and old_total == total:
+                    # The first commit may have arrived although its answer did
+                    # not; then these are already the new values.
+                    old_total, old = sent["old_total"], sent["old"]
+                if total < old_total:
+                    conn.rollback()
+                    return 'lower', old_total
+                entry = {"paper_id": pid, "old_total": old_total, "new_total": total, "old": old}
+                undo_log.add(entry)
                 write_paper(cur, pid, year_dict, total, write_citations_table)
+                sent = entry
                 conn.commit()
-                return True
-            except psycopg2.OperationalError as e:
+                return ('raised' if total > old_total else 'same'), old_total
+            except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
                 print(f"     [warn] DB connection dropped writing paper {pid}, "
                       f"reconnecting (attempt {attempt + 1}/2): {e}")
                 try:
@@ -495,15 +682,29 @@ def main():
                     pass
                 conn = db()
                 cur = conn.cursor()
-        print(f"     [error] paper {pid} not written after retry — will still be "
-              f"'missing' next run")
-        return False
+        print(f"     [error] paper {pid} not written after retry — run the refresh again")
+        return 'failed', meta[pid]["old_total"]
+
+    def settle(row, year_dict, total):
+        """Write one accepted result, or in a dry run only compare it."""
+        nonlocal n_written
+        old_total = row["old_total"]
+        if args.apply:
+            result, old_total = commit_write(row["paper_id"], year_dict, total, args.write_citations_table)
+            n_written += result in ('raised', 'same')
+        else:
+            result = 'lower' if total < old_total else 'raised' if total > old_total else 'same'
+        row.update(old_total=old_total, new_total=total, delta=total - old_total, result=result,
+                   accepted={'lower': LOWER, 'gone': 'no (paper is gone)',
+                             'failed': 'no (not written)'}.get(result, 'yes'))
+        if result not in ('raised', 'same'):
+            row["year_dict_source"] = "unchanged"
 
     n_written = 0
     for p in papers:
         pid = p[0]
         m = meta[pid]
-        cby, oa_method = oa_results.get(pid, (None, 'error'))
+        cby, oa_method, oa_total = oa_results.get(pid, (None, 'error', None))
         row = {
             "paper_id": pid, "doi": m["doi"] or "",
             "title": (m["title"] or "")[:80],
@@ -511,17 +712,21 @@ def main():
             "old_total": m["old_total"], "new_total": m["old_total"], "delta": 0,
             "score": "", "matched_title": "",
             "year_dict_source": "unchanged", "accepted": "no",
+            "result": "not_found",
         }
+        if oa_total == 0:
+            # OpenAlex knows the paper and counts nothing: nothing to write.
+            row["result"] = 'lower' if m["old_total"] else 'same'
+            if m["old_total"]:
+                row.update(new_total=0, delta=-m["old_total"], accepted=LOWER)
 
-        if cby:
-            total = sum(cby.values())
+        if oa_total:
+            # No recent citations: keep the stored years.
             row.update(stage="openalex", status=oa_method,
-                       new_total=total, delta=total - m["old_total"],
-                       year_dict_source="openalex", accepted="yes")
+                       year_dict_source="openalex" if cby else "unchanged")
             if oa_method == 'doi': stats["oa_doi"] += 1
             else: stats["oa_title"] += 1
-            if args.apply and commit_write(pid, cby, total, args.write_citations_table):
-                n_written += 1
+            settle(row, cby or None, oa_total)
 
         elif pid in serp_results:
             total, matched, score, status = serp_results[pid]
@@ -529,7 +734,6 @@ def main():
                        score=round(score, 3), matched_title=(matched or "")[:80])
             if status == "OK":
                 stats["serp_ok"] += 1
-                row.update(new_total=total, delta=total - m["old_total"], accepted="yes")
                 # Scholar gives a total only, so keep any existing per-year
                 # dict and synthesize {"PubYear": total} only when none exists.
                 if m["has_year_dict"]:
@@ -541,11 +745,7 @@ def main():
                 else:
                     year_dict = None
                     row["year_dict_source"] = "none"
-                if args.apply and total >= m["old_total"]:
-                    if commit_write(pid, year_dict, total, args.write_citations_table):
-                        n_written += 1
-                elif args.apply:
-                    row["accepted"] = "no (lower than current)"
+                settle(row, year_dict, total)
             else:
                 stats["serp_flagged"] += 1
         else:
@@ -560,20 +760,31 @@ def main():
 
         report_rows.append(row)
 
-    AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    report_path = Path(args.report) if args.report else AUDIT_DIR / f"refresh_hybrid_{ts}.csv"
+    results = Counter(r["result"] for r in report_rows)
+    totals = {
+        "raised": results["raised"], "same": results["same"], "kept_lower": results["lower"],
+        "not_found": results["not_found"] + results["gone"], "not_written": results["failed"],
+        "citations_before": sum(r["old_total"] for r in report_rows),
+        "citations_after": sum(r["new_total"] if r["result"] == "raised" else r["old_total"]
+                               for r in report_rows),
+    }
+
+    # The audit first: it holds the old values. The partial file goes only once
+    # they are safe in it.
+    save_json(audit_path, {"args": vars(args), "stats": stats, "totals": totals, "written": n_written,
+                           "rows": report_rows, "undo": list(undo_log.entries.values()) if undo_log else []})
+    if undo_log:
+        undo_log.close()
+        try:
+            undo_log.path.unlink()
+        except OSError as e:        # a synced folder can hold the file for a moment
+            print(f"  [warn] could not delete {undo_log.path}, it is no longer needed: {e}")
+
+    report_path = Path(args.report) if args.report else audit_path.with_suffix(".csv")
     with open(report_path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=list(report_rows[0].keys()))
         w.writeheader()
         w.writerows(report_rows)
-
-    audit_path = AUDIT_DIR / f"refresh_hybrid_{ts}.json"
-    audit_path.write_text(
-        json.dumps({"args": vars(args), "stats": stats, "written": n_written,
-                    "rows": report_rows}, ensure_ascii=False, indent=2, default=str),
-        encoding="utf-8",
-    )
 
     print("=" * 70)
     print(f"  OpenAlex via DOI      : {stats['oa_doi']}  (free, uncapped)")
@@ -590,6 +801,14 @@ def main():
     print(f"  Unresolved (Scholar)  : {stats['unresolved']}")
     print(f"  Unresolved (strict, non-Scholar, no SerpAPI attempted): {stats['strict_unresolved']}")
     print(f"  DB rows written       : {n_written}{'' if args.apply else '  (dry-run)'}")
+    print(f"\n  Raised                : {totals['raised']}")
+    print(f"  Same                  : {totals['same']}")
+    print(f"  Kept (result is lower): {totals['kept_lower']}")
+    print(f"  Not found             : {totals['not_found']}")
+    if totals["not_written"]:
+        print(f"  Not written (DB error): {totals['not_written']}")
+    print(f"  Citations before      : {totals['citations_before']}")
+    print(f"  Citations after       : {totals['citations_after']}{'' if args.apply else '  (dry-run)'}")
     print(f"\n  CSV report : {report_path}")
     print(f"  JSON audit : {audit_path}")
 
