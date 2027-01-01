@@ -1,5 +1,5 @@
-"""citations/refresh_hybrid.py: a citation count is never lowered, and every
-write can be undone.
+"""citations/refresh_hybrid.py: a citation count is never lowered, a paper never
+gets the count of a different paper, and every write can be undone.
 
 Real rows in the local test database, invented data, no network: OpenAlex and
 SerpAPI are replaced, and .env is never read.
@@ -36,9 +36,54 @@ USER, P1 = 9907001, 9907101
 OLD_YEARS = {'2020': 4, '2021': 6}
 
 
-def work(total, years=None):
+def work(total, years=None, **more):
+    """An OpenAlex work. paper() gives it the stored title unless it has one."""
     return {'cited_by_count': total,
-            'counts_by_year': [{'year': int(y), 'cited_by_count': n} for y, n in (years or {}).items()]}
+            'counts_by_year': [{'year': int(y), 'cited_by_count': n} for y, n in (years or {}).items()], **more}
+
+
+def found_work(title, total, authors=('Sami Harbiqui',), year=2019, doi=None):
+    """A work as the title search returns it."""
+    return work(total, {'2025': total}, title=title, publication_year=year, doi=doi,
+                authorships=[{'author': {'display_name': a}} for a in authors])
+
+
+def scholar_result(title, total, summary='S Harbiqui - Journal of Invented Work, 2019 - example.org', **info):
+    """A SerpAPI organic result."""
+    return {'title': title, 'publication_info': {'summary': summary, **info},
+            'inline_links': {} if total is None else {'cited_by': {'total': total}}}
+
+
+class TitlesMatchTest(unittest.TestCase):
+
+    DIFFERENT = [
+        ('Data Migration in Graph-oriented Databases.', 'Graph Matching in Graph-Oriented Databases'),
+        ('Intrusion Detection System for Internet of Things with Deep Learning',
+         'Intrusion Detection System for Industrial Internet of Things Based on Deep Learning'),
+        ('Cooperative game theory-based approach for energy-aware job scheduling in cloud',
+         'Cooperative game theoretic approach for job scheduling in cloud computing'),
+        ('Harnessing Machine Learning for Arabic COVID-19 Omicron News Classification',
+         'Machine Learning for Arabic Text Classification: A Comparative Study'),
+        ('Blockchain Technology for Beginners', 'Blockchain Technology'),
+        ('', ''), (None, 'WSCCT'), ('WSCCT', None), ('...', '...'), (': a tool', ': b tool for sand'),
+    ]
+    SAME = [
+        ('WSCCT', 'WSCCT: a tool for WS-BPEL compositions conformance testing'),
+        ('Enhancing IoT Security in 5G Networks',
+         'Enhancing IoT Security in 5G Networks: Mitigating DDoS Attacks With Deep Learning'),
+        ("Research Article Optimization of Students' Performance Prediction through an Iterative Model",
+         "Optimization of Students' Performance Prediction through an Iterative Model"),
+        ('Hybrid deep-learning model to detect botnet attacks over internet of things environments',
+         'RETRACTED ARTICLE: Hybrid deep-learning model to detect botnet attacks over internet of things environments'),
+        ('\uff37\uff33\uff23\uff23\uff34\uff1a a tool', 'wscct'),       # full-width letters and colon
+    ]
+
+    def test_pairs(self):
+        for want, pairs in ((False, self.DIFFERENT), (True, self.SAME)):
+            for a, b in pairs:
+                with self.subTest(a=a, b=b):
+                    self.assertIs(rh.titles_match(a, b), want)
+                    self.assertIs(rh.titles_match(b, a), want)
 
 
 class RefreshTest(unittest.TestCase):
@@ -56,6 +101,9 @@ class RefreshTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.audits = Path(folder.name)
         self.works = {}
+        self.count = 0
+        self.search_results = []        # what the OpenAlex title search answers
+        self.searched, self.serp_searched = [], []
 
     def clean(self):
         self.cur.execute('DELETE FROM "Authors" WHERE "UserID" = %s', (USER,))
@@ -63,14 +111,16 @@ class RefreshTest(unittest.TestCase):
             self.cur.execute(f'DELETE FROM "{table}" WHERE "PaperID" BETWEEN %s AND %s', (P1, P1 + 50))
         self.cur.execute('DELETE FROM "Users" WHERE "UserID" = %s', (USER,))
 
-    def paper(self, log, found, years=OLD_YEARS, source='ORCID', year=2019):
+    def paper(self, log, found, years=OLD_YEARS, source='ORCID', year=2019, title=None, has_doi=True):
         """A stored paper and what OpenAlex answers for its DOI."""
-        pid = P1 + len(self.works)
-        doi = f'10.9999/invented.{pid}'
-        self.works[doi] = found
+        pid = P1 + self.count
+        self.count += 1
+        doi = f'10.9999/invented.{pid}' if has_doi else None
+        title = title or f'An invented paper with a long title {pid}'
+        self.works[doi] = found and {'title': title, **found}
         self.cur.execute('INSERT INTO "ResearchPaper" ("PaperID", "Title", "DOI", "PubYear", "Source", "RawData_Log", '
                          '"CitationsByYear") VALUES (%s, %s, %s, %s, %s, %s, %s)',
-                         (pid, f'An invented paper with a long title {pid}', doi, year, source,
+                         (pid, title, doi, year, source,
                           None if log is None else Json(log), None if years is None else Json(years)))
         self.cur.execute('INSERT INTO "Authors" ("PaperID", "UserID", "AuthorOrder") VALUES (%s, %s, 1)', (pid, USER))
         return pid
@@ -85,13 +135,18 @@ class RefreshTest(unittest.TestCase):
         return self.cur.fetchall()
 
     def script(self, *args, scholar=None):
-        """Run the script's own main(). `scholar`: {title: total} of the SerpAPI search."""
+        """Run the script's own main(). `scholar`: {title: total, or a list of results} of the SerpAPI search."""
         def by_doi(client, doi):
             return self.works.get(doi)
 
+        def search(client, url, params=None, retries=5):
+            self.searched.append(params['search'])
+            return {'results': self.search_results}
+
         def by_title(title, retries=5):
-            total = (scholar or {}).get(title)
-            return [] if total is None else [{'title': title, 'inline_links': {'cited_by': {'total': total}}}]
+            self.serp_searched.append(title)
+            found = (scholar or {}).get(title)
+            return found if isinstance(found, list) else [] if found is None else [scholar_result(title, found)]
 
         def connect():
             opened.append(psycopg2.connect(DSN))
@@ -102,7 +157,7 @@ class RefreshTest(unittest.TestCase):
                 mock.patch.object(rh, 'AUDIT_DIR', self.audits), mock.patch.object(rh, 'SERP_KEY', 'not-a-key'), \
                 mock.patch.object(rh, 'db', connect), \
                 mock.patch.object(rh.OpenAlexClient, 'lookup_by_doi', by_doi), \
-                mock.patch.object(rh.OpenAlexClient, '_get', return_value=None), \
+                mock.patch.object(rh.OpenAlexClient, '_get', search), \
                 mock.patch('httpx.Client.get', side_effect=AssertionError('network')), \
                 mock.patch.object(rh, 'serp_scholar_search', by_title), mock.patch.object(rh.time, 'sleep'), \
                 redirect_stdout(out):
@@ -175,29 +230,28 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((self.rows(audit)[pid]['old_total'], audit['totals']['kept_lower']), (20, 1))
 
     def test_scholar_results_follow_the_same_rule(self):
-        low = self.paper({'cited_by': {'value': 10}}, None, source='Scholar')
-        high = self.paper({'cited_by': {'value': 10}}, None, source='Scholar')
+        log = {'cited_by': {'value': 10}, 'authors': 'S Harbiqui'}
+        low = self.paper(log, None, source='Scholar')
+        high = self.paper(log, None, source='Scholar')
         titles = {f'An invented paper with a long title {low}': 9, f'An invented paper with a long title {high}': 15}
         dry, _ = self.refresh('--serp-budget', '5', mode='--dry-run', scholar=titles)
         audit, _ = self.refresh('--serp-budget', '5', scholar=titles)
-        self.assertEqual(self.stored(low), (OLD_YEARS, {'cited_by': {'value': 10}}))
-        self.assertEqual(self.stored(high)[1], {'cited_by': {'value': 15}, 'cited_by_count': 15})
+        self.assertEqual(self.stored(low), (OLD_YEARS, log))
+        self.assertEqual(self.stored(high)[1], {**log, 'cited_by': {'value': 15}, 'cited_by_count': 15})
         self.assertEqual(self.rows(audit)[low]['accepted'], 'no (lower than current)')
         self.assertEqual(dry['totals'], audit['totals'])
 
-    def test_the_refresh_citations_button(self):
-        """The arguments the button builds, given to the script itself."""
+    def press_the_button(self, **body):
+        """Run the script with the arguments the button builds from this body."""
         import django
         django.setup()
         from django.db import connection, transaction
         from rest_framework.test import APIRequestFactory, force_authenticate
         from accounts import sync_views
-        low = self.paper({'cited_by': {'value': 50}}, work(12, {'2024': 12}), source='Scholar')
-        high = self.paper({'cited_by_count': 1}, work(4, {'2024': 4}))
         self.cur.execute('SELECT min("TenantID") FROM "Users"')
         user = mock.Mock(is_authenticated=True, tenant_id=self.cur.fetchone()[0], user_id=USER)
         user.has_litrix_perm.return_value = True
-        request = APIRequestFactory().post('/', {'scope': 'all', 'user_id': USER}, format='json')
+        request = APIRequestFactory().post('/', {'user_id': USER, **body}, format='json')
         force_authenticate(request, user)
         self.addCleanup(connection.close)
         with transaction.atomic(), mock.patch.object(sync_views.threading, 'Thread') as thread:
@@ -208,9 +262,190 @@ class RefreshTest(unittest.TestCase):
             thread.call_args.kwargs['target'](job_id, args)
         (_, path, args, _), = run.call_args.args[1]
         self.assertEqual(Path(path).resolve(), Path(rh.__file__).resolve())
-        self.script(*args)
+        return self.script(*args)
+
+    def test_the_refresh_citations_button(self):
+        low = self.paper({'cited_by': {'value': 50}}, work(12, {'2024': 12}), source='Scholar')
+        high = self.paper({'cited_by_count': 1}, work(4, {'2024': 4}))
+        self.press_the_button(scope='all')
         self.assertEqual(self.stored(low), (OLD_YEARS, {'cited_by': {'value': 50}}))
         self.assertEqual(self.stored(high)[1], {'cited_by_count': 4})
+
+    def test_the_button_pays_for_nothing_by_default(self):
+        log = {'cited_by_count': 1, 'authors': 'S Harbiqui'}
+        for source in ('Scholar', 'ORCID'):
+            self.paper(log, None, years=None, source=source, has_doi=False)
+            self.paper(log, None, years=None, source=source)
+        before = self.everything()
+        out = self.press_the_button()
+        self.assertIn('Found 4 papers', out)
+        self.assertEqual((self.searched, self.serp_searched, self.everything()), ([], [], before))
+        self.assertNotIn('exhausted', out)
+        self.assertNotIn('warn', out)
+        self.assertIn('title search: OFF', out)
+        self.press_the_button(openalex_search_budget=3)
+        self.assertEqual(len(self.searched), 3)
+
+    # -- the right paper --------------------------------------------------
+
+    PAID = ('--openalex-search-budget', '9', '--serp-budget', '9')
+
+    def test_a_doi_with_another_title_stops_there(self):
+        log = {'cited_by_count': 2, 'authors': 'S Harbiqui'}
+        other = 'Something else entirely about sand'
+        pids, scholar = [], {}
+        for source in ('Scholar', 'ORCID', 'Manual'):
+            for total in (900, 0, None):
+                pids.append(self.paper(log, work(total, title=other), source=source))
+        untitled = self.paper(log, work(900, title=None), source='Scholar')
+        for pid in (*pids, untitled):       # both searches would find the right paper
+            title = f'An invented paper with a long title {pid}'
+            self.search_results.append(found_work(title, 50))
+            scholar[title] = 50
+        before = self.everything()
+        dry, dry_out = self.refresh(*self.PAID, mode='--dry-run', scholar=scholar)
+        audit, out = self.refresh(*self.PAID, scholar=scholar)
+        self.assertEqual((self.everything(), self.searched, self.serp_searched), (before, [], []))
+        for pid in pids:
+            row = self.rows(audit)[pid]
+            self.assertEqual((row['status'], row['result'], row['accepted'], row['matched_title']),
+                             ('doi_title_differs', 'not_found', 'no', other))
+        self.assertEqual(self.rows(audit)[untitled]['status'], 'doi_title_differs')
+        self.assertEqual((audit['totals']['not_found'], dry['totals'], dry['rows']), (10, audit['totals'], audit['rows']))
+        for text in (out, dry_out):
+            self.assertIn('DOI title differs     : 10', text)
+            self.assertIn(f'paper {pids[0]}: An invented paper with a long title {pids[0]}\n', text)
+            self.assertIn(f'found: {other}\n', text)
+        # The button keeps the last 1500 characters only: the summary must fit.
+        self.assertIn('DOI title differs     : 10', out[-1500:])
+
+    def test_a_doi_with_the_same_title_is_used(self):
+        pid = self.paper({'cited_by_count': 2}, work(9, {'2025': 9}, title='WSCCT: a tool for testing'), title='WSCCT')
+        audit, out = self.refresh()
+        self.assertEqual(self.stored(pid)[1], {'cited_by_count': 9})
+        self.assertEqual(self.rows(audit)[pid]['matched_title'], 'WSCCT: a tool for testing')
+        self.assertIn('DOI title differs     : 0', out)
+
+    def test_latent_dirichlet_allocation(self):
+        title = 'Latent dirichlet allocation'
+        self.search_results = [found_work(title, 46256, ('David M. Blei', 'Andrew Y. Ng', 'Michael I. Jordan'), 2003)]
+        scholar = {title: [scholar_result(title, 46256, 'DM Blei, AY Ng, MI Jordan - Journal of machine Learning '
+                                                        'research, 2003 - jmlr.org')]}
+        openalex, serp = ('--openalex-search-budget', '9'), ('--serp-budget', '9')
+        for why, authors, year in (('no authors stored', None, 2003), ('other authors', 'S Harbiqui', 2003),
+                                   ('another year', 'DM Blei, AY Ng, MI Jordan', 2019),
+                                   ('the real one', 'DM Blei, AY Ng, MI Jordan', 2003)):
+            for args in (openalex, serp, self.PAID):
+                with self.subTest(why, args=args):
+                    self.clean_papers()
+                    pid = self.paper({'cited_by_count': 1, **({'authors': authors} if authors else {})}, None,
+                                     source='Scholar', title=title, year=year, has_doi=False)
+                    before = self.everything()
+                    audit, _ = self.refresh(*args, scholar=scholar)
+                    if why == 'the real one':
+                        self.assertEqual(self.stored(pid)[1]['cited_by_count'], 46256)
+                    else:
+                        self.assertEqual((self.everything(), audit['totals']['not_found']), (before, 1))
+
+    def test_the_title_search_has_the_same_rules_for_every_source(self):
+        cases = [
+            ('raised', {}),
+            ('raised', {'year': 2020, 'authors': 'S Harbiqui, M Al-Ghanimi', 'found_authors': ('Sami Harbiqui', 'M. Al Ghanimi')}),
+            ('raised', {'authors': 'S Harbiqui, L Li', 'found_authors': ('Sami Harbiqui', 'Lan Li')}),
+            ('raised', {'authors': 'S M\u00fcller, ...', 'found_authors': ('Sara Muller',)}),
+            ('not_found', {'authors': None}),
+            ('not_found', {'authors': '...'}),
+            ('not_found', {'found_authors': ('Omar Harbiquians',)}),                    # part of another word
+            ('not_found', {'authors': 'S Harbiqui, L Li', 'found_authors': ('Sami Harbiqui', 'Lina Ali')}),
+            ('not_found', {'authors': 'S Harbiqui, K Mali', 'found_authors': ('Sami Harbiqui', 'M Ali')}),
+            ('not_found', {'authors': 'S Harbiqui, Z Omran', 'found_authors': ('Sami Harbiqui',)}),
+            ('not_found', {'found_authors': ()}),
+            ('not_found', {'year': None}),
+            ('not_found', {'found_year': None}),
+            ('not_found', {'year': 2021}),
+            ('not_found', {'title': 'An invented paper about the long title'}),
+            ('not_found', {'has_doi': True, 'doi': 'https://doi.org/10.9999/another'}),
+            ('raised', {'has_doi': True, 'doi': None}),
+        ]
+        for source in ('Scholar', 'ORCID'):
+            for want, case in cases:
+                with self.subTest(source=source, **case):
+                    case = dict(case)
+                    found = {k: case.pop(f'found_{k}') for k in ('authors', 'year') if f'found_{k}' in case}
+                    stored = {k: case.pop(k) for k in ('authors', 'year', 'has_doi') if k in case}
+                    self.search_results = []
+                    pid = self.paper({'cited_by_count': 1, 'authors': stored.pop('authors', 'S Harbiqui')}, None,
+                                     source=source, **{'has_doi': False, **stored})
+                    self.search_results = [found_work(**{'title': f'An invented paper with a long title {pid}',
+                                                         'total': 30, **case, **found})]
+                    audit, _ = self.refresh('--openalex-search-budget', '99')
+                    self.assertEqual(self.rows(audit)[pid]['result'], want)
+                    self.assertEqual(self.stored(pid)[1]['cited_by_count'], 30 if want == 'raised' else 1)
+                    if want == 'raised':
+                        self.assertEqual(self.rows(audit)[pid]['matched_title'], f'An invented paper with a long title {pid}')
+                    self.clean_papers()
+
+    def test_the_same_doi_written_in_another_way_is_not_another_doi(self):
+        pid = self.paper({'cited_by_count': 1, 'authors': 'S Harbiqui'}, None)
+        self.search_results = [found_work(f'An invented paper with a long title {pid}', 30,
+                                          doi=f'HTTPS://DOI.ORG/10.9999/INVENTED.{pid}')]
+        self.refresh('--openalex-search-budget', '9')
+        self.assertEqual(self.stored(pid)[1]['cited_by_count'], 30)
+
+    def clean_papers(self):
+        self.cur.execute('DELETE FROM "Authors" WHERE "UserID" = %s', (USER,))
+        self.cur.execute('DELETE FROM "ResearchPaper" WHERE "PaperID" BETWEEN %s AND %s', (P1, P1 + 50))
+        self.works, self.count = {}, 0
+
+    def test_scholar_results_need_the_author_and_the_year(self):
+        title = 'An invented paper with a long title 9907101'
+        good = scholar_result(title, 30)
+        cases = [
+            ('OK', [good]),
+            ('OK', [scholar_result(title, 30, 'S Someone\u2026 - Journal, 2018 - x.org', authors=[{'name': 'S Harbiqui'}])]),
+            ('OK', [scholar_result(title, 30, 'S Harbiqui - 2020 - x.org')]),
+            # the famous paper first, the right one below it with a less exact title
+            ('OK', [scholar_result(title, 999, 'A Famous - Nature, 2003 - x.org'), scholar_result(title, 888, 'S Harbiqui - Nature, 2003 - x.org'),
+                    scholar_result(title + ' b', 30)]),
+            ('OK', [scholar_result(title, None), scholar_result(title + ' b', 30)]),
+            ('AUTHOR_NOT_CONFIRMED', [scholar_result(title, 999, 'A Famous - Harbiqui Journal, 2019 - harbiqui.org')]),
+            ('AUTHOR_NOT_CONFIRMED', [scholar_result(title, 999, 'O Harbiquians - Journal, 2019 - x.org')]),
+            ('AUTHOR_NOT_CONFIRMED', [{'title': title, 'inline_links': {'cited_by': {'total': 999}}}]),
+            ('YEAR_NOT_CONFIRMED', [scholar_result(title, 999, 'S Harbiqui - Journal, 2021 - x.org')]),
+            ('YEAR_NOT_CONFIRMED', [scholar_result(title, 999, 'S Harbiqui - Journal - x.org')]),
+            ('YEAR_NOT_CONFIRMED', [scholar_result(title, 999, 'S Harbiqui - arXiv preprint arXiv:2019.1234, 2024 - arxiv.org')]),
+            ('LOW_CONFIDENCE_MATCH', [scholar_result('Sand', 999)]),
+            ('NO_CITED_BY_FIELD', [scholar_result(title, None)]),
+            ('NOT_FOUND_ON_SCHOLAR', []),
+        ]
+        for status, results in cases:
+            with self.subTest(status=status, results=results):
+                pid = self.paper({'cited_by_count': 1, 'authors': 'S Harbiqui'}, None, source='Scholar', has_doi=False)
+                audit, _ = self.refresh('--serp-budget', '9', scholar={title: results})
+                self.assertEqual(self.rows(audit)[pid]['status'], status)
+                self.assertEqual(self.stored(pid)[1]['cited_by_count'], 30 if status == 'OK' else 1)
+                self.clean_papers()
+
+    def test_no_serpapi_credit_for_a_paper_that_cannot_be_confirmed(self):
+        no_authors = self.paper({'cited_by_count': 1}, None, source='Scholar', has_doi=False)
+        no_year = self.paper({'cited_by_count': 1, 'authors': 'S Harbiqui'}, None, source='Scholar', has_doi=False, year=None)
+        last = self.paper({'cited_by_count': 1, 'authors': 'S Harbiqui'}, None, source='Scholar', has_doi=False)
+        title = f'An invented paper with a long title {last}'
+        audit, _ = self.refresh('--serp-budget', '1', scholar={title: 30})
+        self.assertEqual(self.serp_searched, [title])
+        self.assertEqual([self.rows(audit)[p]['status'] for p in (no_authors, no_year, last)],
+                         ['NO_STORED_AUTHORS', 'NO_STORED_YEAR', 'OK'])
+
+    def test_undo_after_the_searches(self):
+        log = {'cited_by': {'value': 2}, 'authors': 'S Harbiqui'}
+        by_title = self.paper(log, None, source='ORCID', has_doi=False)
+        by_scholar = self.paper(log, None, source='Scholar', has_doi=False, years=None)
+        before = self.everything()
+        self.search_results = [found_work(f'An invented paper with a long title {by_title}', 30)]
+        audit, _ = self.refresh(*self.PAID, scholar={f'An invented paper with a long title {by_scholar}': 40})
+        self.assertEqual(audit['totals']['citations_after'], 70)
+        self.script('--undo', str(self.audit_path))
+        self.assertEqual(self.everything(), before)
 
     # -- summary ----------------------------------------------------------
 

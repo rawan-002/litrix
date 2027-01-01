@@ -25,6 +25,9 @@ import unittest
 from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import dotenv
+dotenv.load_dotenv = lambda *a, **k: False      # refresh_hybrid loads .env on import
+
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))          # backend/citations/
 BACKEND = os.path.dirname(THIS_DIR)                             # backend/
 sys.path.insert(0, BACKEND)
@@ -124,7 +127,7 @@ class RefreshHybridMultiResearcherBudgetTests(unittest.TestCase):
         client = OpenAlexClient(contact_email="test@example.com", search_budget=2)
         papers = [_paper_row(i, f"A sufficiently long paper title number {i}") for i in range(5)]
         with patch.object(OpenAlexClient, "_get", return_value={"results": []}) as mock_get:
-            results = [refresh_hybrid.openalex_fetch_one(p, client, strict=False) for p in papers]
+            results = [refresh_hybrid.openalex_fetch_one(p, client) for p in papers]
         self.assertEqual(mock_get.call_count, 2)
         self.assertEqual(client.searches_used, 2)
         methods = [r[2] for r in results]
@@ -142,7 +145,7 @@ class RefreshHybridMultiResearcherBudgetTests(unittest.TestCase):
         papers = [_paper_row(i, f"A sufficiently long concurrent paper title {i}") for i in range(40)]
         with patch.object(OpenAlexClient, "_get", return_value={"results": []}) as mock_get:
             with ThreadPoolExecutor(max_workers=8) as pool:
-                futures = [pool.submit(refresh_hybrid.openalex_fetch_one, p, client, False) for p in papers]
+                futures = [pool.submit(refresh_hybrid.openalex_fetch_one, p, client) for p in papers]
                 [f.result() for f in as_completed(futures)]
         self.assertEqual(mock_get.call_count, 10)
         self.assertEqual(client.searches_used, 10)
@@ -155,6 +158,14 @@ class RefreshHybridMultiResearcherBudgetTests(unittest.TestCase):
         # (asserted above: exactly 10 real calls) was fully respected.
         # Not asserted here -- it is not what this test is proving.
 
+    def test_a_budget_of_zero_is_off_not_exhausted(self):
+        client = OpenAlexClient(contact_email="test@example.com", search_budget=0)
+        with patch.object(OpenAlexClient, "_get") as mock_get:
+            result = refresh_hybrid.openalex_fetch_one(_paper_row(1, "A sufficiently long paper title"), client)
+        mock_get.assert_not_called()
+        self.assertEqual(result[2], 'title_search_off')
+        self.assertFalse(client.budget_exhausted)
+
     def test_no_real_network_call_in_refresh_hybrid_path(self):
         client = OpenAlexClient(contact_email="test@example.com", search_budget=1)
         papers = [_paper_row(i, f"Another sufficiently long title here {i}") for i in range(4)]
@@ -162,7 +173,7 @@ class RefreshHybridMultiResearcherBudgetTests(unittest.TestCase):
             mock_http_get.return_value.status_code = 200
             mock_http_get.return_value.json.return_value = {"results": []}
             for p in papers:
-                refresh_hybrid.openalex_fetch_one(p, client, strict=False)
+                refresh_hybrid.openalex_fetch_one(p, client)
         self.assertEqual(mock_http_get.call_count, 1)
 
 

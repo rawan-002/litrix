@@ -3,20 +3,21 @@
 Unlike citations/per_paper.py (OpenAlex only), this covers the local/Arabic
 venues OpenAlex misses and the Scholar counts researchers actually compare
 against. Stage 1 is OpenAlex: a free DOI lookup first, else a paid title
-search (hard-capped by --openalex-search-budget — DOI lookups are free and
-uncapped, but a title search costs against OpenAlex's own $1/day budget, and
-a run with no cap can burn through it and start 429-looping mid-run). Stage 2
-is a SerpAPI Scholar title search for whatever Stage 1 couldn't resolve,
-hard-capped by --serp-budget so a run can't silently drain that quota either.
+search. Title searches are off unless --openalex-search-budget allows them: a
+search costs against OpenAlex's own $1/day budget, and a run with no cap can
+burn through it and start 429-looping mid-run. Stage 2 is a SerpAPI Scholar
+title search for whatever Stage 1 couldn't resolve, hard-capped by
+--serp-budget so a run can't silently drain that quota either. Only papers with
+"ResearchPaper"."Source" = 'Scholar' go to Stage 2.
 
-Routing is source-aware: papers with "ResearchPaper"."Source" = 'Scholar' (i.e.
-we originally pulled them from that researcher's own Google Scholar profile)
-may fall back to Stage 2 SerpAPI Scholar search, since that's the same
-authoritative source and a title search against it is trustworthy. Papers from
-ORCID/manual imports have no such cross-check, so they run OpenAlex-only in
-strict mode (exact title + ALL author lastnames + pub-year match) and are left
-unresolved rather than risk a SerpAPI mismatch attributing another author's
-citations to them.
+A paper never gets the count of a different paper. What is not confirmed is
+left alone and reported, for every Source:
+  - DOI result: its title must match the stored one (titles_match). If not, the
+    stored DOI is probably wrong: status `doi_title_differs`, no search at all.
+  - OpenAlex title search: exact title, every stored author last name, both
+    years known and at most 1 apart, and not another DOI.
+  - SerpAPI: title similarity of at least --threshold, one stored author last
+    name among the result's authors, and its year at most 1 from PubYear.
 
 In apply mode it writes "ResearchPaper"."CitationsByYear" (Scholar only gives a
 total, so a Scholar-only result becomes {"<PubYear>": total}, flagged
@@ -39,10 +40,12 @@ also works after a run that stopped in the middle.
 import os
 import sys
 import io
+import re
 import csv
 import json
 import time
 import argparse
+import unicodedata
 from collections import Counter
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -94,29 +97,57 @@ def similarity(a, b):
     return SequenceMatcher(None, normalize_title(a), normalize_title(b)).ratio()
 
 
+def titles_match(stored, found):
+    """True when both titles name the same paper. Letters and digits only."""
+    def clean(text):
+        return ''.join(c for c in text if c.isalnum())
+
+    a, b = (unicodedata.normalize('NFKC', t or '').lower() for t in (stored, found))
+    full_a, full_b = clean(a), clean(b)
+    if not full_a or not full_b:
+        return False
+    shorter, longer = sorted((full_a, full_b), key=len)
+    return (SequenceMatcher(None, full_a, full_b, autojunk=False).ratio() >= 0.85
+            or (len(shorter) >= 30 and shorter in longer)
+            or clean(a.split(':')[0]) == full_b
+            or clean(b.split(':')[0]) == full_a)
+
+
+def name_words(name):
+    """The words of a person's name without accents, in their own case.
+    "Al-Ghamdi" stays one word."""
+    name = ''.join(c for c in unicodedata.normalize('NFKD', name or '') if not unicodedata.combining(c))
+    name = re.sub(r"(?<=\w)[-\u2010-\u2015'\u2018\u2019`](?=\w)", '', name)
+    return re.findall(r'[^\W\d_]+', name)
+
+
 def extract_lastnames(authors_str):
-    if not authors_str:
-        return set()
-    out = set()
-    for chunk in authors_str.split(','):
-        tokens = chunk.strip().split()
-        if not tokens:
-            continue
-        last = ''.join(c for c in tokens[-1].lower() if c.isalpha())
-        if len(last) >= 4:
-            out.add(last)
-    return out
+    """The last word of every stored author. Single letters are initials."""
+    text = re.sub(r'\bet\s+al\b', ' ', authors_str or '', flags=re.IGNORECASE)
+    words = (name_words(chunk) for chunk in re.split(r'[,;]|\band\b', text))
+    return {w[-1].lower() for w in words if w and len(w[-1]) > 1}
 
 
-def has_lastname_match(authorships, lastnames, require_all=False):
-    if not lastnames:
-        return True
-    text = ' '.join(
-        (a.get("author", {}).get("display_name") or '').lower()
-        for a in (authorships or [])
-    )
-    text = ''.join(c if c.isalpha() else ' ' for c in text)
-    return all(ln in text for ln in lastnames) if require_all else any(ln in text for ln in lastnames)
+def found_lastnames(lastnames, names):
+    """Which of `lastnames` are a whole word of one of these names. Initials
+    ("SA Khan") are no last name, and "Al Ghamdi" is also "alghamdi"."""
+    words = set()
+    for name in names:
+        raw = name_words(name)
+        # "Al-Ghamdi" is found by a stored "Ghamdi" too
+        raw_parts = [w for part in re.split(r'[-\u2010-\u2015]', name or '') for w in name_words(part)]
+        words.update(w.lower() for w in raw + raw_parts if len(w) > 3 or not w.isupper())
+        words.update(a.lower() + b.lower() for a, b in zip(raw, raw[1:]) if a.lower() in ('al', 'el'))
+    return lastnames & words
+
+
+def years_match(a, b):
+    """Both known and at most one year apart."""
+    return bool(a and b) and abs(int(a) - int(b)) <= 1
+
+
+def clean_doi(doi):
+    return re.sub(r'^(https?://)?(dx\.)?(doi\.org/|doi:)\s*', '', str(doi or '').strip().lower())
 
 
 def to_year_dict(counts_by_year):
@@ -137,59 +168,54 @@ def openalex_counts(work):
     return (None if total is None else int(total)), to_year_dict(work.get("counts_by_year"))
 
 
-def openalex_fetch_one(paper_row, oa_client, strict=False):
-    """Returns (pid, year_dict|None, method, total|None). DOI lookup first (deterministic,
-    trusted even in strict mode, and free), else a title search (paid, capped
-    by oa_client's search budget).
-
-    strict=True is used for papers NOT sourced from Google Scholar (ORCID /
-    manual imports) — these have no SerpAPI cross-check available for us, so
-    a wrong OpenAlex title match would silently attribute another author's
-    citations. Strict mode requires: exact normalized-title match, ALL known
-    author lastnames present (not just one), AND publication year within ±1 —
-    any single miss rejects the candidate instead of falling through.
-    """
-    pid, doi, title, authors_str, pub_year = paper_row[0], paper_row[1], paper_row[2], paper_row[3], paper_row[4]
+def openalex_fetch_one(paper_row, oa_client):
+    """(pid, year_dict|None, method, total|None, title found). DOI lookup first
+    (free), else a title search (paid, capped by oa_client's search budget; a
+    budget of 0 means no search). See the rules at the top of this file."""
+    pid, doi, title, authors_str, pub_year = paper_row[:5]
 
     if doi:
         oa = oa_client.lookup_by_doi(doi)
         if oa:
+            found = oa.get("title") or ""
+            if not titles_match(title, found):
+                return (pid, None, 'doi_title_differs', None, found)
             total, cby = openalex_counts(oa)
             if total is not None:
-                return (pid, cby, 'doi' if total else 'doi_empty', total)
+                return (pid, cby, 'doi' if total else 'doi_empty', total, found)
 
+    if oa_client.search_budget == 0:
+        return (pid, None, 'title_search_off', None, "")
     n_target = normalize_title(title)
     if len(n_target) < 15:
-        return (pid, None, 'title_too_short', None)
+        return (pid, None, 'title_too_short', None, "")
     lastnames = extract_lastnames(authors_str)
-    if strict and not lastnames:
-        # No author lastnames to verify a title-only match against — too
-        # risky to accept in strict mode; leave unresolved rather than guess.
-        return (pid, None, 'strict_no_lastnames', None)
+    if not lastnames:
+        return (pid, None, 'no_stored_authors', None, "")
+    if not pub_year:
+        return (pid, None, 'no_stored_year', None, "")
 
     if oa_client.search_budget is not None and oa_client.searches_used >= oa_client.search_budget:
-        return (pid, None, 'openalex_budget_exhausted', None)
+        return (pid, None, 'openalex_budget_exhausted', None, "")
 
-    data = oa_client.search_by_title(title, per_page=8 if strict else 5)
-    if not data:
-        return (pid, None, 'no_match', None)
-
-    for w in (data.get("results") or []):
-        if normalize_title(w.get("title") or "") != n_target:
+    data = oa_client.search_by_title(title, per_page=8)
+    for w in ((data or {}).get("results") or []):
+        found = w.get("title") or ""
+        if normalize_title(found) != n_target:
             continue
-        if not has_lastname_match(w.get("authorships"), lastnames, require_all=strict):
+        names = [(a.get("author") or {}).get("display_name") for a in (w.get("authorships") or [])]
+        if found_lastnames(lastnames, names) != lastnames:
             continue
-        if strict and pub_year:
-            w_year = w.get("publication_year")
-            if w_year and abs(int(w_year) - int(pub_year)) > 1:
-                continue
+        if not years_match(pub_year, w.get("publication_year")):
+            continue
+        if doi and w.get("doi") and clean_doi(doi) != clean_doi(w["doi"]):
+            continue
         total, cby = openalex_counts(w)
         if total is None:
             continue
-        method = 'title_strict' if strict else 'title'
-        return (pid, cby, method if total else method + '_empty', total)
+        return (pid, cby, 'title' if total else 'title_empty', total, found)
 
-    return (pid, None, 'no_match', None)
+    return (pid, None, 'no_match', None, "")
 
 
 def serp_scholar_search(title, retries=5):
@@ -215,17 +241,40 @@ def serp_scholar_search(title, retries=5):
     return []
 
 
-def serp_best_match(title, results):
-    # Returns (cited_by_total|None, matched_title, score) for the highest-
-    # similarity title.
-    best = (None, "", 0.0)
+def scholar_names_and_year(info):
+    """(author names, year|None) of a result's publication_info. Its summary is
+    "authors - journal, year - site"; a journal or a site is not an author."""
+    summary = info.get("summary") or ""
+    parts = re.split(r'\s+[-\u2013\u2014]\s+', summary)
+    names = parts[0].split(',') + [a.get("name") for a in (info.get("authors") or [])]
+    middle = parts[1:-1] if len(parts) > 2 else parts[1:]
+    years = re.findall(r'(?<!\d)(?:19|20)\d\d(?!\d)', ' '.join(middle))
+    return names, (int(years[-1]) if years else None)
+
+
+def serp_best_match(title, lastnames, pub_year, results, threshold):
+    """(cited_by_total|None, matched_title, score, status) of the most similar
+    result that passes every check, else of the one that came closest."""
+    best = (0, 0.0, None, "", "NOT_FOUND_ON_SCHOLAR")       # checks passed, score, ...
     for res in results:
-        cand = res.get("title", "")
+        cand = res.get("title") or ""
         score = similarity(title, cand)
-        if score > best[2]:
-            cited = (res.get("inline_links", {}) or {}).get("cited_by", {}).get("total")
-            best = (cited, cand, score)
-    return best
+        names, year = scholar_names_and_year(res.get("publication_info") or {})
+        cited = ((res.get("inline_links") or {}).get("cited_by") or {}).get("total")
+        if score < threshold:
+            passed, status = 1, "LOW_CONFIDENCE_MATCH"
+        elif not found_lastnames(lastnames, names):
+            passed, status = 2, "AUTHOR_NOT_CONFIRMED"
+        elif not years_match(pub_year, year):
+            passed, status = 3, "YEAR_NOT_CONFIRMED"
+        elif cited is None:
+            passed, status = 4, "NO_CITED_BY_FIELD"
+        else:
+            passed, status = 5, "OK"
+        if (passed, score) > best[:2]:
+            best = (passed, score, int(cited) if status == "OK" else None, cand, status)
+    _, score, cited, matched, status = best
+    return cited, matched, score, status
 
 
 def read_current(cur, pid):
@@ -454,8 +503,8 @@ def main():
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true",
                       help="Build the change report only — no DB writes. "
-                           "OpenAlex calls still happen (free); SerpAPI stays off "
-                           "unless --serp-budget is passed explicitly.")
+                           "OpenAlex DOI lookups still happen (free); the paid "
+                           "searches stay off unless their budget is passed.")
     mode.add_argument("--apply", action="store_true",
                       help="Fetch and write CitationsByYear + RawData_Log totals.")
     mode.add_argument("--undo", metavar="AUDIT_JSON", default=None,
@@ -470,17 +519,18 @@ def main():
                     help="Refresh every paper in scope, not just those missing "
                          "CitationsByYear (default = only missing).")
     ap.add_argument("--threshold", type=float, default=0.85,
-                    help="Min title-similarity to accept a Scholar match (default 0.85).")
+                    help="Min title-similarity to accept a Scholar match (default 0.85). "
+                         "The author and the year must match too.")
     ap.add_argument("--serp-budget", type=int, default=None,
                     help="HARD cap on SerpAPI calls this run "
                          "(default: 50 in --apply, 0 in --dry-run).")
-    ap.add_argument("--openalex-search-budget", type=int, default=800,
+    ap.add_argument("--openalex-search-budget", type=int, default=0,
                     help="HARD cap on paid OpenAlex title-SEARCH calls this run "
-                         "(default 800, under the ~1,000/day the $1 free budget "
-                         "covers). DOI lookups are free and never counted against "
-                         "this. Once spent, remaining papers are left unresolved "
-                         "(Scholar-sourced ones still get a SerpAPI Stage 2 try) "
-                         "instead of hammering OpenAlex into repeated 429s.")
+                         "(default 0 = no title searches; OpenAlex's $1/day free "
+                         "budget covers ~1,000). DOI lookups are free and never "
+                         "counted against this. Once spent, remaining papers are left "
+                         "unresolved (Scholar-sourced ones still get a SerpAPI Stage 2 "
+                         "try) instead of hammering OpenAlex into repeated 429s.")
     ap.add_argument("--no-serp", action="store_true", help="OpenAlex only — skip Stage 2.")
     ap.add_argument("--write-citations-table", action="store_true",
                     help='Also UPSERT "Citations" + append "CitationsHistory".')
@@ -489,9 +539,9 @@ def main():
     ap.add_argument("--skip-openalex", action="store_true",
                     help="Skip Stage 1 OpenAlex entirely (e.g. daily OpenAlex quota "
                          "exhausted). Scholar-sourced papers go straight to Stage 2 "
-                         "SerpAPI; non-Scholar papers are left unresolved (no OpenAlex "
-                         "cross-check available, so strict mode has nothing to run).")
+                         "SerpAPI; non-Scholar papers are left unresolved.")
     args = ap.parse_args()
+    args.openalex_search_budget = max(0, args.openalex_search_budget)
     if args.undo is not None:
         return run_undo(args.undo)
 
@@ -516,8 +566,8 @@ def main():
           f"{f' | years {years}' if years else ''}")
     print(f"SerpAPI fallback: {'ON (budget ' + str(serp_budget) + ' calls)' if use_serp else 'OFF'}")
     print(f"OpenAlex API key: {'loaded (higher quota)' if OPENALEX_API_KEY else 'none (free polite pool)'}")
-    print(f"OpenAlex search budget: {args.openalex_search_budget} paid title-search calls "
-          f"(DOI lookups are free and uncapped)\n")
+    searches = f"ON (budget {args.openalex_search_budget} paid calls)" if args.openalex_search_budget else "OFF"
+    print(f"OpenAlex title search: {searches} (DOI lookups are free and uncapped)\n")
 
     oa_client = OpenAlexClient(
         contact_email=CONTACT_EMAIL,
@@ -531,63 +581,68 @@ def main():
         return
 
     meta = {p[0]: {"doi": p[1], "title": p[2], "pub_year": p[4],
-                   "old_total": p[5] or 0, "has_year_dict": p[6], "source": p[7]}
+                   "lastnames": extract_lastnames(p[3]), "old_total": p[5] or 0, "has_year_dict": p[6], "source": p[7]}
             for p in papers}
     n_scholar = sum(1 for p in papers if p[7] == 'Scholar')
     print(f"Source split: {n_scholar} from Scholar (SerpAPI-eligible for residuals) | "
           f"{len(papers) - n_scholar} from ORCID/Manual/other "
-          f"(OpenAlex strict-match only, no SerpAPI cross-check)\n")
+          f"(OpenAlex only)\n")
 
     report_rows = []
     stats = {"oa_doi": 0, "oa_title": 0, "oa_empty": 0,
              "serp_ok": 0, "serp_flagged": 0, "unresolved": 0, "serp_calls": 0,
-             "strict_unresolved": 0}
+             "non_scholar_unresolved": 0, "doi_title_differs": 0}
 
     residuals = []              # pids eligible for Stage 2 (Scholar-sourced only)
-    strict_unresolved = []      # non-Scholar pids OpenAlex couldn't resolve — left as-is
-    oa_results = {}              # pid -> (year_dict, method, total)
+    non_scholar_unresolved = []  # the other pids OpenAlex couldn't resolve — left as-is
+    doi_differs = []            # pids whose DOI belongs to another title — left as-is
+    oa_results = {}              # pid -> (year_dict, method, total, title found)
 
     if args.skip_openalex:
         print("=== Stage 1: OpenAlex SKIPPED (--skip-openalex) ===")
         for p in papers:
             pid, source = p[0], p[7]
-            oa_results[pid] = (None, 'skipped_openalex', None)
+            oa_results[pid] = (None, 'skipped_openalex', None, "")
             if source == 'Scholar':
                 residuals.append(pid)
             else:
-                strict_unresolved.append(pid)
+                non_scholar_unresolved.append(pid)
         print(f"  {len(residuals)} Scholar papers routed straight to Stage 2, "
-              f"{len(strict_unresolved)} non-Scholar papers left unresolved "
-              f"(no OpenAlex cross-check available)\n")
+              f"{len(non_scholar_unresolved)} non-Scholar papers left unresolved\n")
     else:
         print(f"=== Stage 1: OpenAlex ({args.workers} workers) ===")
         done = 0
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = {pool.submit(openalex_fetch_one, p, oa_client, p[7] != 'Scholar'): p[0] for p in papers}
+            futures = {pool.submit(openalex_fetch_one, p, oa_client): p[0] for p in papers}
             for fut in as_completed(futures):
                 pid_fallback = futures[fut]
                 try:
-                    pid, cby, method, total = fut.result()
+                    pid, cby, method, total, found = fut.result()
                 except Exception:
-                    pid, cby, method, total = pid_fallback, None, 'error', None
-                oa_results[pid] = (cby, method, total)
-                if not total:
+                    pid, cby, method, total, found = pid_fallback, None, 'error', None, ""
+                oa_results[pid] = (cby, method, total, found)
+                if method == 'doi_title_differs':
+                    doi_differs.append(pid)
+                elif not total:
                     if meta[pid]["source"] == 'Scholar':
                         residuals.append(pid)
                     else:
-                        strict_unresolved.append(pid)
+                        non_scholar_unresolved.append(pid)
                 done += 1
                 if done % 25 == 0 or done == len(papers):
                     print(f"  {done}/{len(papers)} processed "
                           f"(Scholar residuals so far: {len(residuals)}, "
-                          f"strict/unresolved: {len(strict_unresolved)})", flush=True)
+                          f"other unresolved: {len(non_scholar_unresolved)})", flush=True)
 
     residuals.sort()
-    stats["strict_unresolved"] = len(strict_unresolved)
-    print(f"OpenAlex resolved {len(papers) - len(residuals) - len(strict_unresolved)}/{len(papers)} — "
-          f"{len(residuals)} Scholar residuals go to Stage 2, "
-          f"{len(strict_unresolved)} non-Scholar papers left unresolved "
-          f"(strict mode, no SerpAPI fallback to avoid mismatches)\n")
+    doi_differs.sort()
+    stats["non_scholar_unresolved"] = len(non_scholar_unresolved)
+    stats["doi_title_differs"] = len(doi_differs)
+    n_resolved = len(papers) - len(residuals) - len(non_scholar_unresolved) - len(doi_differs)
+    print(f"OpenAlex resolved {n_resolved}/{len(papers)} — "
+          f"{len(residuals)} Scholar residuals are left for Stage 2, "
+          f"{len(non_scholar_unresolved)} non-Scholar papers left unresolved, "
+          f"{len(doi_differs)} with a DOI of another title\n")
 
     def keep_alive():
         # SerpAPI calls are pure network I/O — the DB connection sits idle for
@@ -609,27 +664,21 @@ def main():
     if use_serp and residuals:
         print(f"=== Stage 2: SerpAPI Scholar title search — Scholar-sourced papers only "
               f"(budget {serp_budget} of {len(residuals)} residuals) ===")
-        for pid in residuals:
+        for i, pid in enumerate(residuals):
+            m = meta[pid]
+            # Nothing to confirm a result with: do not pay for the search.
+            if not m["lastnames"] or not m["pub_year"]:
+                serp_results[pid] = (None, "", 0.0, "NO_STORED_YEAR" if m["lastnames"] else "NO_STORED_AUTHORS")
+                continue
             if stats["serp_calls"] >= serp_budget:
-                print(f"  budget exhausted — {len(residuals) - stats['serp_calls']} "
-                      f"residuals left untouched")
+                print(f"  budget exhausted — {len(residuals) - i} residuals left untouched")
                 break
-            title = meta[pid]["title"]
-            results = serp_scholar_search(title)
+            results = serp_scholar_search(m["title"])
             stats["serp_calls"] += 1
-            cited, matched, score = serp_best_match(title, results)
-            if not results:
-                status = "NOT_FOUND_ON_SCHOLAR"
-            elif cited is None:
-                status = "NO_CITED_BY_FIELD"
-            elif score < args.threshold:
-                status = "LOW_CONFIDENCE_MATCH"
-            else:
-                status = "OK"
-            serp_results[pid] = (int(cited) if status == "OK" else None,
-                                 matched, score, status)
+            serp_results[pid] = total, _, score, status = serp_best_match(
+                m["title"], m["lastnames"], m["pub_year"], results, args.threshold)
             print(f"  [{stats['serp_calls']}/{serp_budget}] paper {pid}: {status}"
-                  f"{f' total={cited} score={score:.2f}' if status == 'OK' else ''}",
+                  f"{f' total={total} score={score:.2f}' if status == 'OK' else ''}",
                   flush=True)
             if stats["serp_calls"] % 15 == 0:
                 keep_alive()
@@ -704,13 +753,13 @@ def main():
     for p in papers:
         pid = p[0]
         m = meta[pid]
-        cby, oa_method, oa_total = oa_results.get(pid, (None, 'error', None))
+        cby, oa_method, oa_total, oa_title = oa_results.get(pid, (None, 'error', None, ""))
         row = {
             "paper_id": pid, "doi": m["doi"] or "",
             "title": (m["title"] or "")[:80],
             "stage": "none", "status": oa_method,
             "old_total": m["old_total"], "new_total": m["old_total"], "delta": 0,
-            "score": "", "matched_title": "",
+            "score": "", "matched_title": oa_title[:80],
             "year_dict_source": "unchanged", "accepted": "no",
             "result": "not_found",
         }
@@ -749,13 +798,15 @@ def main():
             else:
                 stats["serp_flagged"] += 1
         else:
-            if oa_method in ('doi_empty', 'title_empty', 'title_strict_empty'):
+            if oa_method == 'doi_title_differs':
+                row["stage"] = "openalex"
+            elif oa_method in ('doi_empty', 'title_empty'):
                 stats["oa_empty"] += 1
                 row.update(stage="openalex", status=oa_method)
             elif m["source"] == 'Scholar':
                 # Genuinely unresolved Scholar-sourced paper (e.g. SerpAPI
                 # budget ran out before reaching it) — NOT the non-Scholar
-                # strict_unresolved set, which is already counted separately.
+                # ones, which are already counted separately.
                 stats["unresolved"] += 1
 
         report_rows.append(row)
@@ -786,8 +837,16 @@ def main():
         w.writeheader()
         w.writerows(report_rows)
 
+    # Before the summary: the Refresh Citations button keeps only the last lines.
+    if doi_differs:
+        print("DOI title differs (nothing written, the stored DOI is probably wrong):")
+        for pid in doi_differs:
+            print(f"  paper {pid}: {meta[pid]['title']}\n      found: {oa_results[pid][3]}")
+        print()
+
     print("=" * 70)
     print(f"  OpenAlex via DOI      : {stats['oa_doi']}  (free, uncapped)")
+    print(f"  DOI title differs     : {stats['doi_title_differs']}")
     print(f"  OpenAlex via title    : {stats['oa_title']}  "
           f"(paid searches used: {oa_client.searches_used}/{args.openalex_search_budget})")
     print(f"  OpenAlex found, 0 cit : {stats['oa_empty']}")
@@ -799,7 +858,7 @@ def main():
           f"(calls used: {stats['serp_calls']}/{serp_budget if use_serp else 0})")
     print(f"  SerpAPI flagged       : {stats['serp_flagged']}")
     print(f"  Unresolved (Scholar)  : {stats['unresolved']}")
-    print(f"  Unresolved (strict, non-Scholar, no SerpAPI attempted): {stats['strict_unresolved']}")
+    print(f"  Unresolved (non-Scholar, no SerpAPI attempted): {stats['non_scholar_unresolved']}")
     print(f"  DB rows written       : {n_written}{'' if args.apply else '  (dry-run)'}")
     print(f"\n  Raised                : {totals['raised']}")
     print(f"  Same                  : {totals['same']}")

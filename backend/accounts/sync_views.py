@@ -508,8 +508,9 @@ def trigger_citation_refresh(request):
 
     Body (all optional): scope ('missing' default, or 'all' to re-refresh
     every paper), serp_budget (int >= 0, default 0 = OpenAlex only; caps
-    paid SerpAPI calls), openalex_search_budget (int >= 0, default 800; caps
-    paid OpenAlex title-search calls — DOI lookups stay free/uncapped),
+    paid SerpAPI calls), openalex_search_budget (int >= 0, default 0 = no
+    title searches; caps paid OpenAlex title-search calls — DOI lookups stay
+    free/uncapped),
     user_id (restrict to one researcher).
 
     Citation numbers only — the script never inserts papers, edits metadata,
@@ -531,7 +532,7 @@ def trigger_citation_refresh(request):
     serp_budget = min(serp_budget, 500)
 
     try:
-        openalex_search_budget = max(0, int(request.data.get('openalex_search_budget', 800)))
+        openalex_search_budget = max(0, int(request.data.get('openalex_search_budget', 0)))
     except (TypeError, ValueError):
         return Response({'error': 'openalex_search_budget must be an integer'}, status=400)
     # Server-side ceiling: OpenAlex's own $1/day free budget covers ~1,000
