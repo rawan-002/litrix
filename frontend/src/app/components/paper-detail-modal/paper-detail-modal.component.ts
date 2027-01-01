@@ -4,7 +4,6 @@ import { Component, Input, Output, EventEmitter, inject, signal, computed, OnCha
 import { CommonModule } from '@angular/common';
 import { AuthService } from '../../core/services/auth.service';
 import { LitrixApiService } from '../../services/litrix-api.service';
-import { researcherPrimaryName } from '../../shared/utils/researcher-name';
 import { WosBadgeComponent } from '../../shared/wos-badge/wos-badge.component';
 import { WosEvidence, WosEvidenceComponent } from '../../shared/wos-evidence/wos-evidence.component';
 import { LoadingComponent, LoadErrorComponent } from '../../shared/load-state/load-state.component';
@@ -37,10 +36,6 @@ export class PaperDetailModalComponent implements OnChanges {
     const a = this.data()?.abstract;
     return typeof a === 'string' && a.length > this.ABSTRACT_PREVIEW_CHARS;
   });
-
-  primaryName(a: any): string {
-    return researcherPrimaryName(a);
-  }
 
   readonly abstractDisplay = computed(() => {
     const a = this.data()?.abstract || '';
