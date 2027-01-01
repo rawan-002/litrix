@@ -22,6 +22,7 @@ from rest_framework.permissions import AllowAny
 import academic_rank
 
 from . import kpi_queries
+from .author_display import external_author_list
 from .kpi_queries import (
     AFFILIATION_VERIFIED_SQL, H_INDEX_PER_USER_SQL, NOT_RETRACTED_SQL, OFFICIAL_SQL,
 )
@@ -717,12 +718,14 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
             SELECT u."UserID", u."Litrix_ID",
                    COALESCE(NULLIF(u."ScholarDisplayName", ''),
                             NULLIF(TRIM(CONCAT_WS(' ', u."FirstName", u."LastName")), '')),
-                   a."AuthorOrder", a."IsCorrespondingAuthor", {HAS_PROFILE_SQL}
+                   a."AuthorOrder", a."IsCorrespondingAuthor", {HAS_PROFILE_SQL},
+                   CONCAT_WS(' ', u."FirstName", u."LastName"), a."AuthorNameRaw"
             FROM "Authors" a
             JOIN "Users" u ON u."UserID" = a."UserID" AND u."TenantID" = %s
             WHERE a."PaperID" = %s
             ORDER BY a."AuthorOrder" NULLS LAST
         ''', [tenant_id, paper_id])
+        member_rows = cur.fetchall()
         internal_authors = [
             {
                 'user_id': r[0],
@@ -732,7 +735,7 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
                 'is_corresponding': r[4],
                 'has_profile': r[5],
             }
-            for r in cur.fetchall()
+            for r in member_rows
         ]
 
         # External co-authors (not registered)
@@ -742,9 +745,7 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
             WHERE "PaperID" = %s
             ORDER BY "ExtAuthorID"
         ''', [paper_id])
-        external_authors = [
-            {'name': r[0], 'affiliation': r[1]} for r in cur.fetchall()
-        ]
+        found_authors = cur.fetchall()
 
         # No ExternalAuthors row (common for older Scholar/OpenAlex/ORCID
         # papers) → parse the raw scraper JSON. Each source stores authors
@@ -752,7 +753,7 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
         #   Scopus           "Authors" (capital A), pipe-separated
         #   Google Scholar   "authors" (lowercase), comma-separated
         #   OpenAlex / ORCID "authorships" -> [{author: {display_name}}]
-        if not external_authors:
+        if not found_authors:
             cur.execute(
                 'SELECT "RawData_Log" FROM "ResearchPaper" WHERE "PaperID" = %s',
                 [paper_id],
@@ -773,12 +774,9 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
 
                 def _add(name: str, affiliation=None):
                     clean = (name or '').strip()
-                    if not clean or clean in seen:
-                        return
-                    seen.add(clean)
-                    external_authors.append(
-                        {'name': clean, 'affiliation': affiliation}
-                    )
+                    if clean:
+                        seen.add(clean)
+                        found_authors.append((clean, affiliation))
 
                 # Scopus: pipe-separated
                 scopus_field = raw_log.get('Authors')
@@ -849,6 +847,14 @@ def paper_detail(request, paper_id: int, tenant_slug=None):
                             )
                         elif isinstance(entry, str):
                             _add(entry)
+
+    # Each co-author once, without the members above. A member is compared under
+    # every spelling we have: the shown name may be Arabic or a short form.
+    external_authors = [
+        {'name': name, 'affiliation': affiliation}
+        for name, affiliation in external_author_list(
+            [(r[2], r[6], r[7]) for r in member_rows], found_authors)
+    ]
 
     return response.Response({
         'paper_id':         row[0],
