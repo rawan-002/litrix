@@ -26,14 +26,19 @@ total, so a Scholar-only result becomes {"<PubYear>": total}, flagged
 of truth for dashboard totals (see CLAUDE.md).
 
 A citation count is never lowered: a result below the stored total changes
-nothing on that paper. The old values of every written paper are kept in the
-JSON audit, and during the run in a .partial.jsonl file beside it, so --undo
-also works after a run that stopped in the middle.
+nothing on that paper. The old values of every written paper are kept twice:
+  - in the table "CitationRefreshUndo", in the same transaction as the paper, for
+    --undo-run. This one survives a server restart (Render deletes the files).
+  - in the JSON audit, and during the run in a .partial.jsonl file beside it, for
+    --undo.
+Both also work after a run that stopped in the middle.
 
     python citations/refresh_hybrid.py --dry-run --user 106
     python citations/refresh_hybrid.py --apply --user 106 --limit 3 --serp-budget 2
     python citations/refresh_hybrid.py --apply --serp-budget 50
     python citations/refresh_hybrid.py --apply --all --no-serp
+    python citations/refresh_hybrid.py --list-runs
+    python citations/refresh_hybrid.py --undo-run <RunID>
     python citations/refresh_hybrid.py --undo data/citation_audit/refresh_hybrid_<time>.json
 """
 
@@ -76,6 +81,7 @@ AUDIT_DIR = PROJECT_ROOT / "data" / "citation_audit"
 # In the audit: the key or column did not exist (a stored JSON null is null).
 MISSING = "was missing"
 LOWER = "no (lower than current)"
+UNDO_MIGRATION = "backend/migrations/20270101_citation_refresh_undo.sql"
 
 # The number the dashboard shows.
 TOTAL_SQL = '''COALESCE(
@@ -378,16 +384,57 @@ def load_undo_entries(path):
     return entries, args
 
 
-def run_undo(path):
-    """All or nothing: one transaction."""
-    entries, args = load_undo_entries(path)
+def require_undo_table(cur):
+    cur.execute("""SELECT to_regclass('"CitationRefreshUndo"')""")
+    if cur.fetchone()[0] is None:
+        sys.exit(f'ERROR: the table "CitationRefreshUndo" does not exist. Apply {UNDO_MIGRATION} first.')
+
+
+def save_undo_row(cur, run_id, entry):
+    # DO NOTHING: after a dropped connection the row can already be there, and the
+    # first old values are the true ones.
+    cur.execute('''
+        INSERT INTO "CitationRefreshUndo" ("RunID", "PaperID", "OldTotal", "NewTotal", "Old")
+        VALUES (%s, %s, %s, %s, %s) ON CONFLICT ("RunID", "PaperID") DO NOTHING
+    ''', (run_id, entry["paper_id"], entry["old_total"], entry["new_total"], Json(entry["old"])))
+
+
+def load_undo_rows(cur, run_id):
+    """What load_undo_entries() returns, from the database. The rows stay locked."""
+    require_undo_table(cur)
+    cur.execute('''
+        SELECT "PaperID", "NewTotal", "Old", "UndoneAt" IS NOT NULL
+        FROM "CitationRefreshUndo" WHERE "RunID" = %s ORDER BY "PaperID" FOR UPDATE
+    ''', (run_id,))
+    entries = {pid: {"paper_id": pid, "new_total": total, "old": old, "undone": undone}
+               for pid, total, old, undone in cur.fetchall()}
+    if not entries:
+        sys.exit(f"ERROR: no run {run_id} in the database (see --list-runs).")
+    # "Citations" gets the time of its transaction, and so does the undo row.
+    cur.execute('''
+        SELECT EXISTS (SELECT 1 FROM "CitationRefreshUndo" u JOIN "Citations" c ON c."PaperID" = u."PaperID"
+                       AND c."LastUpdate" = u."CreatedAt" WHERE u."RunID" = %s)
+    ''', (run_id,))
+    return entries, {"write_citations_table": cur.fetchone()[0]}
+
+
+def run_undo(path=None, run_id=None):
+    """Undo one run from its file or from the database. All or nothing: one
+    transaction."""
+    if path:
+        entries, args = load_undo_entries(path)
     conn = db()
     try:
         print(f"Connected to: {conn.info.host}")
-        print(f"Mode: UNDO | {path} | {len(entries)} papers")
-        restored, skipped = 0, []
+        restored, skipped = [], []
         with conn.cursor() as cur:
+            if run_id:
+                entries, args = load_undo_rows(cur, run_id)
+            print(f"Mode: UNDO | {path or f'run {run_id}'} | {len(entries)} papers")
             for pid, entry in sorted(entries.items()):
+                if entry.get("undone"):
+                    skipped.append((pid, "already undone"))
+                    continue
                 current = read_current(cur, pid)
                 if current is None:
                     skipped.append((pid, "the paper no longer exists"))
@@ -395,16 +442,41 @@ def run_undo(path):
                     skipped.append((pid, f"the total is now {current[0]}, this run wrote {entry['new_total']}"))
                 else:
                     restore_paper(cur, pid, entry["old"])
-                    restored += 1
+                    restored.append(pid)
+            if run_id:
+                cur.execute('UPDATE "CitationRefreshUndo" SET "UndoneAt" = now() '
+                            'WHERE "RunID" = %s AND "PaperID" = ANY(%s)', (run_id, restored))
         conn.commit()
     finally:
         conn.close()
-    print(f"  Restored : {restored}")
+    print(f"  Restored : {len(restored)}")
     print(f"  Skipped  : {len(skipped)}")
     for pid, why in skipped:
         print(f"    paper {pid}: {why}")
     if args.get("write_citations_table") and restored:
         print('  [warn] that run also wrote "Citations" and "CitationsHistory"; those two tables were not changed back.')
+
+
+def list_runs():
+    conn = db()
+    try:
+        conn.set_session(readonly=True)
+        print(f"Connected to: {conn.info.host}")
+        with conn.cursor() as cur:
+            require_undo_table(cur)
+            cur.execute('''
+                SELECT "RunID", to_char(min("CreatedAt") AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI "UTC"'),
+                       count(*), count("UndoneAt")
+                FROM "CitationRefreshUndo" GROUP BY "RunID" ORDER BY min("CreatedAt") DESC, "RunID" DESC
+            ''')
+            runs = cur.fetchall()
+    finally:
+        conn.close()
+    print(f"{'RunID':<24}{'Date':<22}{'Papers':>8}{'Undone':>8}")
+    for run_id, date, papers, undone in runs:
+        print(f"{run_id:<24}{date:<22}{papers:>8}{undone:>8}")
+    if not runs:
+        print("(no runs)")
 
 
 def write_paper(cur, pid, year_dict, total, write_citations_table):
@@ -511,6 +583,10 @@ def main():
                       help="Restore the old values kept in this audit (.json, or the "
                            ".partial.jsonl of a run that stopped early), only for papers "
                            "whose total is still the one that run wrote.")
+    mode.add_argument("--undo-run", metavar="RUNID", default=None,
+                      help="The same as --undo, from the database: works without the audit files.")
+    mode.add_argument("--list-runs", action="store_true",
+                      help="List the runs --undo-run can undo, newest first. Read only.")
     ap.add_argument("--user", type=int, default=None, help="Scope to one researcher (UserID).")
     ap.add_argument("--year", type=str, default=None,
                     help="Restrict to PubYear(s), comma-separated (e.g. 2025,2026).")
@@ -543,7 +619,11 @@ def main():
     args = ap.parse_args()
     args.openalex_search_budget = max(0, args.openalex_search_budget)
     if args.undo is not None:
-        return run_undo(args.undo)
+        return run_undo(path=args.undo)
+    if args.undo_run is not None:
+        return run_undo(run_id=args.undo_run)
+    if args.list_runs:
+        return list_runs()
 
     serp_budget = args.serp_budget
     if serp_budget is None:
@@ -558,6 +638,8 @@ def main():
 
     conn = db()
     cur = conn.cursor()
+    if args.apply:
+        require_undo_table(cur)     # before any API call
     target = os.getenv('DATABASE_URL', 'LOCAL')
     print(f"Connected to: {target.split('@')[-1].split('/')[0] if '@' in target else 'LOCAL'}")
     print(f"Mode: {'APPLY' if args.apply else 'DRY-RUN'} | "
@@ -686,13 +768,13 @@ def main():
         print()
 
     AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    audit_path = AUDIT_DIR / f"refresh_hybrid_{ts}.json"
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    audit_path = AUDIT_DIR / f"refresh_hybrid_{run_id}.json"
     undo_log = None
     if args.apply:
         undo_log = UndoLog(audit_path.with_suffix(".partial.jsonl"), vars(args))
         print(f"Old values are saved during the run in {undo_log.path}\n"
-              f"(if this run stops early: --undo that file)\n", flush=True)
+              f"(if this run stops early: --undo that file, or --undo-run {run_id})\n", flush=True)
 
     def commit_write(pid, year_dict, total, write_citations_table):
         """(result, stored total before): 'raised', 'same', 'lower' (nothing
@@ -718,6 +800,7 @@ def main():
                     return 'lower', old_total
                 entry = {"paper_id": pid, "old_total": old_total, "new_total": total, "old": old}
                 undo_log.add(entry)
+                save_undo_row(cur, run_id, entry)
                 write_paper(cur, pid, year_dict, total, write_citations_table)
                 sent = entry
                 conn.commit()
@@ -870,6 +953,8 @@ def main():
     print(f"  Citations after       : {totals['citations_after']}{'' if args.apply else '  (dry-run)'}")
     print(f"\n  CSV report : {report_path}")
     print(f"  JSON audit : {audit_path}")
+    if args.apply:
+        print(f"  RunID      : {run_id}  " + (f"(to undo: --undo-run {run_id})" if n_written else "(nothing written)"))
 
     cur.close()
     conn.close()

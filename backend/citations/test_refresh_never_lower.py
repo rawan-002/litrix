@@ -13,7 +13,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -32,6 +32,7 @@ from psycopg2.extras import Json  # noqa: E402
 _streams = [sys.stdout, sys.stderr]     # the script re-wraps the console on import
 import refresh_hybrid as rh  # noqa: E402
 
+MIGRATION = HERE.parent / 'migrations' / '20270101_citation_refresh_undo.sql'
 USER, P1 = 9907001, 9907101
 OLD_YEARS = {'2020': 4, '2021': 6}
 
@@ -88,6 +89,12 @@ class TitlesMatchTest(unittest.TestCase):
 
 class RefreshTest(unittest.TestCase):
 
+    @classmethod
+    def setUpClass(cls):
+        with closing(psycopg2.connect(DSN)) as conn:
+            conn.autocommit = True
+            conn.cursor().execute(MIGRATION.read_text(encoding='utf-8'))
+
     def setUp(self):
         self.conn = psycopg2.connect(DSN)
         self.conn.autocommit = True
@@ -107,7 +114,7 @@ class RefreshTest(unittest.TestCase):
 
     def clean(self):
         self.cur.execute('DELETE FROM "Authors" WHERE "UserID" = %s', (USER,))
-        for table in ('CitationsHistory', 'Citations', 'ResearchPaper'):
+        for table in ('CitationsHistory', 'Citations', 'ResearchPaper', 'CitationRefreshUndo'):
             self.cur.execute(f'DELETE FROM "{table}" WHERE "PaperID" BETWEEN %s AND %s', (P1, P1 + 50))
         self.cur.execute('DELETE FROM "Users" WHERE "UserID" = %s', (USER,))
 
@@ -568,8 +575,208 @@ class RefreshTest(unittest.TestCase):
                 mock.patch.object(psycopg2, 'connect', lambda dsn, _c=psycopg2.connect: _c(dsn, connection_factory=Conn)):
             audit, _ = self.refresh()
         self.assertEqual((add.call_count, audit['totals']['raised'], audit['undo'][0]['old']['cited_by_count']), (2, 1, 1))
+        after = self.everything()
         self.script('--undo', str(self.audit_path))
         self.assertEqual(self.everything(), before)
+        # The same from the database.
+        self.cur.execute('UPDATE "ResearchPaper" SET "CitationsByYear" = \'{"2025": 9}\', "RawData_Log" = \'{"cited_by_count": 9}\' '
+                         'WHERE "PaperID" = %s', (P1,))
+        self.assertEqual(self.everything(), after)
+        self.assertEqual([row[2:4] for row in self.undo_rows()], [(1, 9)])
+        self.script('--undo-run', self.run_id())
+        self.assertEqual(self.everything(), before)
+
+    # -- undo from the database -------------------------------------------
+
+    def undo_rows(self):
+        self.cur.execute('SELECT "RunID", "PaperID", "OldTotal", "NewTotal", "Old", "UndoneAt" IS NOT NULL '
+                         'FROM "CitationRefreshUndo" WHERE "PaperID" BETWEEN %s AND %s ORDER BY 1, 2', (P1, P1 + 50))
+        return self.cur.fetchall()
+
+    def run_id(self):
+        run_id, = {row[0] for row in self.undo_rows()}
+        return run_id
+
+    def lose_the_files(self):
+        for path in self.audits.iterdir():
+            path.unlink()
+
+    def test_undo_from_the_database_restores_every_shape_exactly(self):
+        self.every_shape()
+        before = self.everything()
+        audit, _ = self.refresh()
+        self.assertEqual(self.audit_path.name, f'refresh_hybrid_{self.run_id()}.json')
+        self.assertEqual([row[1:] for row in self.undo_rows()],
+                         [(e['paper_id'], e['old_total'], e['new_total'], e['old'], False) for e in audit['undo']])
+        self.lose_the_files()
+        self.assertTrue(all(a != b for a, b in zip(self.everything(), before)))
+        out = self.script('--undo-run', self.run_id())
+        self.assertEqual(self.everything(), before)
+        self.assertIn('Restored : 8', out)
+        self.assertIn('Skipped  : 0', out)
+        self.assertTrue(all(row[5] for row in self.undo_rows()))
+
+    def test_both_ways_to_undo_say_the_same(self):
+        changed, gone, _ = (self.paper({'cited_by_count': 1}, work(5, {'2025': 5})) for _ in range(3))
+        self.refresh('--write-citations-table')
+        self.cur.execute('UPDATE "ResearchPaper" SET "RawData_Log" = \'{"cited_by_count": 6}\' WHERE "PaperID" = %s', (changed,))
+        self.cur.execute('DELETE FROM "Citations" WHERE "PaperID" = %s', (gone,))
+        self.cur.execute('DELETE FROM "CitationsHistory" WHERE "PaperID" = %s', (gone,))
+        self.cur.execute('DELETE FROM "Authors" WHERE "PaperID" = %s', (gone,))
+        self.cur.execute('DELETE FROM "ResearchPaper" WHERE "PaperID" = %s', (gone,))
+        after_the_run = self.everything()
+        by_run = self.script('--undo-run', self.run_id())
+        by_run_rows = self.everything()
+        self.assertNotEqual(by_run_rows, after_the_run)
+        self.assertEqual([row[5] for row in self.undo_rows()], [False, False, True])
+        # Put the run's values back, then the same undo from the file.
+        self.cur.execute('UPDATE "ResearchPaper" SET "CitationsByYear" = \'{"2025": 5}\', "RawData_Log" = \'{"cited_by_count": 5}\' '
+                         'WHERE "PaperID" = %s', (gone + 1,))
+        self.assertEqual(self.everything(), after_the_run)
+        by_file = self.script('--undo', str(self.audit_path))
+        self.assertEqual(self.everything(), by_run_rows)
+        self.assertEqual(by_run.splitlines()[2:], by_file.splitlines()[2:])
+        for line in ('Restored : 1', 'Skipped  : 2', f'paper {changed}: the total is now 6, this run wrote 5',
+                     f'paper {gone}: the paper no longer exists', '"CitationsHistory"'):
+            self.assertIn(line, by_run)
+
+    def test_a_second_undo_run_restores_nothing(self):
+        # The same total before and after: only UndoneAt tells that it was undone.
+        pid = self.paper({'cited_by_count': 5}, work(5, {'2025': 5}))
+        self.refresh()
+        self.assertNotIn('CitationsHistory', self.script('--undo-run', self.run_id()))
+        self.cur.execute('UPDATE "ResearchPaper" SET "CitationsByYear" = \'{"2026": 5}\' WHERE "PaperID" = %s', (pid,))
+        before = self.everything(), self.undo_rows()
+        out = self.script('--undo-run', self.run_id())
+        self.assertEqual((self.everything(), self.undo_rows()), before)
+        self.assertIn('Restored : 0', out)
+        self.assertIn(f'paper {pid}: already undone', out)
+
+    def test_undo_run_is_all_or_nothing(self):
+        for _ in range(2):
+            self.paper({'cited_by_count': 1}, work(5, {'2025': 5}))
+        self.refresh()
+        before, real, calls = (self.everything(), self.undo_rows()), rh.restore_paper, []
+
+        def crash_on_the_second(*a):
+            calls.append(a)
+            if len(calls) == 2:
+                raise RuntimeError('power cut')
+            real(*a)
+
+        with mock.patch.object(rh, 'restore_paper', crash_on_the_second), self.assertRaises(RuntimeError):
+            self.script('--undo-run', self.run_id())
+        self.assertEqual((self.everything(), self.undo_rows()), before)
+
+    def test_a_crash_in_the_middle_can_be_undone_from_the_database(self):
+        for n in (1, 2, 3):
+            self.paper({'cited_by_count': n}, work(9, {'2025': 9}))
+        before, real, calls = self.everything(), rh.write_paper, []
+
+        def crash_on_the_third(*a):
+            calls.append(a)
+            if len(calls) == 3:
+                raise RuntimeError('power cut')
+            real(*a)
+
+        with mock.patch.object(rh, 'write_paper', crash_on_the_third), self.assertRaises(RuntimeError):
+            self.refresh()
+        self.lose_the_files()
+        self.assertEqual(sum(a != b for a, b in zip(self.everything(), before)), 2)
+        self.assertEqual([row[1] for row in self.undo_rows()], [P1, P1 + 1])    # together or not at all
+        self.assertIn('Restored : 2', self.script('--undo-run', self.run_id()))
+        self.assertEqual(self.everything(), before)
+
+    def test_nothing_is_written_when_the_undo_row_cannot_be(self):
+        self.paper({'cited_by_count': 1}, work(9, {'2025': 9}))
+        before = self.everything()
+        self.cur.execute('ALTER TABLE "CitationRefreshUndo" ADD CONSTRAINT test_refuses CHECK ("PaperID" <> %s) NOT VALID', (P1,))
+        try:
+            with self.assertRaises(psycopg2.errors.CheckViolation):
+                self.refresh()
+        finally:
+            self.cur.execute('ALTER TABLE "CitationRefreshUndo" DROP CONSTRAINT test_refuses')
+        self.assertEqual((self.everything(), self.undo_rows()), (before, []))
+
+    def test_only_written_papers_have_an_undo_row(self):
+        self.one_of_each()
+        self.refresh(mode='--dry-run')
+        self.assertEqual(self.undo_rows(), [])
+        self.refresh()
+        self.assertEqual([row[1:4] for row in self.undo_rows()], [(P1, 10, 14), (P1 + 1, 5, 5)])
+
+    def test_without_the_table(self):
+        self.paper({'cited_by_count': 1, 'authors': 'S Harbiqui'}, None, source='Scholar')
+        before, asked = self.everything(), []
+        self.cur.execute('ALTER TABLE "CitationRefreshUndo" RENAME TO "CitationRefreshUndo_away"')
+        try:
+            self.assertEqual(self.refresh(mode='--dry-run')[0]['totals']['not_found'], 1)
+            real = self.works
+            self.works = mock.Mock(get=lambda doi: asked.append(doi))
+            for args in (('--apply', '--all', '--user', str(USER), *self.PAID), ('--undo-run', 'x'), ('--list-runs',)):
+                with self.subTest(args), self.assertRaises(SystemExit) as stop:
+                    self.script(*args)
+                self.assertIn('ERROR: ', str(stop.exception))
+                self.assertIn('backend/migrations/20270101_citation_refresh_undo.sql', str(stop.exception))
+            self.works = real
+        finally:
+            self.cur.execute('ALTER TABLE "CitationRefreshUndo_away" RENAME TO "CitationRefreshUndo"')
+        self.assertEqual((self.everything(), asked, self.searched, self.serp_searched), (before, [], [], []))
+        self.assertEqual(list(self.audits.glob('*.jsonl')), [])
+
+    def test_an_unknown_run_stops(self):
+        with self.assertRaises(SystemExit) as stop:
+            self.script('--undo-run', '20200101_000000_000000')
+        self.assertIn('ERROR: no run 20200101_000000_000000', str(stop.exception))
+
+    def test_list_runs(self):
+        for _ in range(2):
+            self.paper({'cited_by_count': 1}, work(5, {'2025': 5}))
+        self.refresh()
+        first = self.run_id()
+        self.script('--undo-run', first)
+        self.cur.execute('UPDATE "CitationRefreshUndo" SET "CreatedAt" = \'2026-03-04 05:06+00\' WHERE "RunID" = %s', (first,))
+        self.refresh()
+        second, = {row[0] for row in self.undo_rows()} - {first}
+        before = self.undo_rows()
+        lines = [line.split() for line in self.script('--list-runs').splitlines()]
+        ours = [line for line in lines if line and line[0] in (first, second)]
+        self.assertEqual([(line[0], *line[-2:]) for line in ours], [(second, '2', '0'), (first, '2', '2')])
+        self.assertEqual(ours[1][1:4], ['2026-03-04', '05:06', 'UTC'])
+        self.assertEqual(self.undo_rows(), before)
+
+    def test_the_run_id_is_in_what_the_button_keeps(self):
+        for n in range(20):
+            self.paper({'cited_by_count': 1}, work(5, title=f'Something else entirely about sand {n}'))
+        self.paper({'cited_by_count': 1}, work(5))
+        _, out = self.refresh('--write-citations-table')
+        self.assertIn(f'--undo-run {self.run_id()}', out[-1500:])
+        self.assertIn('DOI title differs     : 20', out[-1500:])
+
+    def test_the_migration_twice_and_its_rollback(self):
+        """In a schema of its own, so that the real table stays."""
+        def sql(suffix=''):
+            self.cur.execute(MIGRATION.with_name(MIGRATION.stem + suffix + '.sql').read_text(encoding='utf-8'))
+
+        self.cur.execute('CREATE SCHEMA citation_undo_test')
+        try:
+            self.cur.execute('SET search_path = citation_undo_test')
+            sql()
+            self.cur.execute('INSERT INTO "CitationRefreshUndo" VALUES (\'r\', 1, 2, 3, \'{}\')')
+            sql()
+            sql('_verify')
+            columns, constraints, runs, papers = self.cur.fetchone()
+            self.assertEqual(columns, 'RunID character varying(64) not null, PaperID integer not null, OldTotal integer not null, '
+                                      'NewTotal integer not null, Old jsonb not null, CreatedAt timestamp with time zone not null, '
+                                      'UndoneAt timestamp with time zone')
+            self.assertEqual((constraints, runs, papers), ('PRIMARY KEY ("RunID", "PaperID")', 1, 1))
+            sql('_rollback')
+            sql('_rollback')
+            self.cur.execute('SELECT to_regclass(\'"CitationRefreshUndo"\')')
+            self.assertIsNone(self.cur.fetchone()[0])
+        finally:
+            self.cur.execute('RESET search_path')
+            self.cur.execute('DROP SCHEMA citation_undo_test CASCADE')
 
     def test_undo_refuses_an_old_audit(self):
         path = self.audits / 'old.json'

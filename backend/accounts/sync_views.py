@@ -21,6 +21,41 @@ SCRAPER_DIR = BACKEND_DIR / 'scrapers'
 # scraper scripts themselves (so a direct CLI call can't bypass it).
 SYNC_COOLDOWN_DAYS = 7
 
+# Seconds each script of a job may run.
+SCRAPER_TIMEOUT = 600
+CITATION_REFRESH_TIMEOUT = 3600
+NEW_PAPERS_TIMEOUT = 3600
+VERIFY_TIMEOUT = 1800
+OPENALEX_NEW_PAPERS_TIMEOUT = 1800
+
+# The longest a job of each source can be 'queued' or 'running': all its script
+# timeouts, plus a margin for starting, killing and saving. The verification
+# after a single scrape is not in it: the job's final status is saved before it.
+_JOB_MARGIN = 900
+JOB_TIME_LIMITS = {
+    'scholar': SCRAPER_TIMEOUT + _JOB_MARGIN,
+    'orcid': SCRAPER_TIMEOUT + _JOB_MARGIN,
+    'manual': SCRAPER_TIMEOUT + _JOB_MARGIN,
+    'citations': CITATION_REFRESH_TIMEOUT + _JOB_MARGIN,
+    'scrape_new': (NEW_PAPERS_TIMEOUT + OPENALEX_NEW_PAPERS_TIMEOUT + 2 * VERIFY_TIMEOUT) + _JOB_MARGIN,
+}
+
+
+def fail_dead_jobs():
+    """Mark the jobs that died with the server as failed. A job runs on a thread
+    of the web process, so a restart leaves its row at 'queued' or 'running'
+    forever, and that row keeps the button disabled. A job with another source is
+    left alone: its run time is not known."""
+    with connection.cursor() as cur:
+        cur.execute('''
+            UPDATE "SyncJob" sj
+            SET "Status" = 'failed', "FinishedAt" = NOW(),
+                "ErrorMessage" = 'Stopped: the server restarted during this job'
+            FROM unnest(%s::text[], %s::int[]) AS l(source, seconds)
+            WHERE sj."Source" = l.source AND sj."Status" IN ('queued', 'running')
+              AND COALESCE(sj."StartedAt", sj."CreatedAt") < NOW() - l.seconds * INTERVAL '1 second'
+        ''', [list(JOB_TIME_LIMITS), list(JOB_TIME_LIMITS.values())])
+
 
 def check_sync_eligibility(user_id: int) -> dict:
     """Decide whether a researcher should be (re-)scraped. Returns a dict:
@@ -128,7 +163,7 @@ def _maybe_verify_after_scrape(run_token):
         result = subprocess.run(
             ['python', verifier_script, '--apply', '--import-run', str(import_run_id)],
             capture_output=True, text=True, encoding='utf-8', errors='replace',
-            env=env, timeout=1800, cwd=str(PROJECT_ROOT),
+            env=env, timeout=VERIFY_TIMEOUT, cwd=str(PROJECT_ROOT),
         )
         return {'ran': True, 'import_run_id': import_run_id, 'returncode': result.returncode}
     except subprocess.TimeoutExpired:
@@ -192,7 +227,7 @@ def _run_scraper(job_id, source, args, run_token=None):
         result = subprocess.run(
             cmd, capture_output=True, text=True,
             encoding='utf-8', errors='replace',
-            env=env, timeout=600, cwd=str(PROJECT_ROOT),
+            env=env, timeout=SCRAPER_TIMEOUT, cwd=str(PROJECT_ROOT),
         )
         ok = result.returncode == 0
 
@@ -448,7 +483,7 @@ def _run_citation_refresh(job_id, args):
     existing papers; never inserts papers or touches Authors links."""
     _run_project_script(job_id, [
         ('citation-refresh',
-         BACKEND_DIR / 'citations' / 'refresh_hybrid.py', args, 3600),
+         BACKEND_DIR / 'citations' / 'refresh_hybrid.py', args, CITATION_REFRESH_TIMEOUT),
     ])
 
 
@@ -490,15 +525,15 @@ def _run_new_papers_scrape(job_id, args, user_id=None):
         openalex_args += ['--user', str(user_id)]
     _run_project_script(job_id, [
         ('scrape-new-papers',
-         BACKEND_DIR / 'scrapers' / 'scholar_new_papers.py', args, 3600),
+         BACKEND_DIR / 'scrapers' / 'scholar_new_papers.py', args, NEW_PAPERS_TIMEOUT),
         ('affiliation-verify',
          BACKEND_DIR / 'affiliation_verifier.py',
-         ['--apply', '--source', 'Scholar'], 1800),
+         ['--apply', '--source', 'Scholar'], VERIFY_TIMEOUT),
         ('scrape-new-papers-openalex',
-         BACKEND_DIR / 'scrapers' / 'openalex_new_papers.py', openalex_args, 1800),
+         BACKEND_DIR / 'scrapers' / 'openalex_new_papers.py', openalex_args, OPENALEX_NEW_PAPERS_TIMEOUT),
         ('affiliation-verify-openalex',
          BACKEND_DIR / 'affiliation_verifier.py',
-         ['--apply', '--source', 'OpenAlex'], 1800),
+         ['--apply', '--source', 'OpenAlex'], VERIFY_TIMEOUT),
     ], incomplete_ok=('scrape-new-papers',))
 
 
@@ -543,6 +578,7 @@ def trigger_citation_refresh(request):
 
     # One refresh at a time — a concurrent run just duplicates API calls
     # (and SerpAPI spend) for nothing.
+    fail_dead_jobs()
     with connection.cursor() as cur:
         cur.execute('''
             SELECT "JobID" FROM "SyncJob"
@@ -626,6 +662,7 @@ def trigger_new_papers_scrape(request):
 
     # One incremental scrape at a time — concurrent runs race on the same
     # researchers and double the SerpAPI spend.
+    fail_dead_jobs()
     with connection.cursor() as cur:
         cur.execute('''
             SELECT "JobID" FROM "SyncJob"
@@ -676,6 +713,7 @@ def list_sync_jobs(request):
     if not request.user.has_litrix_perm('trigger_sync'):
         return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
 
+    fail_dead_jobs()        # the page disables its buttons from this list
     user_filter = request.GET.get('user_id')
     where = ['sj."TenantID" = %s']
     params = [request.user.tenant_id]
