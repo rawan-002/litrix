@@ -34,6 +34,7 @@ from preprint_filter import (
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'citations'))
 from openalex_client import OpenAlexClient
+from openalex_works import PAGINATION_COMPLETE, author_works_filter, fetch_works
 
 # No search_budget: this module's batch paths (fetch_works_by_orcid,
 # openalex_works_by_author_id) only ever use free filter/single-entity
@@ -125,26 +126,13 @@ def openalex_search_authors(name, affiliation=None):
     return (data or {}).get("results", []) or []
 
 
-def openalex_works_by_author_id(author_id, max_pages=10):
-    works = []
-    cursor = "*"
-    aid = author_id.strip()
-    if not aid.startswith("A") and not aid.startswith("https://"):
-        aid = "A" + aid.lstrip("A")
-    for _ in range(max_pages):
-        data = openalex_get("works", {
-            "filter": f"author.id:{aid}",
-            "per-page": 200,
-            "cursor": cursor,
-        })
-        if not data:
-            break
-        results = data.get("results") or []
-        works.extend(results)
-        cursor = (data.get("meta") or {}).get("next_cursor")
-        if not cursor or not results:
-            break
-        time.sleep(0.2)
+def openalex_works_by_author_id(author_id):
+    """All works of an OpenAlex author. A list that is not complete is returned
+    as far as it was read, with a warning in the output."""
+    works, status = fetch_works(openalex_get, author_works_filter(author_id))
+    if status != PAGINATION_COMPLETE:
+        print(f"  [openalex] WARNING: the works list of {author_id} is not complete ({status}): "
+              f"only {len(works)} works were read.")
     return works
 
 
@@ -739,7 +727,7 @@ def _authorships(w):
 
 def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_run_id=None,
               source_record_id=None, known_venue_names=frozenset(), link=None,
-              update_citations=True, hold=None, preview=None):
+              update_citations=True, hold=None, preview=None, narrow=None):
     """Store one fetched work and link `member` (author_linking.load_member())
     to it when the evidence allows. Used by every importer that starts from
     an ORCID, OpenAlex or Scopus author ID.
@@ -747,7 +735,9 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
     hold: a function that says why a NEW work must wait for a person: (reason,
     the stored papers it may be a duplicate of), or None. Such a work is not
     stored: action 'held', with 'reason' and 'similar'. preview: see find_existing_paper(), used only with
-    apply=False.
+    apply=False. narrow: a function that gets the Decision of author_linking.decide()
+    and returns it, or a more careful one: it may send a link to review, never
+    the other way.
 
     Returns {'paper_id', 'was_new', 'action', 'report'}, and 'doi_fill' for a
     stored paper that gets this DOI. `action` is one of
@@ -791,7 +781,8 @@ def sync_work(cur, w, member, criteria, *, apply=True, tenant_id=None, import_ru
         if ships is None:
             ships = _authorships(w)
         found, failed = author_linking.judge(ships, doi, member)
-        return author_linking.decide(state, member, found, failed)
+        decision = author_linking.decide(state, member, found, failed)
+        return narrow(decision) if narrow else decision
 
     decision = decide(existing and existing[0])
     paper_id, was_new = existing and existing[0], not existing

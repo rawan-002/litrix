@@ -86,6 +86,10 @@ REASONS = {
     'lookup_failed': 'A source did not answer',
     'unlinked_by_hand': 'This member was unlinked from this paper by hand',
     'decided_in_review': 'This suggestion was already decided on the review page',
+    # From the works of the university (scrapers/openalex_new_papers.py --institution).
+    'several_members': 'More than one member fits this author: choose the right one',
+    'name_spelling': "The printed name is spelled a little differently from the member's: check that it is the same "
+                     "person",
     # From a Web of Science export (wos_service/upload.py).
     'researcher_id_other_name': "The member's ResearcherID is beside a different name",
     'researcher_id_differs': 'Same name, but Web of Science lists a different ResearcherID than the member\'s',

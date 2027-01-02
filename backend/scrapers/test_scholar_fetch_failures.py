@@ -10,9 +10,11 @@ GoogleSearch and requests.get are replaced, so nothing reaches the network.
 import io
 import json
 import os
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -176,7 +178,7 @@ class NewPapersTests(FetchTest):
 
     def test_a_failed_account_check_only_warns(self):
         self.member('a')
-        code, out, _ = self.run_main(new_papers, ['--apply'], {('a', 0): page(article(1, 2019))}, left=DOWN)
+        code, out, _ = self.run_main(new_papers, ['--apply'], {('a', 0): page(article(1, 2018))}, left=DOWN)
         self.assertEqual(code, 0)
         self.assertIn('[warning] Could not read the remaining SerpAPI searches (ConnectionError)', out)
         self.assertIn('up to date', out)
@@ -215,6 +217,29 @@ class NewPapersTests(FetchTest):
             ('a', 0): page(*(article(n) for n in range(100))), ('a', 100): NOTHING})
         self.assertEqual(code, 0)
         self.assertNotIn('[error]', out)
+
+    def newest(self, uid, year):
+        self.cur.execute('UPDATE "ResearchPaper" SET "PubYear" = %s WHERE "PaperID" IN '
+                         '(SELECT "PaperID" FROM "Authors" WHERE "UserID" = %s)', [year, uid])
+
+    def test_the_walk_stops_one_year_before_the_newest_stored_paper(self):
+        this_year = date.today().year
+        for name, newest, taken, too_old in (('next year', this_year + 1, this_year - 1, this_year - 2),
+                                             ('this year', this_year, this_year - 1, this_year - 2),
+                                             ('earlier', 2020, 2019, 2018)):
+            with self.subTest(name):
+                self.cur.execute('UPDATE "Users" SET "Scholar_ID" = NULL')
+                self.newest(self.member('a'), newest)
+                n = newest * 10
+                code, out, _ = self.run_main(new_papers, ['--apply'], {('a', 0): page(
+                    article(n, taken), article(n + 1, too_old), article(n + 2, this_year))})
+                # The last one is behind the article that stops the walk.
+                self.assertEqual((code, self.stored(n), self.stored(n + 1), self.stored(n + 2)), (0, 1, 0, 0))
+
+    def test_stored_2027_a_late_2026_article_is_taken(self):
+        self.newest(self.member('a'), 2027)
+        self.run_main(new_papers, ['--apply'], {('a', 0): page(article(1, 2026), article(2, 2024))})
+        self.assertEqual((self.stored(1), self.stored(2)), (1, 0))
 
     def test_budget_says_where_to_continue(self):
         a, _ = self.member('a'), self.member('b')
@@ -276,14 +301,68 @@ class WebsiteTests(unittest.TestCase):
         self.assertEqual(self.job(sync, (1, '')), ('failed', 'The script stopped with exit code 1.', 1))
         self.assertEqual(self.job(sync, (0, 'noise'))[:2], ('completed', None))
 
-    def test_new_papers_job_fails_but_finishes_its_steps(self):
-        run = lambda: sync_views._run_new_papers_scrape(1, ['--apply'])  # noqa: E731
-        ok = (0, '')
-        self.assertEqual(self.job(run, (3, 'ERROR: The run stopped: no searches.'), ok, ok, ok),
-                         ('failed', '[scrape-new-papers] The run stopped: no searches.', 4))
-        self.assertEqual(self.job(run, (1, 'boom')), ('failed', '[scrape-new-papers] boom', 1))
-        self.assertEqual(self.job(run, ok, (3, 'x'))[2], 2)     # only the Scholar step may be incomplete
-        self.assertEqual(self.job(run, ok, ok, ok, ok), ('completed', None, 4))
+    SCHOLAR, ALBAHA_1, MEMBERS, UNIVERSITY, ALBAHA_2 = STEPS = (
+        'scrape-new-papers', 'affiliation-verify', 'scrape-new-papers-openalex',
+        'scrape-new-papers-openalex-institution', 'affiliation-verify-openalex')
+    UNREAD = ' Google Scholar was not read completely. The next steps search OpenAlex and do not need it.'
+
+    def new_papers_job(self, user_id=None, **results):
+        """(status, message, [(script, arguments, timeout)]). results: what a step
+        does when it does not succeed: (exit code, stderr) or an exception."""
+        cur, ran = MagicMock(), []
+        cur.__enter__.return_value = cur
+        steps = [s for s in self.STEPS if not (user_id and s == self.UNIVERSITY)]
+        bad = {getattr(self, name): result for name, result in results.items()}
+
+        def run(cmd, timeout=None, **kw):
+            ran.append((os.path.basename(cmd[1]), cmd[2:], timeout))
+            result = bad.get(steps[len(ran) - 1], (0, ''))
+            if isinstance(result, Exception):
+                raise result
+            return SimpleNamespace(returncode=result[0], stdout='', stderr=result[1])
+        with patch.object(sync_views, 'connection', MagicMock(cursor=lambda: cur)), \
+                patch.object(sync_views.subprocess, 'run', side_effect=run):
+            sync_views._run_new_papers_scrape(1, ['--apply', '--budget', '9'], user_id)
+        final = [c.args[1] for c in cur.execute.call_args_list if '"ErrorMessage"' in c.args[0]][-1]
+        return final[0], final[1], ran
+
+    def test_the_steps_in_their_order(self):
+        script, flag = 'openalex_new_papers.py', '--include-scholar-members'
+        status, message, ran = self.new_papers_job()
+        self.assertEqual((status, message, len(ran)), ('completed', None, 5))
+        self.assertEqual(ran[0], ('scholar_new_papers.py', ['--apply', '--budget', '9'], 3600))
+        self.assertEqual(ran[1][1:], (['--apply', '--source', 'Scholar'], 1800))
+        self.assertEqual(ran[2:4], [(script, ['--apply', flag], 3600), (script, ['--apply', '--institution'], 1800)])
+        self.assertEqual(ran[4][1:], (['--apply', '--source', 'OpenAlex'], 1800))
+
+    def test_one_researcher_skips_the_university_step(self):
+        status, message, ran = self.new_papers_job(user_id=106)
+        self.assertEqual((status, message, len(ran)), ('completed', None, 4))
+        self.assertEqual(ran[2][1], ['--apply', '--include-scholar-members', '--user', '106'])
+        self.assertFalse([1 for _, args, _ in ran if '--institution' in args])
+        self.assertEqual(ran[3][1], ['--apply', '--source', 'OpenAlex'])
+
+    def test_no_searches_left_still_runs_the_openalex_steps(self):
+        reason = 'The run stopped: No SerpAPI searches are left on the account. Not read: 0.'
+        status, message, ran = self.new_papers_job(SCHOLAR=(3, f'ERROR: {reason}'))
+        self.assertEqual((status, message, len(ran)), ('failed', f'[scrape-new-papers] {reason}{self.UNREAD}', 5))
+
+    def test_a_failed_university_step_does_not_stop_the_affiliation_check(self):
+        label = f'[{self.UNIVERSITY}]'
+        for result, text in (((3, 'ERROR: Not all works.'), 'Not all works.'), ((1, 'boom'), 'boom'),
+                             (subprocess.TimeoutExpired('x', 1800), 'Timeout (30min)'), (OSError('no python'), 'no python')):
+            with self.subTest(text):
+                status, message, ran = self.new_papers_job(UNIVERSITY=result)
+                self.assertEqual((status, message, len(ran)), ('failed', f'{label} {text}', 5))
+                self.assertEqual(ran[4][1], ['--apply', '--source', 'OpenAlex'])
+
+    def test_other_failures_still_stop_the_job(self):
+        for step, result, count in (('SCHOLAR', (1, 'boom'), 1), ('ALBAHA_1', (3, 'x'), 2), ('MEMBERS', (3, 'x'), 3),
+                                    ('MEMBERS', subprocess.TimeoutExpired('x', 3600), 3)):
+            with self.subTest(step=step, result=result):
+                status, message, ran = self.new_papers_job(**{step: result})
+                self.assertEqual((status, len(ran)), ('failed', count))
+                self.assertNotIn(self.UNREAD, message)
 
 
 if __name__ == '__main__':

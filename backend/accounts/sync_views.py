@@ -26,7 +26,8 @@ SCRAPER_TIMEOUT = 600
 CITATION_REFRESH_TIMEOUT = 3600
 NEW_PAPERS_TIMEOUT = 3600
 VERIFY_TIMEOUT = 1800
-OPENALEX_NEW_PAPERS_TIMEOUT = 1800
+OPENALEX_NEW_PAPERS_TIMEOUT = 3600   # every active member with an OpenAlex ID, about 25 minutes
+OPENALEX_INSTITUTION_TIMEOUT = 1800
 
 # The longest a job of each source can be 'queued' or 'running': all its script
 # timeouts, plus a margin for starting, killing and saving. The verification
@@ -37,7 +38,8 @@ JOB_TIME_LIMITS = {
     'orcid': SCRAPER_TIMEOUT + _JOB_MARGIN,
     'manual': SCRAPER_TIMEOUT + _JOB_MARGIN,
     'citations': CITATION_REFRESH_TIMEOUT + _JOB_MARGIN,
-    'scrape_new': (NEW_PAPERS_TIMEOUT + OPENALEX_NEW_PAPERS_TIMEOUT + 2 * VERIFY_TIMEOUT) + _JOB_MARGIN,
+    'scrape_new': (NEW_PAPERS_TIMEOUT + OPENALEX_NEW_PAPERS_TIMEOUT + OPENALEX_INSTITUTION_TIMEOUT
+                   + 2 * VERIFY_TIMEOUT) + _JOB_MARGIN,
 }
 
 
@@ -406,12 +408,13 @@ def trigger_sync(request):
     }, status=201)
 
 
-def _run_project_script(job_id, steps, incomplete_ok=()):
+def _run_project_script(job_id, steps, incomplete_ok=None, may_fail=()):
     """Background runner for repo-level maintenance jobs built from sequential
     steps. `steps` is a list of (label, script_path, args, timeout) tuples;
-    they run in order and a failure aborts the chain, except EXIT_INCOMPLETE from
-    a step in `incomplete_ok`: the job fails, the next steps run. Lifecycle mirrors
-    _run_scraper (queued → running → completed/failed), with each step's
+    they run in order and a failure aborts the chain, with two exceptions: the job
+    fails, but the next steps run. EXIT_INCOMPLETE from a step in `incomplete_ok`
+    ({label: what to add to its message}), and any failure of a step in `may_fail`.
+    Lifecycle mirrors _run_scraper (queued → running → completed/failed), with each step's
     stdout tail captured into Metadata."""
     with connection.cursor() as cur:
         cur.execute(
@@ -432,6 +435,7 @@ def _run_project_script(job_id, steps, incomplete_ok=()):
     env = os.environ.copy()
     env['PYTHONIOENCODING'] = 'utf-8'
 
+    incomplete_ok = incomplete_ok or {}
     tails = []
     status_final, error_msg = 'completed', None
     for label, script_path, args, timeout in steps:
@@ -445,19 +449,24 @@ def _run_project_script(job_id, steps, incomplete_ok=()):
             tails.append(f'=== {label} ===\n' + (result.stdout or '')[-1500:])
             if result.returncode != 0:
                 status_final = 'failed'
+                incomplete = label in incomplete_ok and result.returncode == EXIT_INCOMPLETE
                 message = f'[{label}] ' + _failure_message(result)
+                if incomplete:
+                    message += f' {incomplete_ok[label]}'
                 error_msg = f'{error_msg} {message}' if error_msg else message
-                if label in incomplete_ok and result.returncode == EXIT_INCOMPLETE:
+                if incomplete or label in may_fail:
                     continue
                 break
         except subprocess.TimeoutExpired:
             status_final = 'failed'
             error_msg = f"{error_msg or ''} [{label}] Timeout ({timeout // 60}min)".strip()
-            break
+            if label not in may_fail:
+                break
         except Exception as e:
             status_final = 'failed'
             error_msg = f"{error_msg or ''} [{label}] {e}".strip()
-            break
+            if label not in may_fail:
+                break
 
     # Same reasoning as above - the connection may have gone idle-stale
     # again over however long the loop just took; force a fresh one before
@@ -492,37 +501,43 @@ def _run_new_papers_scrape(job_id, args, user_id=None):
     always be followed by the affiliation check (user requirement).
 
     Step 1 (scholar_new_papers.py) fetches each researcher's Scholar profile
-    newest-first and stops at the first paper older than their latest stored
-    PubYear; existing papers and LastSyncedAt are left alone. Step 2 runs the
+    newest-first and stops at the first paper more than a year older than their
+    latest stored PubYear; existing papers and LastSyncedAt are left alone. Step 2 runs the
     multi-tier Al-Baha check (OpenAlex → Crossref → PDF → publisher HTML) over
     the still-unverified Scholar papers, including whatever step 1 inserted.
     Confirmed non-Al-Baha papers get AffiliationVerified=FALSE and drop out of
     the dashboards; unresolvable ones stay NULL for manual review.
 
-    Step 3 (openalex_new_papers.py, added 2026-08-10) covers researchers who
-    have NO Scholar_ID but DO have a confirmed Researcher.OpenAlex_AuthorID -
-    completely disjoint from step 1's Scholar_ID-based selection (see that
-    script's own WHERE clause: OpenAlex_AuthorID IS NOT NULL AND Scholar_ID
-    IS NULL), so a researcher with both identifiers is step 1's alone and is
-    never touched here. Free API, no --budget needed.
+    Step 3 (openalex_new_papers.py --include-scholar-members) reads the OpenAlex
+    works of every active member with a confirmed Researcher.OpenAlex_AuthorID, with
+    or without a Scholar_ID: free, so it still finds papers when the SerpAPI searches
+    have run out. It changes no citation counts, and no LastSyncedAt of a member with
+    a Scholar_ID.
 
-    Step 4 mirrors step 2 exactly, for the OpenAlex-sourced papers step 3 just
-    inserted: a paper existing under a researcher's name is NOT the same
+    Step 4 (openalex_new_papers.py --institution) reads the works of the university
+    itself, for papers that OpenAlex put on another author profile than the member's.
+    Skipped for a run of one researcher. When it fails, the job says so and step 5
+    still runs.
+
+    Step 5 mirrors step 2 exactly, for the OpenAlex-sourced papers steps 3 and 4
+    just inserted: a paper existing under a researcher's name is NOT the same
     claim as "this paper is actually Al-Baha's" (the whole reason step 2
     exists for Scholar) - that risk applies identically to OpenAlex-sourced
     papers, so it gets the same multi-tier check, just filtered to
     --source OpenAlex instead of Scholar. affiliation_verifier.py already
     accepts 'OpenAlex' as a --source value (no changes needed there).
 
-    Steps 1-2 are completely UNCHANGED by this addition - same args, same
-    order, same all-or-nothing chain behavior (a failed step still aborts
-    the rest, matching _run_project_script's existing contract) - so a
-    Scholar-only run behaves exactly as it did before this function grew
-    two more steps.
+    A failed step still aborts the rest, except step 1 when it could not read every
+    Scholar profile (EXIT_INCOMPLETE) and step 4.
     """
-    openalex_args = ['--apply']
+    openalex_args = ['--apply', '--include-scholar-members']
     if user_id:
         openalex_args += ['--user', str(user_id)]
+    institution = [] if user_id else [
+        ('scrape-new-papers-openalex-institution',
+         BACKEND_DIR / 'scrapers' / 'openalex_new_papers.py', ['--apply', '--institution'],
+         OPENALEX_INSTITUTION_TIMEOUT),
+    ]
     _run_project_script(job_id, [
         ('scrape-new-papers',
          BACKEND_DIR / 'scrapers' / 'scholar_new_papers.py', args, NEW_PAPERS_TIMEOUT),
@@ -531,10 +546,14 @@ def _run_new_papers_scrape(job_id, args, user_id=None):
          ['--apply', '--source', 'Scholar'], VERIFY_TIMEOUT),
         ('scrape-new-papers-openalex',
          BACKEND_DIR / 'scrapers' / 'openalex_new_papers.py', openalex_args, OPENALEX_NEW_PAPERS_TIMEOUT),
+        *institution,
         ('affiliation-verify-openalex',
          BACKEND_DIR / 'affiliation_verifier.py',
          ['--apply', '--source', 'OpenAlex'], VERIFY_TIMEOUT),
-    ], incomplete_ok=('scrape-new-papers',))
+    ], incomplete_ok={
+        'scrape-new-papers': 'Google Scholar was not read completely. '
+                             'The next steps search OpenAlex and do not need it.',
+    }, may_fail=('scrape-new-papers-openalex-institution',))
 
 
 @api_view(['POST'])

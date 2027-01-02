@@ -26,7 +26,7 @@ from accounts import sync_views  # noqa: E402
 
 MESSAGE = 'Stopped: the server restarted during this job'
 # The longest run of each source in minutes: the sum of its script timeouts.
-LONGEST = {'citations': 60, 'scrape_new': 150, 'scholar': 10, 'orcid': 10, 'manual': 10}
+LONGEST = {'citations': 60, 'scrape_new': 210, 'scholar': 10, 'orcid': 10, 'manual': 10}
 BUTTONS = {'citations': sync_views.trigger_citation_refresh, 'scrape_new': sync_views.trigger_new_papers_scrape}
 
 

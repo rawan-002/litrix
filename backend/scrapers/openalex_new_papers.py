@@ -28,6 +28,18 @@ the citation counts of stored papers (the citation refresh does that) nor
 LastSyncedAt of a member with a Scholar_ID (their Scholar sync did not run, and
 it would start the 7-day wait).
 
+--institution reads the works of Al-Baha University since 1 January of last
+year instead of the works of each member, for papers that OpenAlex put on
+another author profile than the member's. A stored work is left untouched,
+whatever its state. Of the others, an active member of the Al-Baha tenant is a
+candidate only through an author whose own printed address is Al-Baha, and our
+college by college_match() (when that is unclear: only for a Computer Science
+topic), and whose name, ORCID or OpenAlex ID fits. A candidate is not a link:
+the work goes through sync_work() like any other, so a name alone ends in
+Author Reconciliation. When two members fit the same author, both go there. It
+changes no citation counts and no LastSyncedAt. Exit code 3 when the list of
+the university's works could not be read completely.
+
 A new work whose title is very similar to a stored paper of the same member is
 HELD: not stored, only listed (RunPapers.hold()). So is every new work with a
 repository DOI (Zenodo): anybody can deposit anything there, also as an
@@ -56,12 +68,14 @@ USAGE:
     python scrapers/openalex_new_papers.py --apply              # all eligible
     python scrapers/openalex_new_papers.py --apply --user 106   # one researcher
     python scrapers/openalex_new_papers.py --dry-run --include-scholar-members
+    python scrapers/openalex_new_papers.py --dry-run --institution
 """
 import re
 import sys
 import time
 import json
 import argparse
+from collections import namedtuple
 from difflib import SequenceMatcher
 from functools import partial
 from pathlib import Path
@@ -69,7 +83,7 @@ from datetime import date, datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from orcid import (  # noqa: E402
-    db, openalex_get, normalize_title,
+    _authorships, db, find_existing_paper, openalex_get, normalize_title,
     StoredPaper, link_author, print_link_report, is_preprint_record, source_record_id_for_work, sync_work,
     work_doi,
 )
@@ -79,8 +93,18 @@ from orcid import (  # noqa: E402
 # does -- Phase 3.2, Slice 5.
 from analytics import import_provenance  # noqa: E402
 import author_linking  # noqa: E402
+# On the path like analytics above (orcid adds citations/ too).
+from openalex_works import (  # noqa: E402
+    FETCH_FAILED, PAGINATION_COMPLETE, PAGINATION_INCOMPLETE, author_works_filter, fetch_works,
+)
+from author_affiliation import OPENALEX_LIST_AUTHOR_CAP  # noqa: E402
 from non_paper_filter import print_skipped, skipped_line  # noqa: E402
 from preprint_filter import is_review_only_preprint_doi, should_auto_exclude_preprint  # noqa: E402
+
+ALBAHA_INSTITUTION_ID = 'I52207611'   # Al-Baha University in OpenAlex
+ALBAHA_TENANT_SLUG = 'albaha-ccit'
+COMPUTER_SCIENCE = 'fields/17'        # primary_topic.field of OpenAlex
+EXIT_INCOMPLETE = 3                   # as in scholar_new_papers.py
 
 INTER_RESEARCHER_SLEEP = 0.6  # be gentle with OpenAlex's free/polite pool
 
@@ -93,58 +117,17 @@ REPORTS_DIR = Path(__file__).resolve().parent.parent / 'reports'
 # -----------------------------------------------------------------------------
 # Pagination-status-aware works fetch
 # -----------------------------------------------------------------------------
-# Deliberately NOT a change to orcid.py's openalex_works_by_author_id() --
-# that function has other live, already-committed call sites (orcid.py's own
-# --openalex-id CLI path, an internal ORCID/OpenAlex merge helper, and
-# scrapers/scopus.py) that this fix must not touch or risk. This is a
-# separate, narrowly-scoped function used only by this script.
-#
-# The bug this exists to close: orcid.openalex_works_by_author_id() returns
-# a bare list in ALL THREE of these cases, identically and silently:
-#   (a) genuine completion (cursor/results ran out naturally)
-#   (b) an openalex_get() call failed outright
-#   (c) max_pages was exhausted while OpenAlex's own next_cursor said there
-#       was still more data waiting (i.e. this specific author has more than
-#       max_pages * per-page works)
-# A caller has no way to tell (a) apart from (b)/(c) from the return value
-# alone -- a truncated/failed fetch looks exactly like "this researcher
-# genuinely has this many papers, no more."
-PAGINATION_COMPLETE = 'pagination_complete'
-PAGINATION_INCOMPLETE = 'pagination_incomplete'
-FETCH_FAILED = 'fetch_failed'
+# orcid.openalex_works_by_author_id() returns a bare list, so its callers cannot
+# tell a complete list from one that was cut or failed half way. This script
+# needs to: a cut list looks exactly like "this researcher has no more papers".
 
 
-def openalex_works_with_status(author_id, max_pages=10):
-    """Same retrieval logic and endpoint as orcid.openalex_works_by_author_id()
-    (per-page 200, cursor pagination), but returns (works, status) instead of
-    a bare list. `status` is one of PAGINATION_COMPLETE / PAGINATION_INCOMPLETE
-    / FETCH_FAILED -- see module-level note above for what each means. Only
-    PAGINATION_COMPLETE means `works` is safe to treat as this author's full,
-    current work list; the other two mean `works` (even if non-empty, from
-    pages fetched before a later failure) must not be trusted as complete.
-    """
-    works = []
-    cursor = "*"
-    aid = author_id.strip()
-    if not aid.startswith("A") and not aid.startswith("https://"):
-        aid = "A" + aid.lstrip("A")
-    for _ in range(max_pages):
-        data = openalex_get("works", {
-            "filter": f"author.id:{aid}",
-            "per-page": 200,
-            "cursor": cursor,
-        })
-        if not data:
-            return works, FETCH_FAILED
-        results = data.get("results") or []
-        works.extend(results)
-        cursor = (data.get("meta") or {}).get("next_cursor")
-        if not cursor or not results:
-            return works, PAGINATION_COMPLETE
-        time.sleep(0.2)
-    # max_pages exhausted while a cursor (and results) were still present on
-    # the last page fetched -- there IS more data we chose not to fetch.
-    return works, PAGINATION_INCOMPLETE
+def openalex_works_with_status(author_id):
+    """(works, status) of one author. Only PAGINATION_COMPLETE means that
+    `works` is the author's full, current list; with PAGINATION_INCOMPLETE and
+    FETCH_FAILED it must not be trusted, even when it is not empty. See
+    citations/openalex_works.py."""
+    return fetch_works(openalex_get, author_works_filter(author_id))
 
 
 def _eligible_researchers(cur, only_user=None, include_scholar_members=False):
@@ -167,6 +150,130 @@ def _eligible_researchers(cur, only_user=None, include_scholar_members=False):
     return cur.fetchall()
 
 
+def _new_record(user_id, name, identifier, apply_mode):
+    """The run-report dict of one member, before anything happened."""
+    record = {
+        'researcher_id': user_id, 'name': name, 'member': name, 'identifier_used': identifier,
+        'source': 'openalex', 'started_at': datetime.now(timezone.utc).isoformat(), 'finished_at': None,
+        'papers_found': 0, 'papers_new': 0, 'papers_updated': 0,
+        'papers_failed': 0, 'status': None, 'error': None,
+        'pagination_status': None,
+        # Works that were not linked, and why (author_linking.report_line()).
+        'papers_to_review': 0, 'papers_report_only': 0, 'papers_blocked': 0, 'link_report': [],
+        # Works that are not papers (non_paper_filter.skipped_line()).
+        'papers_skipped': 0, 'skipped_works': [],
+        # New works that a person must look at first (HELD_REASONS): not stored.
+        'papers_held': 0, 'held_works': [],
+        'doi_fills': [],  # stored papers without a DOI that get one
+    }
+    if not apply_mode:
+        record['new_works'] = []  # every work that is not stored yet, with its decision
+    return record
+
+
+def _sync_works(cur, record, works, user_id, name, apply_mode, criteria, *, openalex_id=None, tenant_id=None,
+                import_run_id=None, seen_source_record_ids, papers=None, update_citations=True, candidates=None):
+    """Put works through sync_work() for one member and count the results in
+    `record`. candidates: {OpenAlex work ID: Candidate}, only with --institution."""
+    candidates = candidates or {}
+    member = author_linking.load_member(cur.connection, user_id, openalex_id=openalex_id)
+    record['member'] = member.get('display') or name  # in English
+
+    if papers:
+        sync = partial(sync_work, hold=partial(papers.hold, cur, user_id), preview=papers)
+    else:
+        sync = sync_work
+
+    def count(result, w):
+        skipped, held = result['action'] == 'skipped', result['action'] == 'held'
+        # A paper this dry run would have stored for another member is
+        # still a new work for this one.
+        shared = is_planned(result['paper_id']) and result['action'] != author_linking.ALREADY and not skipped
+        if not apply_mode and (result['was_new'] or shared or skipped and not result['paper_id']):
+            line = skipped_line(w, result.get('reason'))
+            new = {
+                'title': line['title'], 'doi': line['doi'], 'year': w.get('publication_year'),
+                'type': line['type'], 'decision': result['action'],
+                'reason': line['reason'] or (result['report'] or {}).get('reason')}
+            candidate = candidates.get(w.get('id'))
+            if candidate:
+                new.update(printed_name=candidate.author['name'],
+                           printed_address=' | '.join(candidate.author['affiliations']))
+            record['new_works'].append(new)
+        if is_planned(result['paper_id']):  # not a PaperID
+            for part in (result, result['report'], result.get('doi_fill')):
+                if part:
+                    part['paper_id'] = None
+        if skipped:
+            record['papers_skipped'] += 1
+            record['skipped_works'].append(skipped_line(w, result['reason'], result['paper_id']))
+            return
+        if held:
+            record['papers_held'] += 1
+            record['held_works'].append({
+                'title': (w.get('title') or '').strip(), 'doi': work_doi(w), 'year': w.get('publication_year'),
+                'type': w.get('type'), 'reason': result['reason'], 'similar': result['similar']})
+            return
+        if result.get('doi_fill'):
+            record['doi_fills'].append(result['doi_fill'])
+        stored = result['was_new'] and result['action'] != author_linking.REPORT
+        if stored or not result['was_new']:
+            record['papers_new' if stored else 'papers_updated'] += 1
+        if result['report']:
+            record['link_report'].append(result['report'])
+            record[{author_linking.REVIEW: 'papers_to_review', author_linking.REPORT: 'papers_report_only',
+                    author_linking.BLOCKED: 'papers_blocked'}[result['action']]] += 1
+
+    mine = set()
+    for w in works:
+        title = (w.get('title') or '').strip()
+        norm = normalize_title(title) if title else ''
+        source_record_id = source_record_id_for_work(w, norm)
+        if source_record_id in mine:
+            print(f'    duplicate in run, skipped (no record): {source_record_id}')
+            continue
+        mine.add(source_record_id)
+        by_candidate = _by_candidate(cur, papers, candidates.get(w.get('id')))
+        if not apply_mode:
+            # The same decision as --apply, so the preview is honest. Reads only.
+            result = sync(cur, w, member, criteria, apply=False, **by_candidate)
+            if papers:
+                papers.note(cur, user_id, result)
+            count(result, w)
+            continue
+        if source_record_id in seen_source_record_ids:  # another member's paper too
+            source_record_id += f'|user:{user_id}'
+        seen_source_record_ids.add(source_record_id)
+
+        try:
+            cur.execute('SAVEPOINT sp_researcher_paper')
+            result = sync(
+                cur, w, member, criteria, tenant_id=tenant_id,
+                import_run_id=import_run_id, source_record_id=source_record_id, link=link_author,
+                update_citations=update_citations, **by_candidate,
+            )
+            if papers:
+                papers.note(cur, user_id, result)
+            if result['action'] == 'skipped':
+                cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
+            else:
+                cur.execute('RELEASE SAVEPOINT sp_researcher_paper')
+            count(result, w)
+        except Exception as e:
+            cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
+            record['papers_failed'] += 1
+            print(f'    [error] one paper for {name}: {e}')
+            if import_run_id is not None:
+                try:
+                    import_provenance.record_failure_independently_psycopg2(
+                        db, import_run_id, tenant_id, user_id, source_record_id,
+                        'FAILED', f"{type(e).__name__}: {e}"[:500],
+                    )
+                except Exception as record_exc:
+                    print(f'    WARNING: failed to record FAILED for {source_record_id}: '
+                          f'{type(record_exc).__name__}: {record_exc}', file=sys.stderr)
+
+
 def process_researcher(cur, user_id, name, openalex_id, apply_mode,
                         tenant_id=None, import_run_id=None, seen_source_record_ids=None,
                         papers=None, update_citations=True, update_last_synced=True):
@@ -185,23 +292,7 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
     papers: the RUN's RunPapers."""
     if seen_source_record_ids is None:
         seen_source_record_ids = set()
-    started_at = datetime.now(timezone.utc).isoformat()
-    record = {
-        'researcher_id': user_id, 'name': name, 'member': name, 'identifier_used': openalex_id,
-        'source': 'openalex', 'started_at': started_at, 'finished_at': None,
-        'papers_found': 0, 'papers_new': 0, 'papers_updated': 0,
-        'papers_failed': 0, 'status': None, 'error': None,
-        'pagination_status': None,
-        # Works that were not linked, and why (author_linking.report_line()).
-        'papers_to_review': 0, 'papers_report_only': 0, 'papers_blocked': 0, 'link_report': [],
-        # Works that are not papers (non_paper_filter.skipped_line()).
-        'papers_skipped': 0, 'skipped_works': [],
-        # New works that a person must look at first (HELD_REASONS): not stored.
-        'papers_held': 0, 'held_works': [],
-        'doi_fills': [],  # stored papers without a DOI that get one
-    }
-    if not apply_mode:
-        record['new_works'] = []  # every work that is not stored yet, with its decision
+    record = _new_record(user_id, name, openalex_id, apply_mode)
     try:
         author = openalex_get(f'authors/{openalex_id}')
         expected_count = (author or {}).get('works_count')
@@ -214,7 +305,7 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
         # truncated or failed fetch returns the exact same shape as a
         # genuine result -- pagination_status is the only thing that tells
         # them apart. This catches both an outright API failure AND an
-        # author with more works than max_pages*per-page can reach (neither
+        # author with more works on one day than OpenAlex returns (neither
         # of which the works_count comparison below is guaranteed to catch:
         # see openalex_works_with_status()'s docstring).
         if pagination_status != PAGINATION_COMPLETE:
@@ -247,96 +338,9 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
             record['finished_at'] = datetime.now(timezone.utc).isoformat()
             return record
 
-        member = author_linking.load_member(cur.connection, user_id, openalex_id=openalex_id)
-        record['member'] = member.get('display') or name  # in English
-
-        if papers:
-            sync = partial(sync_work, hold=partial(papers.hold, cur, user_id), preview=papers)
-        else:
-            sync = sync_work
-
-        def count(result, w):
-            skipped, held = result['action'] == 'skipped', result['action'] == 'held'
-            # A paper this dry run would have stored for another member is
-            # still a new work for this one.
-            shared = is_planned(result['paper_id']) and result['action'] != author_linking.ALREADY and not skipped
-            if not apply_mode and (result['was_new'] or shared or skipped and not result['paper_id']):
-                line = skipped_line(w, result.get('reason'))
-                record['new_works'].append({
-                    'title': line['title'], 'doi': line['doi'], 'year': w.get('publication_year'),
-                    'type': line['type'], 'decision': result['action'],
-                    'reason': line['reason'] or (result['report'] or {}).get('reason')})
-            if is_planned(result['paper_id']):  # not a PaperID
-                for part in (result, result['report'], result.get('doi_fill')):
-                    if part:
-                        part['paper_id'] = None
-            if skipped:
-                record['papers_skipped'] += 1
-                record['skipped_works'].append(skipped_line(w, result['reason'], result['paper_id']))
-                return
-            if held:
-                record['papers_held'] += 1
-                record['held_works'].append({
-                    'title': (w.get('title') or '').strip(), 'doi': work_doi(w), 'year': w.get('publication_year'),
-                    'type': w.get('type'), 'reason': result['reason'], 'similar': result['similar']})
-                return
-            if result.get('doi_fill'):
-                record['doi_fills'].append(result['doi_fill'])
-            stored = result['was_new'] and result['action'] != author_linking.REPORT
-            if stored or not result['was_new']:
-                record['papers_new' if stored else 'papers_updated'] += 1
-            if result['report']:
-                record['link_report'].append(result['report'])
-                record[{author_linking.REVIEW: 'papers_to_review', author_linking.REPORT: 'papers_report_only',
-                        author_linking.BLOCKED: 'papers_blocked'}[result['action']]] += 1
-
-        mine = set()
-        for w in works:
-            title = (w.get('title') or '').strip()
-            norm = normalize_title(title) if title else ''
-            source_record_id = source_record_id_for_work(w, norm)
-            if source_record_id in mine:
-                print(f'    duplicate in run, skipped (no record): {source_record_id}')
-                continue
-            mine.add(source_record_id)
-            if not apply_mode:
-                # The same decision as --apply, so the preview is honest. Reads only.
-                result = sync(cur, w, member, 'openalex_author_id', apply=False)
-                if papers:
-                    papers.note(cur, user_id, result)
-                count(result, w)
-                continue
-            if source_record_id in seen_source_record_ids:  # another member's paper too
-                source_record_id += f'|user:{user_id}'
-            seen_source_record_ids.add(source_record_id)
-
-            try:
-                cur.execute('SAVEPOINT sp_researcher_paper')
-                result = sync(
-                    cur, w, member, 'openalex_author_id', tenant_id=tenant_id,
-                    import_run_id=import_run_id, source_record_id=source_record_id, link=link_author,
-                    update_citations=update_citations,
-                )
-                if papers:
-                    papers.note(cur, user_id, result)
-                if result['action'] == 'skipped':
-                    cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
-                else:
-                    cur.execute('RELEASE SAVEPOINT sp_researcher_paper')
-                count(result, w)
-            except Exception as e:
-                cur.execute('ROLLBACK TO SAVEPOINT sp_researcher_paper')
-                record['papers_failed'] += 1
-                print(f'    [error] one paper for {name}: {e}')
-                if import_run_id is not None:
-                    try:
-                        import_provenance.record_failure_independently_psycopg2(
-                            db, import_run_id, tenant_id, user_id, source_record_id,
-                            'FAILED', f"{type(e).__name__}: {e}"[:500],
-                        )
-                    except Exception as record_exc:
-                        print(f'    WARNING: failed to record FAILED for {source_record_id}: '
-                              f'{type(record_exc).__name__}: {record_exc}', file=sys.stderr)
+        _sync_works(cur, record, works, user_id, name, apply_mode, 'openalex_author_id', openalex_id=openalex_id,
+                    tenant_id=tenant_id, import_run_id=import_run_id, seen_source_record_ids=seen_source_record_ids,
+                    papers=papers, update_citations=update_citations)
 
         if apply_mode and update_last_synced:
             cur.execute('UPDATE "Researcher" SET "LastSyncedAt" = NOW() WHERE "UserID" = %s', [user_id])
@@ -345,6 +349,159 @@ def process_researcher(cur, user_id, name, openalex_id, apply_mode,
         record['status'] = 'error'
         record['error'] = f'{type(e).__name__}: {e}'
 
+    record['finished_at'] = datetime.now(timezone.utc).isoformat()
+    return record
+
+
+# -----------------------------------------------------------------------------
+# --institution: the works of the university, for papers on another profile
+# -----------------------------------------------------------------------------
+
+# author: the author_evidence record the member was found by. shared: another
+# member fits that author too. spelling: the name fits only with t for d.
+# members: every candidate for the work.
+Candidate = namedtuple('Candidate', 'author shared spelling members')
+
+_BY_NAME_ONLY = ('name_only', 'nobody_with_this_name')
+
+
+def institution_members(conn):
+    """(the active researchers of the Al-Baha tenant as fetch_users() rows, its
+    department patterns, its TenantID)."""
+    from author_affiliation import ensure_albaha_detector, fetch_department_patterns, fetch_users
+    ensure_albaha_detector()
+    with conn.cursor() as cur:
+        cur.execute('SELECT "TenantID" FROM "Tenant" WHERE "Slug" = %s AND "Status" = \'active\'', [ALBAHA_TENANT_SLUG])
+        row = cur.fetchone()
+        if not row:
+            return [], [], None
+        cur.execute('SELECT "UserID" FROM "Users" WHERE "TenantID" = %s AND "UserType" = \'Researcher\' '
+                    'AND "IsActive" = TRUE', row)
+        ids = [r[0] for r in cur.fetchall()]
+    return fetch_users(conn, tenant_id=row[0], user_ids=ids), fetch_department_patterns(conn, row[0]), row[0]
+
+
+def _fits(author, member):
+    """How a member fits an author: 0 by an identifier, 1 by the name, 2 by a
+    name that differs only in t and d (Rahmad / Rahmat), None not at all. Only
+    a reason to look: author_linking.decide() judges the evidence."""
+    from author_affiliation import _name_key, main_orcid, near_miss
+    from department_attribution import matcher
+    orcid = main_orcid(member)
+    openalex_id = matcher._normalize_openalex_author_id(member['OpenAlex_AuthorID'])
+    if orcid and (orcid in author['printed_orcids'] or orcid == author['profile_orcid']) \
+            or openalex_id and openalex_id == author['openalex_id']:
+        return 0
+    printed = _name_key(author['name'])
+    if any(near_miss(printed, key) for key in member['name_keys']):
+        return 1
+
+    def t_for_d(key):
+        return [token.replace('d', 't') for token in key]
+    return 2 if any(near_miss(t_for_d(printed), t_for_d(key)) for key in member['name_keys']) else None
+
+
+def _is_our_address(author, patterns, work):
+    """Does the author's own printed address say Al-Baha and our college? An
+    address that names no college counts only for a Computer Science topic."""
+    from author_affiliation import college_match
+    from department_attribution import matcher
+    albaha = matcher.split_into_albaha_segments(author['affiliations'])
+    if not albaha:
+        return False
+    answer = college_match(albaha, patterns)
+    field = ((work.get('primary_topic') or {}).get('field') or {}).get('id') or ''
+    return answer == 'yes' or answer == 'unclear' and field.endswith(COMPUTER_SCIENCE)
+
+
+def find_candidates(work, members, patterns):
+    """{UserID: Candidate} of one work of the university."""
+    from author_evidence import openalex_authors
+    best, fitting = {}, {}
+    for author in openalex_authors(work.get('authorships')):
+        if not _is_our_address(author, patterns, work):
+            continue
+        for member in members:
+            rank = _fits(author, member)
+            if rank is None:
+                continue
+            user_id = member['UserID']
+            fitting.setdefault(author['position'], set()).add(user_id)
+            if user_id not in best or rank < best[user_id][0]:
+                best[user_id] = (rank, author)
+    return {user_id: Candidate(author, any(len(who) > 1 and user_id in who for who in fitting.values()), rank == 2,
+                               sorted(best))
+            for user_id, (rank, author) in best.items()}
+
+
+def _careful(candidate, decision):
+    """The decision for a candidate. An author that two members fit, or whose
+    name is only spelled like the member's, is never linked without a person.
+    The reviewer sees the printed name also when the evidence did not find the
+    member by name."""
+    if decision.action not in (author_linking.LINK, author_linking.REVIEW):
+        return decision
+    reason = decision.reason
+    if candidate.shared and (decision.action == author_linking.LINK or reason in _BY_NAME_ONLY):
+        decision = decision._replace(action=author_linking.REVIEW, reason='several_members')
+    elif candidate.spelling and (decision.action == author_linking.LINK or reason in _BY_NAME_ONLY):
+        decision = decision._replace(action=author_linking.REVIEW, reason='name_spelling')
+    return decision._replace(author=decision.author or candidate.author)
+
+
+def _hold_for_any(cur, papers, candidate, w):
+    """RunPapers.hold() for every candidate of the work: otherwise it would be
+    stored for the one without the similar paper."""
+    held = [h for h in (papers.hold(cur, user_id, w) for user_id in candidate.members) if h]
+    return (held[0][0], list({str(s): s for h in held for s in h[1]}.values())) if held else None
+
+
+def _by_candidate(cur, papers, candidate):
+    """The extra sync_work() arguments for a work of --institution."""
+    return {'narrow': partial(_careful, candidate),
+            'hold': partial(_hold_for_any, cur, papers, candidate)} if candidate else {}
+
+
+def read_institution(conn, cur, members, patterns):
+    """({UserID: [(work, Candidate)]}, a problem text or None). Reads only."""
+    since = date(date.today().year - 1, 1, 1)
+    works, status = fetch_works(openalex_get, f'institutions.id:{ALBAHA_INSTITUTION_ID}', since=since)
+    found, stored, new = {}, 0, 0
+    for work in works:
+        ships = work.get('authorships') or []
+        if len(ships) == OPENALEX_LIST_AUTHOR_CAP:  # the list is cut there
+            if find_existing_paper(cur, work):
+                stored += 1
+                continue
+            work['authorships'] = _authorships(work)
+        candidates = find_candidates(work, members, patterns)
+        if not candidates:
+            continue
+        if find_existing_paper(cur, work):
+            stored += 1
+            continue
+        new += 1
+        for user_id, candidate in candidates.items():
+            found.setdefault(user_id, []).append((work, candidate))
+    print(f'Works of the university since {since}: {len(works)} ({status}) | already stored, left as they are: {stored} '
+          f'| new with a fitting member: {new}\n')
+    return found, None if status == PAGINATION_COMPLETE else (
+        f'OpenAlex did not return all works of the university ({status}): {len(works)} were read.')
+
+
+def process_candidates(cur, member, found, apply_mode, tenant_id, import_run_id, seen_source_record_ids, papers):
+    """process_researcher() for the works of the university that one member fits."""
+    record = _new_record(member['UserID'], member['display'], ALBAHA_INSTITUTION_ID, apply_mode)
+    record['papers_found'] = len(found)
+    try:
+        _sync_works(cur, record, [w for w, _ in found], member['UserID'], member['display'], apply_mode,
+                    'openalex_institution', tenant_id=tenant_id, import_run_id=import_run_id,
+                    seen_source_record_ids=seen_source_record_ids, papers=papers, update_citations=False,
+                    candidates={w.get('id'): candidate for w, candidate in found})
+        record['status'] = 'applied' if apply_mode else 'dry_run'
+    except Exception as e:
+        record['status'] = 'error'
+        record['error'] = f'{type(e).__name__}: {e}'
     record['finished_at'] = datetime.now(timezone.utc).isoformat()
     return record
 
@@ -509,7 +666,7 @@ def print_end_lists(new_works, held, doi_fills, dry_run):
         print('UserID | member | title | DOI | year | type | decision | reason')
         for n in new_works:
             print(f"{n['user_id']} | {n['member']} | {n['title'] or '-'} | {n['doi'] or '-'} | {n['year'] or '-'} | "
-                  f"{n['type'] or '-'} | {n['decision']} | {n['reason'] or 'strong evidence'}")
+                  f"{n['type'] or '-'} | {n['decision']} | {n['reason'] or 'strong evidence'}{_printed(n)}")
     print(f"\n=== Held, not stored, for a person to check: {len(held)} ===")
     for h in held:
         print(f"{h['user_id']} | {h['member']} | {h['title']} | DOI {h['doi'] or '-'} | {h['year'] or '-'} | "
@@ -528,13 +685,18 @@ def _paper(line):
     return f"PaperID {line['paper_id']}" if line['paper_id'] else 'New in this run'
 
 
+def _printed(line):
+    """Who the paper names, for a work of --institution."""
+    return f" | printed: {line['printed_name']} | {line['printed_address']}" if 'printed_name' in line else ''
+
+
 def print_new_works(lines):
     """Dry run: every work that is not stored yet and what --apply would do."""
     if lines:
         print(f"\nNew works: {len(lines)}")
     for n in lines or []:
         print(f"  [{n['decision']}] {(n['title'] or '-')[:90]!r} | DOI {n['doi'] or '-'} | "
-              f"{n['year'] or '-'} | type {n['type'] or '-'} | {n['reason'] or 'strong evidence'}")
+              f"{n['year'] or '-'} | type {n['type'] or '-'} | {n['reason'] or 'strong evidence'}{_printed(n)}")
 
 
 def main():
@@ -548,14 +710,28 @@ def main():
     ap.add_argument('--user', type=int, default=None, help='One researcher only (UserID).')
     ap.add_argument('--include-scholar-members', action='store_true',
                     help='Every active researcher with an OpenAlex author ID, also those with a Scholar_ID.')
+    ap.add_argument('--institution', action='store_true',
+                    help='The works of Al-Baha University since 1 January of last year, for all its members.')
     args = ap.parse_args()
+    if args.institution and args.user:
+        ap.error('--institution is for all members: it does not go with --user')
 
     conn = db()
     cur = conn.cursor()
-    researchers = _eligible_researchers(cur, args.user, args.include_scholar_members)
-    print(f"Mode: {'APPLY' if args.apply else 'DRY-RUN'} | "
+    if args.institution:
+        members, patterns, institution_tenant_id = institution_members(conn)
+        if institution_tenant_id is None:
+            cur.close()
+            conn.close()
+            print(f"ERROR: No active tenant has the slug '{ALBAHA_TENANT_SLUG}', so nothing was read.", file=sys.stderr)
+            sys.exit(1)
+        researchers = []  # the loop below is for the works of each member
+    else:
+        researchers = _eligible_researchers(cur, args.user, args.include_scholar_members)
+    print(f"Mode: {'APPLY' if args.apply else 'DRY-RUN'} | " + (
+          f"Works of Al-Baha University, active researchers: {len(members)}\n" if args.institution else
           f"{'Active researchers with an OpenAlex ID' if args.include_scholar_members else 'OpenAlex-only eligible researchers'}"
-          f": {len(researchers)}\n")
+          f": {len(researchers)}\n"))
 
     # Phase 3.2, Slice 5: --user mode targets exactly ONE researcher -- a
     # NULL tenant for THAT researcher means this run could never do
@@ -566,7 +742,7 @@ def main():
     # there never re-closes this same run. --dry-run never reaches here
     # (no writes, no ImportRun, per the explicit "dry-run writes nothing"
     # decision).
-    run_tenant_id = None
+    run_tenant_id = institution_tenant_id if args.institution else None
     if args.apply and args.user:
         run_tenant_id = import_provenance.resolve_tenant_for_user_psycopg2(cur, args.user)
         if run_tenant_id is None:
@@ -597,13 +773,43 @@ def main():
             # all -- no ImportRun, no records, no papers.
             config_snapshot = {
                 "script": "openalex_new_papers",
-                "mode": "batch",
+                "mode": "institution" if args.institution else "batch",
                 "user": args.user,
                 "include_scholar_members": args.include_scholar_members,
             }
             import_run_id = import_provenance.create_and_commit_import_run_psycopg2(
                 db, tenant_id=run_tenant_id, initiated_by_user_id=None,
                 import_type='OPENALEX', config_snapshot=config_snapshot)
+
+        def finish(record, where):
+            """Save and print what happened for one member."""
+            if args.apply:
+                conn.commit()  # per-researcher commit -> safe to interrupt/resume
+            run_log.append(record)
+            who = {'user_id': record['researcher_id'], 'member': record['member']}
+            new_works.extend({**who, **n} for n in record.get('new_works', []))
+            held.extend({**who, **h} for h in record['held_works'])
+            doi_fills.extend(record['doi_fills'])
+
+            print(f"[{record['status']}] {record['name']} (UID {record['researcher_id']}, {where}): "
+                  f"found={record['papers_found']} new={record['papers_new']} "
+                  f"updated={record['papers_updated']} failed={record['papers_failed']} "
+                  f"to_review={record['papers_to_review']} report_only={record['papers_report_only']} "
+                  f"blocked={record['papers_blocked']} skipped={record['papers_skipped']} "
+                  f"held={record['papers_held']}"
+                  + (f" -- {record['error']}" if record['error'] else ''))
+            print_new_works(record.get('new_works'))
+            print_link_report(record['link_report'])
+            print_skipped(record['skipped_works'])
+
+        if args.institution:
+            found, problem = read_institution(conn, cur, members, patterns)
+            if problem:
+                errors.append(problem)
+            for member in members:
+                if member['UserID'] in found:
+                    finish(process_candidates(cur, member, found[member['UserID']], args.apply, institution_tenant_id,
+                                              import_run_id, seen_source_record_ids, papers), 'university works')
 
         for i, (user_id, name, openalex_id, tenant_id, has_scholar_id) in enumerate(researchers):
             if i:
@@ -623,29 +829,11 @@ def main():
                 update_citations=not args.include_scholar_members,
                 update_last_synced=not (args.include_scholar_members and has_scholar_id),
             )
-            if args.apply:
-                conn.commit()  # per-researcher commit -> safe to interrupt/resume
-            run_log.append(record)
-            who = {'user_id': user_id, 'member': record['member']}
-            new_works += [{**who, **n} for n in record.get('new_works', [])]
-            held += [{**who, **h} for h in record['held_works']]
-            doi_fills += record['doi_fills']
-
-            label = record['status']
-            print(f"[{label}] {name} (UID {user_id}, {openalex_id}): "
-                  f"found={record['papers_found']} new={record['papers_new']} "
-                  f"updated={record['papers_updated']} failed={record['papers_failed']} "
-                  f"to_review={record['papers_to_review']} report_only={record['papers_report_only']} "
-                  f"blocked={record['papers_blocked']} skipped={record['papers_skipped']} "
-                  f"held={record['papers_held']}"
-                  + (f" -- {record['error']}" if record['error'] else ''))
-            print_new_works(record.get('new_works'))
-            print_link_report(record['link_report'])
-            print_skipped(record['skipped_works'])
+            finish(record, openalex_id)
 
         today = date.today().isoformat()
         out_path = REPORTS_DIR / (
-            f"openalex_new_papers_{today}{'_apply' if args.apply else '_dryrun'}.json"
+            f"openalex_{'institution' if args.institution else 'new'}_papers_{today}{'_apply' if args.apply else '_dryrun'}.json"
         )
         out_path.parent.mkdir(exist_ok=True)
         with open(out_path, 'w', encoding='utf-8') as f:
@@ -694,6 +882,14 @@ def main():
     finally:
         cur.close()
         conn.close()
+
+    if args.institution:
+        errors += [f"UserID {r['researcher_id']}: {r['error']}" for r in run_log if r['status'] == 'error']
+        if errors:
+            # The website shows this line (accounts/sync_views.py).
+            print(f"ERROR: {' '.join(errors)} What was found is saved. The next run reads the list again.",
+                  file=sys.stderr)
+            sys.exit(EXIT_INCOMPLETE)
 
 
 if __name__ == '__main__':

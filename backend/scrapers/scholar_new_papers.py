@@ -9,8 +9,9 @@ Scholar profile in 3 passes — correct for first-time sync, wasteful for
 keeping profiles fresh. This script does the opposite:
 
     For each researcher:
-      1. cutoff = MAX(PubYear) of the papers already linked to them in the DB,
-         at most the current year
+      1. cutoff = the year BEFORE MAX(PubYear) of the papers already linked to
+         them in the DB (at most the current year): Scholar lists some papers
+         months late, when a newer one is already stored
       2. Fetch their Scholar profile sorted by PUBDATE (newest first)
       3. Walk the list; the moment we hit a paper OLDER than the cutoff,
          STOP — everything after it is older still (sorted), so no further
@@ -31,8 +32,8 @@ WHAT IT NEVER DOES
 
 A PROFILE THAT COULD NOT BE READ is printed as [error], never as "up to date".
 Articles fetched before a later page failed are kept and the researcher is
-marked incomplete: the next run starts from the newest stored year and would not
-see the missing ones, so that researcher needs the full sync. When the reason
+marked incomplete: the next run stops one year before the newest stored year and
+may not see the missing ones, so that researcher needs the full sync. When the reason
 applies to everyone (no searches left, invalid key, account disabled) the run
 stops and prints the --after value to continue with. Exit code 3 then, and
 whenever a profile could not be read completely.
@@ -78,7 +79,8 @@ EXIT_INCOMPLETE = 3   # accounts/sync_views.py: job failed, but its next steps s
 def latest_pub_year(cur, user_id):
     """Year of the researcher's most recent stored paper (None = no papers).
     Never a future year: "PubYear" is the year of the issue, which can be next
-    year's, and this year's articles would then look old."""
+    year's, and this year's articles would then look old. main() stops the walk
+    one year before it."""
     cur.execute('''
         SELECT LEAST(MAX(rp."PubYear"), EXTRACT(YEAR FROM NOW())::int)
         FROM "ResearchPaper" rp
@@ -386,8 +388,8 @@ def main():
                 stop = ('budget', idx)
                 break
 
-            cutoff = latest_pub_year(cur, user_id)
-            if cutoff is None:
+            latest = latest_pub_year(cur, user_id)
+            if latest is None:
                 # No stored papers → nothing to be "newer than". A first-time
                 # researcher needs the FULL sync (admin/sync table), not this.
                 totals['no_papers_skipped'] += 1
@@ -402,6 +404,7 @@ def main():
                 print(f"[skip] {name} (UID {user_id}) — TenantID is NULL")
                 continue
 
+            cutoff = latest - 1
             articles, calls, problem = fetch_new_articles(
                 scholar_id, cutoff, args.budget - totals['calls'])
             totals['calls'] += calls
@@ -429,7 +432,7 @@ def main():
                     continue
             elif not articles:
                 print(f"[ok]   {name} (UID {user_id}) — up to date "
-                      f"(latest stored year {cutoff}, {calls} call)")
+                      f"(nothing from {cutoff} or later on the profile, {calls} call)")
                 continue
 
             member = author_linking.load_member(conn, user_id) if args.apply else None
