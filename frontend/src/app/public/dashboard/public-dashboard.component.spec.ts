@@ -265,6 +265,18 @@ describe('PublicDashboardComponent - researchers table', () => {
     expect(names()).toEqual(['Zed Example', 'Researcher Lit-000016']);
   });
 
+  it('offers the Web of Science papers in the export window, selected', () => {
+    const { fixture, cmp, el } = open();
+    cmp.openExportModal();
+    fixture.detectChanges();
+    const option = [...el.querySelectorAll('label')].find(l => l.textContent!.includes('Web of Science (ISI) papers'))!;
+    const box = option.querySelector('input')!;
+    expect(box.checked).toBe(true);
+    expect(cmp.exportSheets()).toEqual(['overview', 'summary', 'departments', 'researchers', 'journals', 'conferences', 'wos']);
+    box.click();
+    expect(cmp.exportSheets()).not.toContain('wos');
+  });
+
   it('shows 25 rows, and 25 more on request', () => {
     const { el, names, click } = open();
     expect(names().length).toBe(25);

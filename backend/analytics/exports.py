@@ -12,7 +12,7 @@ from .stats import (
     h_index_source,
 )
 from .network_views import _display_name_expr
-from .paper_enrichment import EXPORT_HEADERS, export_cells, fetch_paper_enrichment
+from .paper_enrichment import EXPORT_HEADERS, IN_WOS, export_cells, fetch_paper_enrichment
 
 # Same mapping the site uses (frontend shared/utils/rank-label.ts) so the
 # exported Rank column reads in English instead of the raw Arabic
@@ -82,11 +82,11 @@ def _excel_response(filename: str):
 
 @decorators.api_view(['GET'])
 def export_excel(request):
-    """GET /api/export/excel/?years=2025,2026&sheets=summary,departments,researchers,journals,conferences
+    """GET /api/export/excel/?years=2025,2026&sheets=summary,departments,researchers,journals,conferences,wos
 
     Builds an xlsx workbook from the years + sheets the dashboard's options
     modal picks (defaults to all of both). With everything selected you get a
-    Summary, Departments, Journals, and Conferences sheet per year, plus a
+    Summary, Departments, Journals, Conferences and Web of Science sheet per year, plus a
     single Researchers sheet of contributions in the window.
     """
     from openpyxl import Workbook
@@ -161,11 +161,15 @@ def export_excel(request):
     AFFIL_RPW = verified_affil_clause(albaha_only, 'rp_w')
     h_sql, h_params = h_index_source(albaha_only, request.user.tenant_id)
 
+    # The Web of Science numbers and rows are of the own tenant only.
+    WOS = f'{IN_WOS} AND rp."TenantID" = %s'
+    tenant_id = request.user.tenant_id
+
     sheets_param = request.query_params.get('sheets', '').strip()
     if sheets_param:
         sheets = {s.strip().lower() for s in sheets_param.split(',') if s.strip()}
     else:
-        sheets = {'summary', 'departments', 'researchers', 'journals', 'conferences'}
+        sheets = {'summary', 'departments', 'researchers', 'journals', 'conferences', 'wos'}
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -333,19 +337,20 @@ def export_excel(request):
                     '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q3\'' + _JELIG + '), '
                     '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q4\'' + _JELIG + '), '
                     '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Journal\'), '
-                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Conference\') '
+                    '    COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Conference\'), '
+                    f'    COUNT(DISTINCT rp."PaperID") FILTER (WHERE {WOS}) '
                     'FROM "ResearchPaper" rp '
                     'LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID" '
                     'WHERE rp."PubYear" = %s '
                     '  AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID")'
                 )
-                summary_params = [year]
+                summary_params = [tenant_id, year]
                 if scoped:
                     summary_sql += _dept_paper_clause('rp')
                     summary_params.append(hod_dept_id)
                 summary_sql += AFFIL
                 cur.execute(summary_sql, summary_params)
-                p, q1, q2, q3, q4, jp, cp = cur.fetchone()
+                p, q1, q2, q3, q4, jp, cp, wos = cur.fetchone()
 
                 # Citations received this year, per-paper — same definition as
                 # the overview dashboard; EXISTS counts each paper once.
@@ -373,6 +378,7 @@ def export_excel(request):
                 ('Total Citations', c),
                 ('Journal Papers', jp),
                 ('Conference Papers', cp),
+                ('Web of Science (ISI) Papers', wos),
                 ('Q1 Papers', q1),
                 ('Q2 Papers', q2),
                 ('Q3 Papers', q3),
@@ -386,10 +392,10 @@ def export_excel(request):
             ws = wb.create_sheet(f'Departments {year}')
             ws.append([
                 'Department', 'Researchers',
-                'Journal Papers', 'Conference Papers', 'Total Papers',
+                'Journal Papers', 'Conference Papers', 'Total Papers', 'Web of Science (ISI)',
                 'Citations', 'Q1', 'Q2', 'Q3', 'Q4'
             ])
-            style_header(ws, 10)
+            style_header(ws, 11)
             with connection.cursor() as cur:
                 # Citations received this year, per-paper, same definition as
                 # the overview dashboard. DISTINCT on (dept, paper) keeps a paper
@@ -421,6 +427,7 @@ def export_excel(request):
                     '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Journal\') AS journal_papers, '
                     '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE COALESCE(rp."VenueType", j."VenueType") = \'Conference\') AS conference_papers, '
                     '        COUNT(DISTINCT rp."PaperID") AS total_papers, '
+                    f'        COUNT(DISTINCT rp."PaperID") FILTER (WHERE {WOS}) AS wos_papers, '
                     '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q1\'' + _JELIG + ') AS q1, '
                     '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q2\'' + _JELIG + ') AS q2, '
                     '        COUNT(DISTINCT rp."PaperID") FILTER (WHERE paper_quartile(rp."JournalID", rp."PubYear") = \'Q3\'' + _JELIG + ') AS q3, '
@@ -438,6 +445,7 @@ def export_excel(request):
                     '    COALESCE(MAX(dp.journal_papers), 0), '
                     '    COALESCE(MAX(dp.conference_papers), 0), '
                     '    COALESCE(MAX(dp.total_papers), 0), '
+                    '    COALESCE(MAX(dp.wos_papers), 0), '
                     '    COALESCE(MAX(dc.cites), 0) AS citations, '
                     '    COALESCE(MAX(dp.q1), 0), '
                     '    COALESCE(MAX(dp.q2), 0), '
@@ -450,7 +458,7 @@ def export_excel(request):
                     'LEFT JOIN dept_papers dp ON dp."DepartmentID" = d."DepartmentID" '
                     'LEFT JOIN dept_cites dc ON dc."DepartmentID" = d."DepartmentID" '
                 )
-                dept_params = [str(year), year]
+                dept_params = [str(year), tenant_id, year]
                 if scoped:
                     dept_sql += 'WHERE d."DepartmentID" = %s '
                     dept_params.append(hod_dept_id)
@@ -458,7 +466,7 @@ def export_excel(request):
                 cur.execute(dept_sql, dept_params)
                 for row in cur.fetchall():
                     ws.append(list(row))
-            set_widths(ws, [32, 12, 14, 16, 12, 12, 8, 8, 8, 8])
+            set_widths(ws, [32, 12, 14, 16, 12, 16, 12, 8, 8, 8, 8])
 
     if 'researchers' in sheets:
         ws = wb.create_sheet('Researchers')
@@ -612,6 +620,46 @@ def export_excel(request):
                 cur.execute(conf_sql, conf_params)
                 _append_papers(ws, cur, request.user.tenant_id)
             set_widths(ws, [22, 60, 80, 50, 50, 30, 12, 10, 30, 16, 16, 40])
+            wrap_column(ws, 3)  # Abstract column
+
+    if 'wos' in sheets:
+        for year in sorted(years):
+            ws = wb.create_sheet(f'Web of Science {year}')
+            ws.append([
+                'Department', 'Title', 'Abstract',
+                'Al-Baha Researchers', 'All Authors (raw)',
+                'Journal or venue', 'Type', 'Quartile', 'Indexing', 'Citations', 'DOI', *EXPORT_HEADERS
+            ])
+            style_header(ws, 14)
+            with connection.cursor() as cur:
+                # The papers of the Summary count, so the two agree. That makes a
+                # HoD see a paper of two departments here also when its first member
+                # is in the other one; the Department column then says the own.
+                # DISTINCT ON: the view has a row per current position of that member.
+                wos_sql = (
+                    'SELECT '
+                    f'    {"%s::text" if scoped else "v.department_name"}, v.title, '
+                    '    rp."Abstract" AS abstract, '
+                    f'    {_ALBAHA_AUTHORS_EN_SQL}, v.all_authors_en, '
+                    '    v.journal_name, v.venue_type, '
+                    f'    CASE WHEN TRUE{_JELIG} THEN v.quartile END, '
+                    '    v.indexing, v.citations, v.doi, v.paper_id '
+                    'FROM (SELECT DISTINCT ON (paper_id) * FROM v_paper_details WHERE pub_year = %s '
+                    '      ORDER BY paper_id, department_name) v '
+                    'JOIN "ResearchPaper" rp ON rp."PaperID" = v.paper_id '
+                    'LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID" '
+                    f'WHERE {WOS} '
+                    '  AND EXISTS (SELECT 1 FROM "Authors" a WHERE a."PaperID" = rp."PaperID")'
+                )
+                wos_params = [year, tenant_id]
+                if scoped:
+                    wos_sql += _dept_paper_clause('rp')
+                    wos_params = [hod_dept_name, *wos_params, hod_dept_id]
+                wos_sql += AFFIL
+                wos_sql += ' ORDER BY v.citations DESC NULLS LAST, v.title, v.paper_id'
+                cur.execute(wos_sql, wos_params)
+                _append_papers(ws, cur, tenant_id)
+            set_widths(ws, [22, 60, 80, 50, 50, 30, 14, 10, 12, 10, 30, 16, 20, 40])
             wrap_column(ws, 3)  # Abstract column
 
     if not wb.sheetnames:

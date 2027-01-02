@@ -433,7 +433,7 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
   readonly exportModalOpen = signal<boolean>(false);
   readonly exportYears = signal<number[]>([]);
   readonly exportSheets = signal<string[]>(
-    ['overview', 'summary', 'departments', 'researchers', 'journals', 'conferences'],
+    ['overview', 'summary', 'departments', 'researchers', 'journals', 'conferences', 'wos'],
   );
   // Same labels and order as the admin export's sheet menu.
   readonly exportSheetOptions = [
@@ -466,6 +466,11 @@ export class PublicDashboardComponent implements OnInit, AfterViewInit {
       id: 'conferences',
       label: 'Conferences (per year)',
       description: 'Full conference paper details with indexing',
+    },
+    {
+      id: 'wos',
+      label: 'Web of Science (ISI) papers',
+      description: 'Papers of all types with a Web of Science record, per year',
     },
   ];
 

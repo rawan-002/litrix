@@ -334,6 +334,33 @@ class ExcelTests(unittest.TestCase):
         journal = [r[5] for r in self.book['KPI-P-11 Citations'].iter_rows(min_row=5, values_only=True)]
         self.assertEqual((len(journal), sum(journal)), (college['journal_papers'], college['citations']))
 
+    def test_web_of_science_column(self):
+        names = ('KPI-P-10 Papers', 'KPI-P-11 Citations')
+        lists = [get('list/', kpi=kpi, year=YEAR).data['papers'] for kpi in ('p10', 'p11')]
+        ids = [p['paper_id'] for p in lists[0]] + [p['paper_id'] for p in lists[1]]
+
+        def cells(book, name):
+            return [list(r) for r in book[name].iter_rows(min_row=4, values_only=True)]
+        for name in names:
+            rows = cells(self.book, name)
+            self.assertEqual(rows[0][5:], ['Citations', 'Web of Science (ISI)', 'DOI', 'Link'])
+            self.assertEqual({r[6] for r in rows[1:]} - {None, ''}, set())
+        with transaction.atomic():
+            with connection.cursor() as cur:
+                for pid in dict.fromkeys(ids):
+                    cur.execute('INSERT INTO "PaperWosRecord" ("TenantID","PaperID","WosID","IndexNames") VALUES (%s,%s,%s,%s)',
+                                [TENANT, pid, f'WOS:KPI{pid}', ['SCIE', 'SSCI'] if pid % 2 else ['ESCI']])
+            book = load_workbook(io.BytesIO(get('export/', year=YEAR).content))
+            data = get(year=YEAR).data
+            lists_after = [get('list/', kpi=kpi, year=YEAR).data['papers'] for kpi in ('p10', 'p11')]
+            transaction.set_rollback(True)
+        self.assertEqual((data, lists_after), (self.data, lists))       # no KPI value and no evidence changes
+        for name, papers in zip(names, (lists[0], sorted(lists[1], key=lambda p: -p['citations']))):
+            rows = cells(book, name)[1:]
+            self.assertEqual([r[6] for r in rows], ['SCIE, SSCI' if p['paper_id'] % 2 else 'ESCI' for p in papers])
+            self.assertEqual([r[:6] + r[7:] for r in rows], [r[:6] + r[7:] for r in cells(self.book, name)[1:]])
+        self.assertEqual(cells(book, 'Summary'), cells(self.book, 'Summary'))
+
     def test_notes_and_marks(self):
         notes = [c.value for row in self.book['Notes'].iter_rows() for c in row if c.value]
         self.assertTrue({str(YEAR), 'Dana Dean', *self.data['how_calculated']} <= set(notes))

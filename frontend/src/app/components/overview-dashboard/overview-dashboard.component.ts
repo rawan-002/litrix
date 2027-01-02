@@ -505,6 +505,7 @@ export class OverviewDashboardComponent implements OnInit {
     researchers: true,
     journals:    true,
     conferences: true,
+    wos:         true,
   };
 
   /** Quick helpers for the export modal's "Select all / none" buttons. */

@@ -241,3 +241,35 @@ describe('OverviewDashboardComponent numbers per year', () => {
     expect(text(fixture)).toContain('No publications recorded for 2026.');
   });
 });
+
+describe('OverviewDashboardComponent export window', () => {
+  it('offers the Web of Science papers, selected, and sends the choice', async () => {
+    TestBed.configureTestingModule({
+      imports: [OverviewDashboardComponent],
+      providers: [
+        provideHttpClient(), provideHttpClientTesting(), provideRouter([]),
+        { provide: AuthService, useValue: { hasPermission: () => true, user: () => null } },
+      ],
+    });
+    const http = TestBed.inject(HttpTestingController);
+    const fixture = TestBed.createComponent(OverviewDashboardComponent);
+    fixture.detectChanges();
+    http.match(r => r.url.endsWith('/stats/overview/')).filter(r => !r.cancelled).forEach(r => r.flush(PAYLOAD));
+    fixture.componentInstance.openExportModal();
+    fixture.detectChanges();
+    await fixture.whenStable();      // ngModel sets the boxes asynchronously
+    const option = [...(fixture.nativeElement as HTMLElement).querySelectorAll('label')]
+      .find(l => l.textContent!.includes('Web of Science (ISI) papers'))!;
+    const box = option.querySelector('input')!;
+    expect(box.checked).toBe(true);
+    const sent = () => {
+      fixture.componentInstance.triggerExport();
+      const request = http.expectOne(r => r.url.endsWith('/export/excel/'));
+      request.flush(null, { status: 500, statusText: 'not needed here' });
+      return request.request.params.get('sheets');
+    };
+    expect(sent()).toBe('summary,departments,researchers,journals,conferences,wos');
+    box.click();
+    expect(sent()).toBe('summary,departments,researchers,journals,conferences');
+  });
+});

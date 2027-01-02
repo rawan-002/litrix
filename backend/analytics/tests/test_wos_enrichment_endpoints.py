@@ -161,7 +161,7 @@ class EndpointTests(unittest.TestCase):
         rows = self.sheets(self.get(public_views.export_excel, params={'years': str(YEAR), 'sheets': 'journals'},
                                     tenant_slug=SLUG))
         journals = next(v for k, v in rows.items() if 'ournal' in k)
-        self.assertEqual(journals[0][-3:], ['Publication Date', 'Web of Science', 'Web of Science Record'])
+        self.assertEqual(journals[0][-3:], ['Publication Date', 'Web of Science (ISI)', 'Web of Science Record'])
         by_title = {r[1]: r[-3:] for r in journals[1:]}
         self.assertEqual(by_title[f'Zebrafish endpoint paper {P_DAY}'], ['8 Dec 2025', 'SCIE, CPCI', URL])
         self.assertEqual(by_title[f'Zebrafish endpoint paper {P_MONTH}'], ['Mar 2025', None, None])

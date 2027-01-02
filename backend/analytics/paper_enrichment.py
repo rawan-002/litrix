@@ -60,7 +60,7 @@ def add_paper_enrichment(cur, tenant_id, papers):
     return papers
 
 
-EXPORT_HEADERS = ['Publication Date', 'Web of Science', 'Web of Science Record']
+EXPORT_HEADERS = ['Publication Date', 'Web of Science (ISI)', 'Web of Science Record']
 
 
 def export_cells(enrichment):

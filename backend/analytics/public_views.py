@@ -27,7 +27,7 @@ from .kpi_queries import (
     AFFILIATION_VERIFIED_SQL, H_INDEX_PER_USER_SQL, NOT_RETRACTED_SQL, OFFICIAL_SQL,
 )
 from .network_views import _display_name_expr
-from .paper_enrichment import EXPORT_HEADERS, export_cells, fetch_paper_enrichment
+from .paper_enrichment import EXPORT_HEADERS, IN_WOS, export_cells, fetch_paper_enrichment
 from .researcher_views import _normalize_interests
 from .stats import ACTIVE_USER_SQL
 
@@ -1012,7 +1012,7 @@ def kpis(request, tenant_slug=None):
 @_apply_decorators(public_endpoint)
 def export_excel(request, tenant_slug=None):
     """
-    GET /u/<tenant_slug>/export/excel/?years=2025,2026&sheets=overview,summary,departments,researchers,journals,conferences
+    GET /u/<tenant_slug>/export/excel/?years=2025,2026&sheets=overview,summary,departments,researchers,journals,conferences,wos
 
     Workbook mirroring the admin export layout, scoped to the resolved
     tenant:
@@ -1020,7 +1020,7 @@ def export_excel(request, tenant_slug=None):
         Summary YYYY  — one per picked year
         Departments YYYY — one per year (journal/conference split + Q1-Q4)
         Researchers   — once (window + all-time + h-index)
-        Journals YYYY / Conferences YYYY — one per picked year
+        Journals YYYY / Conferences YYYY / Web of Science YYYY — one per picked year
     """
     tenant_id, err = _resolve_tenant_or_404(tenant_slug)
     if err is not None:
@@ -1039,7 +1039,7 @@ def export_excel(request, tenant_slug=None):
         years = sorted(DASHBOARD_YEARS)
 
     allowed_sheets = {'overview', 'summary', 'departments',
-                      'researchers', 'journals', 'conferences'}
+                      'researchers', 'journals', 'conferences', 'wos'}
     sheets_param = (request.query_params.get('sheets') or '').strip()
     if sheets_param:
         sheets = ({s.strip().lower() for s in sheets_param.split(',') if s.strip()}
@@ -1190,7 +1190,8 @@ def export_excel(request, tenant_slug=None):
                             rp."VenueType",
                             COALESCE(
                                 (rp."RawData_Log"->'cited_by'->>'value')::int,
-                                (rp."RawData_Log"->>'cited_by_count')::int, 0) AS cites
+                                (rp."RawData_Log"->>'cited_by_count')::int, 0) AS cites,
+                            {IN_WOS} AS in_wos
                         FROM "ResearchPaper" rp
                         JOIN "Authors" a ON a."PaperID" = rp."PaperID"
                         WHERE rp."PubYear" = %s
@@ -1205,6 +1206,7 @@ def export_excel(request, tenant_slug=None):
                             FILTER (WHERE {venue_case_ap} = 'journal'),
                         COUNT(DISTINCT ap."PaperID")
                             FILTER (WHERE {venue_case_ap} = 'conference'),
+                        COUNT(DISTINCT ap."PaperID") FILTER (WHERE ap.in_wos),
                         COUNT(DISTINCT ap."PaperID") FILTER (WHERE paper_quartile(ap."JournalID", ap."PubYear") = 'Q1' AND {jelig_ap}),
                         COUNT(DISTINCT ap."PaperID") FILTER (WHERE paper_quartile(ap."JournalID", ap."PubYear") = 'Q2' AND {jelig_ap}),
                         COUNT(DISTINCT ap."PaperID") FILTER (WHERE paper_quartile(ap."JournalID", ap."PubYear") = 'Q3' AND {jelig_ap}),
@@ -1213,13 +1215,14 @@ def export_excel(request, tenant_slug=None):
                     LEFT JOIN "Journals" j ON j."JournalID" = ap."JournalID"
                 ''', [year, tenant_id])
                 row = cur.fetchone()
-            (total, citations, journals_c, confs_c, q1, q2, q3, q4) = row
+            (total, citations, journals_c, confs_c, wos_c, q1, q2, q3, q4) = row
             rows = [
                 ('Year', year),
                 ('Total Papers', total or 0),
                 ('Total Citations', citations or 0),
                 ('Journal Papers', journals_c or 0),
                 ('Conference Papers', confs_c or 0),
+                ('Web of Science (ISI) Papers', wos_c or 0),
                 ('Q1 Papers', q1 or 0),
                 ('Q2 Papers', q2 or 0),
                 ('Q3 Papers', q3 or 0),
@@ -1228,7 +1231,7 @@ def export_excel(request, tenant_slug=None):
             for ri, (m, v) in enumerate(rows, 2):
                 ws.cell(row=ri, column=1, value=m)
                 ws.cell(row=ri, column=2, value=v)
-            ws.column_dimensions['A'].width = 22
+            ws.column_dimensions['A'].width = 28
             ws.column_dimensions['B'].width = 14
 
     # --- Departments YYYY sheets ---
@@ -1237,7 +1240,7 @@ def export_excel(request, tenant_slug=None):
             ws = wb.create_sheet(f'Departments {year}')
             _header_row(ws, [
                 'Department', 'Researchers', 'Journal Papers', 'Conference Papers',
-                'Total Papers', 'Citations', 'Q1', 'Q2', 'Q3', 'Q4',
+                'Total Papers', 'Web of Science (ISI)', 'Citations', 'Q1', 'Q2', 'Q3', 'Q4',
             ])
             with connection.cursor() as cur:
                 cur.execute(f'''
@@ -1252,7 +1255,8 @@ def export_excel(request, tenant_slug=None):
                             paper_quartile(rp."JournalID", rp."PubYear") AS quartile,
                             COALESCE(
                                 (rp."RawData_Log"->'cited_by'->>'value')::int,
-                                (rp."RawData_Log"->>'cited_by_count')::int, 0) AS cites
+                                (rp."RawData_Log"->>'cited_by_count')::int, 0) AS cites,
+                            {IN_WOS} AS in_wos
                         FROM "Works_In" w
                         JOIN "Authors" a ON a."UserID" = w."UserID"
                         JOIN "ResearchPaper" rp ON rp."PaperID" = a."PaperID"
@@ -1272,6 +1276,7 @@ def export_excel(request, tenant_slug=None):
                         COUNT(DISTINCT dp."PaperID") FILTER (WHERE dp.venue = 'journal'),
                         COUNT(DISTINCT dp."PaperID") FILTER (WHERE dp.venue = 'conference'),
                         COUNT(DISTINCT dp."PaperID"),
+                        COUNT(DISTINCT dp."PaperID") FILTER (WHERE dp.in_wos),
                         COALESCE(SUM(dp.cites), 0),
                         COUNT(DISTINCT dp."PaperID") FILTER (WHERE dp.quartile = 'Q1'),
                         COUNT(DISTINCT dp."PaperID") FILTER (WHERE dp.quartile = 'Q2'),
@@ -1286,8 +1291,8 @@ def export_excel(request, tenant_slug=None):
                 for ri, row in enumerate(cur.fetchall(), 2):
                     for ci, v in enumerate(row, 1):
                         ws.cell(row=ri, column=ci, value=v or 0)
-            widths = [28, 14, 16, 18, 14, 14, 8, 8, 8, 8]
-            for ch, w in zip('ABCDEFGHIJ', widths):
+            widths = [28, 14, 16, 18, 14, 16, 14, 8, 8, 8, 8]
+            for ch, w in zip('ABCDEFGHIJK', widths):
                 ws.column_dimensions[ch].width = w
 
     # --- Researchers sheet ---
@@ -1465,6 +1470,60 @@ def export_excel(request, tenant_slug=None):
                         ws.cell(row=ri, column=ci, value=v if v is not None else '')
             widths = [22, 60, 28, 50, 40, 12, 10, 30, 16, 16, 40]
             for ch, w in zip('ABCDEFGHIJK', widths):
+                ws.column_dimensions[ch].width = w
+
+    # --- Web of Science YYYY sheets ---
+    if 'wos' in sheets:
+        for year in years:
+            ws = wb.create_sheet(f'Web of Science {year}')
+            _header_row(ws, [
+                'Department', 'Title',
+                'Al-Baha Researchers', 'All Authors (raw)',
+                'Journal or venue', 'Type', 'Quartile', 'Indexing', 'Citations', 'DOI', *EXPORT_HEADERS,
+            ])
+            with connection.cursor() as cur:
+                # LEFT JOIN "Users": the Summary also counts a paper without a linked member.
+                cur.execute(f'''
+                    SELECT
+                        string_agg(DISTINCT d."DepartmentName", ', '),
+                        rp."Title",
+                        array_agg(DISTINCT ARRAY[u."UserID"::text, {_PUBLIC_NAME_SQL}])
+                            FILTER (WHERE u."UserID" IS NOT NULL),
+                        COALESCE(rp."RawData_Log"->>'Authors',
+                                 rp."RawData_Log"->>'authors', ''),
+                        j."JournalName",
+                        COALESCE(NULLIF(rp."VenueType", ''), NULLIF(j."VenueType", ''), INITCAP({venue_case_rp})),
+                        CASE WHEN {jelig_ap.replace('ap.', 'rp.')}
+                             THEN paper_quartile(rp."JournalID", rp."PubYear") END,
+                        rp."Indexing",
+                        COALESCE(
+                            (rp."RawData_Log"->'cited_by'->>'value')::int,
+                            (rp."RawData_Log"->>'cited_by_count')::int, 0),
+                        rp."DOI",
+                        rp."PaperID"
+                    FROM "ResearchPaper" rp
+                    JOIN "Authors" a ON a."PaperID" = rp."PaperID"
+                    LEFT JOIN "Users" u ON u."UserID" = a."UserID"
+                    LEFT JOIN "Works_In" w ON w."UserID" = u."UserID" AND w."IsCurrentPosition" = TRUE
+                    LEFT JOIN "Department" d ON d."DepartmentID" = w."DepartmentID"
+                    LEFT JOIN "Journals" j ON j."JournalID" = rp."JournalID"
+                    WHERE rp."PubYear" = %s
+                      AND rp."TenantID" = %s
+                      AND {IN_WOS}
+                      AND {NOT_RETRACTED_SQL}
+                      AND {AFFILIATION_VERIFIED_SQL}
+                    GROUP BY rp."PaperID", j."JournalID"
+                    ORDER BY 9 DESC, rp."Title", rp."PaperID"
+                ''', [year, tenant_id])
+                rows = cur.fetchall()
+                extra = fetch_paper_enrichment(cur, tenant_id, [r[-1] for r in rows])
+                for ri, row in enumerate(rows, 2):
+                    row = [*row[:-1], *export_cells(extra.get(row[-1]))]
+                    row[2] = _join_authors(row[2] or [])
+                    for ci, v in enumerate(row, 1):
+                        ws.cell(row=ri, column=ci, value=v if v is not None else '')
+            widths = [22, 60, 28, 50, 40, 14, 10, 12, 10, 30, 16, 20, 40]
+            for ch, w in zip('ABCDEFGHIJKLM', widths):
                 ws.column_dimensions[ch].width = w
 
     if not wb.sheetnames:

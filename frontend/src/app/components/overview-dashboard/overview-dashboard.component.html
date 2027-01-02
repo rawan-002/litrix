@@ -917,6 +917,11 @@
             <span class="text-sm text-ink-700">Conference papers</span>
             <span class="ml-auto text-xs text-ink-500">titles + abstracts + authors + venue</span>
           </label>
+          <label class="flex items-center gap-3 cursor-pointer p-2 hover:bg-ink-50 rounded">
+            <input type="checkbox" [(ngModel)]="exportSheets.wos" class="w-4 h-4">
+            <span class="text-sm text-ink-700">Web of Science (ISI) papers</span>
+            <span class="ml-auto text-xs text-ink-500">all types, most cited first</span>
+          </label>
         </div>
       </div>
 

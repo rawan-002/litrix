@@ -5,6 +5,8 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from .paper_enrichment import export_cells, fetch_paper_enrichment
+
 FONT = 'Arial'
 HEADER_FILL = PatternFill('solid', fgColor='1D1D1F')
 TOTAL_FILL = PatternFill('solid', fgColor='F5F5F7')
@@ -81,11 +83,11 @@ def build_workbook(report, exported_by, exported_at):
     _summary(wb, data, scope_name)
     _faculty(wb, report, scope, data['year'])
     pop = report.population(scope)
-    _papers(wb, 'KPI-P-10 Papers', f'KPI-P-10: official papers in {data["year"]}',
+    _papers(wb, report, 'KPI-P-10 Papers', f'KPI-P-10: official papers in {data["year"]}',
             'One row per paper with at least one faculty author. A paper of two departments is listed once.',
             report.paper_list(pop.papers, scope))
     journal = sorted(report.paper_list(pop.journal_papers, scope), key=lambda p: -p['citations'])
-    _papers(wb, 'KPI-P-11 Citations', 'KPI-P-11: official journal papers of all years, with their citations',
+    _papers(wb, report, 'KPI-P-11 Citations', 'KPI-P-11: official journal papers of all years, with their citations',
             f'Citations as of {exported_at:%d %B %Y}. The sum of the Citations column is the number in the summary.', journal)
     _notes(wb, data, scope_name, exported_by, exported_at)
     return wb
@@ -168,10 +170,12 @@ def _faculty(wb, report, scope, year):
     finish(ws, 6)
 
 
-def _papers(wb, name, title, subtitle, papers):
+def _papers(wb, report, name, title, subtitle, papers):
     ws = sheet(wb, name, title, subtitle,
-               ['Title', 'College authors', 'Counts for', 'Journal or venue', 'Year', 'Citations', 'DOI', 'Link'],
-               [60, 36, 36, 36, 8, 11, 30, 14])
+               ['Title', 'College authors', 'Counts for', 'Journal or venue', 'Year', 'Citations',
+                'Web of Science (ISI)', 'DOI', 'Link'],
+               [60, 36, 36, 36, 8, 11, 20, 30, 14])
+    extra = fetch_paper_enrichment(report.cur, report.tenant_id, [p['paper_id'] for p in papers])
     for line, p in enumerate(papers, 5):
         put(ws, line, 1, p['title'] or '', wrap=True)
         put(ws, line, 2, ', '.join(a['name'] for a in p['authors']), wrap=True)
@@ -179,9 +183,10 @@ def _papers(wb, name, title, subtitle, papers):
         put(ws, line, 4, p['journal'] or '', wrap=True)
         put(ws, line, 5, p['year'], number_format='0')
         put(ws, line, 6, p['citations'], number_format=COUNT)
-        put(ws, line, 7, p['doi'] or '', wrap=True)
-        put(ws, line, 8, 'Open paper' if p['link'] else '', link=p['link'])
-    finish(ws, 8)
+        put(ws, line, 7, export_cells(extra.get(p['paper_id']))[1], wrap=True)
+        put(ws, line, 8, p['doi'] or '', wrap=True)
+        put(ws, line, 9, 'Open paper' if p['link'] else '', link=p['link'])
+    finish(ws, 9)
 
 
 def _notes(wb, data, scope_name, exported_by, exported_at):
